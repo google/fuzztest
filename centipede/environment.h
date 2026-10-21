@@ -24,6 +24,7 @@
 #include <string_view>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/time/time.h"
 #include "./centipede/feature.h"
 #include "./centipede/knobs.h"
@@ -120,8 +121,16 @@ struct Environment {
 
   // Other ---------------------------------------------------------------------
 
+  // Validates configured fields and populates derived fields (shard counts from
+  // `j`, `coverage_binary`, `binary_name`, `binary_hash`, `timeout_per_batch`,
+  // `extra_binaries` from `clang_coverage_binary`, `has_input_wildcards` from
+  // `binary`, and `knobs` from `knobs_file`). Returns an error if a field is
+  // invalid or if a file needed for a derived field cannot be read; `this` may
+  // then be partially updated.
+  absl::Status PostProcess();
   // Reads `knobs` from `knobs_file`. Does nothing if the `knobs_file` is empty.
-  void ReadKnobsFileIfSpecified();
+  // Returns an error if the file cannot be read.
+  absl::Status ReadKnobsFileIfSpecified();
   // Updates `this` with `config` obtained from the target binary.
   // FUZZTEST_CHECK-fails if the fields are non-default and inconsistent with
   // the corresponding values in `config`.
@@ -131,7 +140,8 @@ struct Environment {
   // unchanged.
   void UpdateTimeoutPerBatchIfEqualTo(size_t val);
   // If `binary_hash` is empty, updates it using the file in `coverage_binary`.
-  void UpdateBinaryHashIfEmpty();
+  // Returns an error if the file cannot be read.
+  absl::Status UpdateBinaryHashIfEmpty();
 
   std::vector<std::string> CreateFlags() const;
 };

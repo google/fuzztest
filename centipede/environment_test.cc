@@ -19,11 +19,21 @@
 #include <string_view>
 #include <vector>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/status/status.h"
 #include "absl/time/time.h"
+#include "./centipede/knobs.h"
+#include "./centipede/util.h"
+#include "./common/test_util.h"
 #include "./fuzztest/internal/configuration.h"
 
 namespace fuzztest::internal {
+namespace {
+
+using ::testing::ElementsAre;
+
+const KnobId kTestKnob = Knobs::NewId("test_knob");
 
 TEST(Environment, UpdateForExperiment) {
   Environment env;
@@ -241,4 +251,136 @@ TEST(Environment, PreservesReplayAttemptsWhenExplicitlySet) {
   EXPECT_EQ(env.replay_crash_attempts, 10);
 }
 
+TEST(Environment, PostProcessAppliesJOverride) {
+  Environment env;
+  env.j = 4;
+  env.total_shards = 10;
+  env.num_threads = 2;
+  env.my_shard_index = 5;
+
+  EXPECT_EQ(env.PostProcess(), absl::OkStatus());
+  EXPECT_EQ(env.total_shards, 4);
+  EXPECT_EQ(env.num_threads, 4);
+  EXPECT_EQ(env.my_shard_index, 0);
+}
+
+TEST(Environment, PostProcessRejectsInvalidShardAndBatchConfigurations) {
+  {
+    Environment env;
+    env.total_shards = 0;
+    EXPECT_EQ(env.PostProcess().code(), absl::StatusCode::kInvalidArgument);
+  }
+  {
+    Environment env;
+    env.batch_size = 0;
+    EXPECT_EQ(env.PostProcess().code(), absl::StatusCode::kInvalidArgument);
+  }
+  {
+    Environment env;
+    env.num_threads = 0;
+    EXPECT_EQ(env.PostProcess().code(), absl::StatusCode::kInvalidArgument);
+  }
+  {
+    Environment env;
+    env.total_shards = 2;
+    env.num_threads = 3;
+    EXPECT_EQ(env.PostProcess().code(), absl::StatusCode::kInvalidArgument);
+  }
+  {
+    Environment env;
+    env.total_shards = 3;
+    env.num_threads = 2;
+    env.my_shard_index = 2;
+    EXPECT_EQ(env.PostProcess().code(), absl::StatusCode::kInvalidArgument);
+  }
+}
+
+TEST(Environment, PostProcessDerivesCoverageBinaryAndHashFromBinary) {
+  TempDir tmp_dir("environment_post_process_binary");
+  const std::string bin_path = tmp_dir.GetFilePath("my_target");
+  WriteToLocalFile(bin_path, "fake_binary_contents");
+
+  Environment env;
+  env.binary = bin_path + " --some_flag=1";
+
+  EXPECT_EQ(env.PostProcess(), absl::OkStatus());
+  EXPECT_EQ(env.coverage_binary, bin_path);
+  EXPECT_EQ(env.binary_name, "my_target");
+  EXPECT_EQ(env.binary_hash, HashOfFileContents(bin_path));
+}
+
+TEST(Environment, PostProcessFailsOnUnreadableCoverageBinary) {
+  TempDir tmp_dir("environment_post_process_unreadable_binary");
+
+  Environment env;
+  env.binary = tmp_dir.GetFilePath("does_not_exist") + " --some_flag=1";
+
+  EXPECT_FALSE(env.PostProcess().ok());
+  EXPECT_EQ(env.binary_hash, "");
+}
+
+TEST(Environment, PostProcessPreservesExplicitCoverageBinaryAndHash) {
+  Environment env;
+  env.binary = "/dir/main_bin --flag";
+  env.coverage_binary = "/other/dir/cov_bin";
+  env.binary_hash = "EXPLICIT_HASH";
+
+  EXPECT_EQ(env.PostProcess(), absl::OkStatus());
+  EXPECT_EQ(env.coverage_binary, "/other/dir/cov_bin");
+  EXPECT_EQ(env.binary_name, "cov_bin");
+  EXPECT_EQ(env.binary_hash, "EXPLICIT_HASH");
+}
+
+TEST(Environment, PostProcessComputesDefaultTimeoutPerBatch) {
+  Environment env;
+  env.timeout_per_input = 60;
+  env.batch_size = 1000;
+
+  EXPECT_EQ(env.PostProcess(), absl::OkStatus());
+  EXPECT_GT(env.timeout_per_batch, 0);
+}
+
+TEST(Environment, PostProcessAppendsClangCoverageBinaryToExtraBinaries) {
+  Environment env;
+  env.extra_binaries = {"/dir/extra1"};
+  env.clang_coverage_binary = "/dir/clang_cov_bin";
+
+  EXPECT_EQ(env.PostProcess(), absl::OkStatus());
+  EXPECT_THAT(env.extra_binaries,
+              ElementsAre("/dir/extra1", "/dir/clang_cov_bin"));
+}
+
+TEST(Environment, PostProcessDetectsInputWildcardsAndForcesSingleBatchSize) {
+  Environment env;
+  env.binary = "/dir/standalone_target @@";
+  env.binary_hash = "EXPLICIT_HASH";
+  env.batch_size = 500;
+
+  EXPECT_EQ(env.PostProcess(), absl::OkStatus());
+  EXPECT_TRUE(env.has_input_wildcards);
+  EXPECT_EQ(env.batch_size, 1);
+}
+
+TEST(Environment, PostProcessReadsKnobsFileWhenSpecified) {
+  TempDir tmp_dir("environment_post_process_knobs");
+  const std::string knobs_path = tmp_dir.GetFilePath("knobs.bin");
+  WriteToLocalFile(knobs_path, std::string(Knobs::kNumKnobs, '\x2a'));
+
+  Environment env;
+  env.knobs_file = knobs_path;
+
+  EXPECT_EQ(env.PostProcess(), absl::OkStatus());
+  EXPECT_EQ(env.knobs.Value(kTestKnob), 0x2a);
+}
+
+TEST(Environment, PostProcessFailsOnUnreadableKnobsFile) {
+  TempDir tmp_dir("environment_post_process_unreadable_knobs");
+
+  Environment env;
+  env.knobs_file = tmp_dir.GetFilePath("does_not_exist");
+
+  EXPECT_FALSE(env.PostProcess().ok());
+}
+
+}  // namespace
 }  // namespace fuzztest::internal
