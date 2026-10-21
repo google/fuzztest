@@ -15,15 +15,32 @@
 #include "./centipede/environment.h"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/flags/commandlineflag.h"
+#include "absl/flags/reflection.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "./centipede/environment_flags.h"
+#include "./centipede/knobs.h"
+#include "./centipede/util.h"
+#include "./common/test_util.h"
 #include "./fuzztest/internal/configuration.h"
 
 namespace fuzztest::internal {
+namespace {
+
+using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+
+const KnobId kTestKnob = Knobs::NewId("test_knob");
 
 TEST(Environment, UpdateForExperiment) {
   Environment env;
@@ -245,4 +262,374 @@ TEST(Environment, PreservesReplayAttemptsWhenExplicitlySet) {
   EXPECT_EQ(env.replay_crash_attempts, 10);
 }
 
+TEST(Environment, PostProcessFromFlagsAppliesJOverride) {
+  Environment env;
+  env.j = 4;
+  env.total_shards = 10;
+  env.num_threads = 2;
+  env.my_shard_index = 5;
+
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_EQ(env.total_shards, 4);
+  EXPECT_EQ(env.num_threads, 4);
+  EXPECT_EQ(env.my_shard_index, 0);
+}
+
+TEST(Environment,
+     PostProcessFromFlagsRejectsInvalidShardAndBatchConfigurations) {
+  {
+    Environment env;
+    env.total_shards = 0;
+    const absl::Status status = env.PostProcessFromFlags();
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), HasSubstr("total_shards must be at least 1"));
+  }
+  {
+    Environment env;
+    env.batch_size = 0;
+    const absl::Status status = env.PostProcessFromFlags();
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), HasSubstr("batch_size must be at least 1"));
+  }
+  {
+    Environment env;
+    env.num_threads = 0;
+    const absl::Status status = env.PostProcessFromFlags();
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), HasSubstr("num_threads must be at least 1"));
+  }
+  {
+    Environment env;
+    env.total_shards = 2;
+    env.num_threads = 3;
+    const absl::Status status = env.PostProcessFromFlags();
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(),
+                HasSubstr("num_threads (3) must not exceed total_shards (2)"));
+  }
+  {
+    Environment env;
+    env.total_shards = 3;
+    env.num_threads = 2;
+    env.my_shard_index = 2;
+    const absl::Status status = env.PostProcessFromFlags();
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(
+        status.message(),
+        HasSubstr(
+            "my_shard_index (2) + num_threads (2) must not exceed total_shards "
+            "(3)"));
+  }
+}
+
+TEST(Environment, PostProcessFromFlagsDerivesCoverageBinaryAndHashFromBinary) {
+  TempDir tmp_dir("environment_post_process_binary");
+  const std::string bin_path = tmp_dir.GetFilePath("my_target");
+  WriteToLocalFile(bin_path, "fake_binary_contents");
+
+  Environment env;
+  env.binary = bin_path + " --some_flag=1";
+
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_EQ(env.coverage_binary, bin_path);
+  EXPECT_EQ(env.binary_name, "my_target");
+  EXPECT_EQ(env.binary_hash, HashOfFileContents(bin_path));
+}
+
+TEST(Environment, PostProcessFromFlagsFailsOnUnreadableCoverageBinary) {
+  TempDir tmp_dir("environment_post_process_unreadable_binary");
+
+  {
+    Environment env;
+    env.binary = tmp_dir.GetFilePath("does_not_exist") + " --some_flag=1";
+
+    const absl::Status status = env.PostProcessFromFlags();
+    EXPECT_FALSE(status.ok());
+    EXPECT_THAT(status.message(), HasSubstr("--binary"));
+    EXPECT_EQ(env.coverage_binary, "");
+    EXPECT_EQ(env.binary_name, "");
+    EXPECT_EQ(env.binary_hash, "");
+  }
+  {
+    Environment env;
+    env.coverage_binary = tmp_dir.GetFilePath("does_not_exist");
+
+    const absl::Status status = env.PostProcessFromFlags();
+    EXPECT_FALSE(status.ok());
+    EXPECT_THAT(status.message(), HasSubstr("--coverage_binary"));
+    EXPECT_EQ(env.binary_name, "");
+    EXPECT_EQ(env.binary_hash, "");
+  }
+}
+
+TEST(Environment, PostProcessFromFlagsPreservesExplicitCoverageBinaryAndHash) {
+  Environment env;
+  env.binary = "/dir/main_bin --flag";
+  env.coverage_binary = "/other/dir/cov_bin";
+  env.binary_hash = "EXPLICIT_HASH";
+
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_EQ(env.coverage_binary, "/other/dir/cov_bin");
+  EXPECT_EQ(env.binary_name, "cov_bin");
+  EXPECT_EQ(env.binary_hash, "EXPLICIT_HASH");
+}
+
+TEST(Environment, PostProcessFromFlagsComputesDefaultTimeoutPerBatch) {
+  Environment env;
+  env.timeout_per_input = 60;
+  env.batch_size = 1000;
+
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_GT(env.timeout_per_batch, 0);
+}
+
+TEST(Environment,
+     PostProcessFromFlagsAppendsClangCoverageBinaryToExtraBinaries) {
+  Environment env;
+  env.extra_binaries = {"/dir/extra1"};
+  env.clang_coverage_binary = "/dir/clang_cov_bin";
+
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_THAT(env.extra_binaries,
+              ElementsAre("/dir/extra1", "/dir/clang_cov_bin"));
+}
+
+TEST(Environment,
+     PostProcessFromFlagsDetectsInputWildcardsAndForcesSingleBatchSize) {
+  Environment env;
+  env.binary = "/dir/standalone_target @@";
+  env.binary_hash = "EXPLICIT_HASH";
+  env.batch_size = 500;
+
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_TRUE(env.has_input_wildcards);
+  EXPECT_EQ(env.batch_size, 1);
+}
+
+TEST(Environment, PostProcessFromFlagsReadsKnobsFileWhenSpecified) {
+  TempDir tmp_dir("environment_post_process_knobs");
+  const std::string knobs_path = tmp_dir.GetFilePath("knobs.bin");
+  WriteToLocalFile(knobs_path, std::string(Knobs::kNumKnobs, '\x2a'));
+
+  Environment env;
+  env.knobs_file = knobs_path;
+
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_EQ(env.knobs.Value(kTestKnob), 0x2a);
+}
+
+TEST(Environment, PostProcessFromFlagsFailsOnUnreadableKnobsFile) {
+  TempDir tmp_dir("environment_post_process_unreadable_knobs");
+
+  Environment env;
+  env.knobs_file = tmp_dir.GetFilePath("does_not_exist");
+
+  const absl::Status status = env.PostProcessFromFlags();
+  EXPECT_FALSE(status.ok());
+  EXPECT_THAT(status.message(), HasSubstr("--knobs_file"));
+}
+
+TEST(Environment,
+     PostProcessFromFlagsDoesNotDuplicateExistingClangCoverageBinary) {
+  Environment env;
+  env.extra_binaries = {"/dir/extra1", "/dir/clang_cov_bin"};
+  env.clang_coverage_binary = "/dir/clang_cov_bin";
+
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_THAT(env.extra_binaries,
+              ElementsAre("/dir/extra1", "/dir/clang_cov_bin"));
+}
+
+TEST(Environment, PostProcessFromFlagsIsRepeatableAndRevalidates) {
+  Environment env;
+  env.extra_binaries = {"/dir/extra1"};
+  env.clang_coverage_binary = "/dir/clang_cov_bin";
+
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_THAT(env.extra_binaries,
+              ElementsAre("/dir/extra1", "/dir/clang_cov_bin"));
+
+  // Calling again without modifications is idempotent.
+  EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+  EXPECT_THAT(env.extra_binaries,
+              ElementsAre("/dir/extra1", "/dir/clang_cov_bin"));
+
+  // Subsequent calls re-validate modified fields.
+  env.total_shards = 0;
+  EXPECT_EQ(env.PostProcessFromFlags().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(env.extra_binaries,
+              ElementsAre("/dir/extra1", "/dir/clang_cov_bin"));
+}
+
+TEST(Environment, PostProcessFromFlagsFailureLeavesFieldsUnchangedForRetry) {
+  TempDir tmp_dir("environment_post_process_retry");
+  const std::string valid_bin = tmp_dir.GetFilePath("valid_bin");
+  WriteToLocalFile(valid_bin, "fake_binary_contents");
+
+  // Unreadable derived binary does not leave stale coverage_binary.
+  {
+    Environment env;
+    env.binary = tmp_dir.GetFilePath("does_not_exist");
+    EXPECT_FALSE(env.PostProcessFromFlags().ok());
+    EXPECT_EQ(env.coverage_binary, "");
+    EXPECT_EQ(env.binary_name, "");
+
+    env.binary = valid_bin;
+    EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+    EXPECT_EQ(env.coverage_binary, valid_bin);
+    EXPECT_EQ(env.binary_name, "valid_bin");
+    EXPECT_EQ(env.binary_hash, HashOfFileContents(valid_bin));
+  }
+
+  // Unreadable knobs file does not commit j override, binary_hash, or
+  // extra_binaries.
+  {
+    Environment env;
+    env.j = 4;
+    env.total_shards = 10;
+    env.num_threads = 2;
+    env.my_shard_index = 5;
+    env.binary = valid_bin;
+    env.clang_coverage_binary = "/dir/clang_cov_bin";
+    env.knobs_file = tmp_dir.GetFilePath("does_not_exist");
+
+    EXPECT_FALSE(env.PostProcessFromFlags().ok());
+    EXPECT_EQ(env.total_shards, 10);
+    EXPECT_EQ(env.num_threads, 2);
+    EXPECT_EQ(env.my_shard_index, 5);
+    EXPECT_EQ(env.coverage_binary, "");
+    EXPECT_EQ(env.binary_name, "");
+    EXPECT_EQ(env.binary_hash, "");
+    EXPECT_THAT(env.extra_binaries, ElementsAre());
+
+    env.j = 0;
+    env.knobs_file.clear();
+    EXPECT_EQ(env.PostProcessFromFlags(), absl::OkStatus());
+    EXPECT_EQ(env.total_shards, 10);
+    EXPECT_EQ(env.num_threads, 2);
+    EXPECT_EQ(env.my_shard_index, 5);
+    EXPECT_THAT(env.extra_binaries, ElementsAre("/dir/clang_cov_bin"));
+  }
+}
+
+TEST(Environment, CreateFromFlagsParsesValuesAndRoundTripsCreateFlags) {
+  {
+    const absl::StatusOr<Environment> env = Environment::CreateFromFlags({});
+    ASSERT_TRUE(env.ok()) << env.status();
+  }
+
+  Environment original;
+  original.workdir = "/tmp/workdir";
+  original.coverage_binary = "/fake/dir/custom_cov_bin";
+  original.binary_hash = "CUSTOM_HASH";
+  original.corpus_dir = {"/tmp/out", "/tmp/in"};
+  original.first_corpus_dir_output_only = true;
+  original.fuzztest_update_corpus_database = true;
+  original.runner_cleanup_timeout = absl::Seconds(30);
+  original.stop_at = absl::FromUnixSeconds(1700000000);
+  original.user_feature_domain_mask = 0x1;
+  original.telemetry_frequency = -2;
+  original.num_runs = 42;
+
+  const std::vector<std::string> flags = original.CreateFlags();
+  std::vector<absl::string_view> flag_views(flags.begin(), flags.end());
+  {
+    const absl::StatusOr<Environment> round_tripped =
+        Environment::CreateFromFlags(flag_views);
+    ASSERT_TRUE(round_tripped.ok()) << round_tripped.status();
+    EXPECT_EQ(round_tripped->fuzztest_update_corpus_database, true);
+  }
+  // Last value wins when a flag is repeated.
+  flag_views.push_back("--num_runs=99");
+  // Empty string clears an optional flag.
+  flag_views.push_back("--fuzztest_update_corpus_database=");
+
+  const absl::StatusOr<Environment> parsed =
+      Environment::CreateFromFlags(flag_views);
+  ASSERT_TRUE(parsed.ok()) << parsed.status();
+  EXPECT_EQ(parsed->workdir, "/tmp/workdir");
+  EXPECT_EQ(parsed->coverage_binary, "/fake/dir/custom_cov_bin");
+  EXPECT_EQ(parsed->binary_name, "custom_cov_bin");
+  EXPECT_EQ(parsed->binary_hash, "CUSTOM_HASH");
+  EXPECT_THAT(parsed->corpus_dir, ElementsAre("/tmp/out", "/tmp/in"));
+  EXPECT_TRUE(parsed->first_corpus_dir_output_only);
+  EXPECT_FALSE(parsed->fuzztest_update_corpus_database.has_value());
+  EXPECT_EQ(parsed->runner_cleanup_timeout, absl::Seconds(30));
+  EXPECT_EQ(parsed->stop_at, absl::FromUnixSeconds(1700000000));
+  EXPECT_EQ(parsed->user_feature_domain_mask, 0x1);
+  EXPECT_EQ(parsed->telemetry_frequency, -2);
+  EXPECT_EQ(parsed->num_runs, 99);
+}
+
+TEST(Environment, CreateFromFlagsRejectsMalformedUnknownAndInvalidFlags) {
+  for (const absl::string_view bad :
+       {"positional_arg", "--", "-", "--=1", "--exit_on_crash", "-num_runs=2",
+        "--num_runs"}) {
+    const absl::StatusOr<Environment> env = Environment::CreateFromFlags({bad});
+    EXPECT_EQ(env.status().code(), absl::StatusCode::kInvalidArgument) << bad;
+    EXPECT_THAT(env.status().message(), HasSubstr("--flag=value")) << bad;
+  }
+
+  for (const absl::string_view bad :
+       {"--num_runs=not_a_number", "--exit_on_crash=maybe",
+        "--exit_on_crash="}) {
+    const absl::StatusOr<Environment> env = Environment::CreateFromFlags({bad});
+    EXPECT_EQ(env.status().code(), absl::StatusCode::kInvalidArgument) << bad;
+    EXPECT_THAT(env.status().message(), HasSubstr("Failed to parse value"))
+        << bad;
+  }
+
+  {
+    const absl::StatusOr<Environment> env = Environment::CreateFromFlags(
+        {"--num_runs=not_a_number", "--num_runs=1"});
+    EXPECT_EQ(env.status().code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(env.status().message(), HasSubstr("Failed to parse value"));
+  }
+
+  {
+    const absl::StatusOr<Environment> env =
+        Environment::CreateFromFlags({"--stop_after=5s", "--unknown_flag=1"});
+    EXPECT_EQ(env.status().code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(env.status().message(),
+                HasSubstr("Unknown Centipede flag: --stop_after=5s, "
+                          "--unknown_flag=1"));
+  }
+
+  {
+    const absl::StatusOr<Environment> env =
+        Environment::CreateFromFlags({"--total_shards=1", "--num_threads=2"});
+    EXPECT_EQ(env.status().code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(env.status().message(),
+                HasSubstr("num_threads (2) must not exceed total_shards (1)"));
+  }
+}
+
+TEST(Environment,
+     CreateFromFlagsRoundTripsPostProcessedClangCoverageBinaryWithoutDupes) {
+  Environment original;
+  original.clang_coverage_binary = "/fake/dir/clang_cov_bin";
+  ASSERT_EQ(original.PostProcessFromFlags(), absl::OkStatus());
+
+  const std::vector<std::string> flags = original.CreateFlags();
+  const std::vector<absl::string_view> flag_views(flags.begin(), flags.end());
+  const absl::StatusOr<Environment> parsed =
+      Environment::CreateFromFlags(flag_views);
+  ASSERT_TRUE(parsed.ok()) << parsed.status();
+  EXPECT_THAT(parsed->extra_binaries, ElementsAre("/fake/dir/clang_cov_bin"));
+}
+
+TEST(Environment, CreateEnvironmentFromFlagsAbortsOnInvalidSetting) {
+  EXPECT_DEATH(
+      {
+        absl::CommandLineFlag* flag = absl::FindCommandLineFlag("total_shards");
+        ASSERT_NE(flag, nullptr);
+        std::string error;
+        ASSERT_TRUE(flag->ParseFrom("0", &error)) << error;
+        (void)CreateEnvironmentFromFlags();
+      },
+      "total_shards must be at least 1");
+}
+
+}  // namespace
 }  // namespace fuzztest::internal

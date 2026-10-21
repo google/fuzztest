@@ -663,7 +663,6 @@ cc_library(
         ":centipede_flags",
         ":environment",
         "@abseil-cpp//absl/flags:flag",
-        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
         "@com_google_fuzztest//common:logging",
     ],
@@ -778,13 +777,16 @@ cc_library(
         ":centipede_flags",
         ":feature",
         ":knobs",
-        ":util",
         "@abseil-cpp//absl/base:no_destructor",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/flags:marshalling",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
+        "@abseil-cpp//absl/types:span",
         "@com_google_fuzztest//common:defs",
+        "@com_google_fuzztest//common:hash",
         "@com_google_fuzztest//common:logging",
         "@com_google_fuzztest//common:remote_file",
         "@com_google_fuzztest//common:status_macros",
@@ -1080,6 +1082,23 @@ config_setting(
 )
 
 cc_library(
+    name = "engine_controller_in_process",
+    srcs = ["engine_controller_in_process.cc"],
+    hdrs = ["engine_controller_abi.h"],
+    deps = [
+        ":centipede_callbacks",
+        ":centipede_default_callbacks",
+        ":centipede_interface",
+        ":engine_abi",
+        ":environment",
+        ":in_process_centipede_callbacks",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings",
+        "@com_google_fuzztest//common:logging",
+    ],
+)
+
+cc_library(
     name = "engine_controller_with_subprocess",
     srcs = ["engine_controller_with_subprocess.cc"],
     hdrs = ["engine_controller_abi.h"],
@@ -1357,11 +1376,44 @@ cc_test(
 )
 
 cc_test(
+    name = "engine_controller_in_process_test",
+    srcs = ["engine_controller_in_process_test.cc"],
+    data = [
+        "@com_google_fuzztest//centipede/testing:test_binary_for_engine_testing",
+    ],
+    deps = [
+        ":engine_abi",
+        ":engine_controller_in_process",
+        ":environment",
+        ":util",
+        ":workdir",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/flags:marshalling",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/synchronization",
+        "@abseil-cpp//absl/time",
+        "@com_google_fuzztest//common:defs",
+        "@com_google_fuzztest//common:hash",
+        "@com_google_fuzztest//common:test_util",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "environment_test",
     srcs = ["environment_test.cc"],
     deps = [
         ":environment",
+        ":environment_flags",
+        ":knobs",
+        ":util",
+        "@abseil-cpp//absl/flags:commandlineflag",
+        "@abseil-cpp//absl/flags:reflection",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings:string_view",
         "@abseil-cpp//absl/time",
+        "@com_google_fuzztest//common:test_util",
         "@com_google_fuzztest//fuzztest/internal:configuration",
         "@googletest//:gtest_main",
     ],

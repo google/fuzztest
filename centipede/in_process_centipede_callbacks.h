@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>  // NOLINT: for std::thread::id and std::this_thread
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -33,6 +34,7 @@
 #include "./centipede/runner_result.h"
 #include "./centipede/stop.h"
 #include "./common/defs.h"
+#include "./common/logging.h"
 
 namespace fuzztest::internal {
 
@@ -144,22 +146,39 @@ class InProcessCentipedeCallbacks : public CentipedeCallbacks {
 
 // Factory that creates `InProcessCentipedeCallbacks` instances backed by
 // `adapter_manager`.
+//
+// `create()` and `destroy()` currently require being called on the thread that
+// constructed the factory, and `create()` requires `env.num_threads == 1`.
+// These checks are due to the current `engine_abi.h` contract, which is overly
+// restrictive at the engine level and should be lifted later. Under this
+// restriction, `MinimizeCrash()` does not work in-process because it runs
+// callbacks on a `ThreadPool` even when `num_threads == 1`.
 class InProcessCentipedeCallbacksFactory : public CentipedeCallbacksFactory {
  public:
   explicit InProcessCentipedeCallbacksFactory(
       const FuzzTestAdapterManager* absl_nonnull adapter_manager)
-      : adapter_manager_(adapter_manager) {}
+      : adapter_manager_(adapter_manager),
+        owner_thread_(std::this_thread::get_id()) {}
 
   CentipedeCallbacks* absl_nonnull create(
       const Environment& env, StopCondition& stop_condition) override {
+    FUZZTEST_CHECK_EQ(std::this_thread::get_id(), owner_thread_)
+        << "InProcessCentipedeCallbacks must be created on the owning thread";
+    FUZZTEST_CHECK_EQ(env.num_threads, 1)
+        << "InProcessCentipedeCallbacks requires num_threads == 1";
     return new InProcessCentipedeCallbacks(env, stop_condition,
                                            adapter_manager_);
   }
 
-  void destroy(CentipedeCallbacks* callbacks) override { delete callbacks; }
+  void destroy(CentipedeCallbacks* callbacks) override {
+    FUZZTEST_CHECK_EQ(std::this_thread::get_id(), owner_thread_)
+        << "InProcessCentipedeCallbacks must be destroyed on the owning thread";
+    delete callbacks;
+  }
 
  private:
   const FuzzTestAdapterManager* absl_nonnull adapter_manager_;
+  std::thread::id owner_thread_;
 };
 
 }  // namespace fuzztest::internal
