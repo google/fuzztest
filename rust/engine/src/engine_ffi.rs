@@ -659,6 +659,8 @@ pub struct FuzzTestAdapter {
     >,
 
     /// [Optional] Updates the test `input` metadata from serialized `metadata`.
+    /// May be called before `mutate`/`cross_over` for origin inputs, or before
+    /// `execute` with previously serialized metadata for `input`.
     pub update_input_metadata: Option<
         unsafe extern "C" fn(
             ctx: *mut FuzzTestAdapterCtx,

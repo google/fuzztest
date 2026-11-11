@@ -20,7 +20,6 @@
 #include "./centipede/mutation_data.h"
 #include "./centipede/shared_memory_blob_sequence.h"
 #include "./common/defs.h"
-#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 
@@ -36,25 +35,33 @@ enum Tags : Blob::SizeAndTagT {
   kTagDataInput,
 };
 
-// Writes `inputs` to `blobseq`, returns the number of inputs written.
+// Writes `inputs` (with optional per-input `metadata`) to `blobseq`, returning
+// the number of inputs written.
 static size_t WriteInputs(absl::Span<const ByteSpan> inputs,
+                          absl::Span<const ByteSpan> metadata,
                           BlobSequence& blobseq) {
   size_t num_inputs = inputs.size();
   if (!blobseq.Write(kTagNumInputs, num_inputs)) return 0;
   size_t result = 0;
-  for (const auto &input : inputs) {
-    if (!blobseq.Write({kTagDataInput, input.size(), input.data()}))
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (!metadata.empty() && !metadata[i].empty()) {
+      if (!blobseq.Write({kTagExecutionMetadata, metadata[i].size(),
+                          metadata[i].data()})) {
+        return result;
+      }
+    }
+    if (!blobseq.Write({kTagDataInput, inputs[i].size(), inputs[i].data()}))
       return result;
     ++result;
   }
   return result;
 }
 
-static bool WriteMetadataFromRefOrDefault(const ExecutionMetadata *metadata,
-                                          BlobSequence &blobseq) {
+static bool WriteMetadataFromRefOrDefault(const ByteArray* metadata,
+                                          BlobSequence& blobseq) {
   if (metadata != nullptr) {
-    return blobseq.Write({kTagExecutionMetadata, metadata->cmp_data.size(),
-                          metadata->cmp_data.data()});
+    return blobseq.Write(
+        {kTagExecutionMetadata, metadata->size(), metadata->data()});
   }
   return blobseq.Write({kTagExecutionMetadata, 0, nullptr});
 }
@@ -78,8 +85,15 @@ static size_t WriteInputs(absl::Span<const MutationInputRef> inputs,
 
 size_t RequestExecution(absl::Span<const ByteSpan> inputs,
                         BlobSequence& blobseq) {
+  return RequestExecution(inputs, /*metadata=*/{}, blobseq);
+}
+
+size_t RequestExecution(absl::Span<const ByteSpan> inputs,
+                        absl::Span<const ByteSpan> metadata,
+                        BlobSequence& blobseq) {
+  if (!metadata.empty() && metadata.size() != inputs.size()) return 0;
   if (!blobseq.Write({kTagExecution, 0, nullptr})) return 0;
-  return WriteInputs(inputs, blobseq);
+  return WriteInputs(inputs, metadata, blobseq);
 }
 
 size_t RequestMutation(size_t num_mutants,
@@ -108,9 +122,9 @@ bool IsNumMutants(Blob blob, size_t &num_mutants) {
   return true;
 }
 
-bool IsExecutionMetadata(Blob blob, ExecutionMetadata &metadata) {
+bool IsExecutionMetadata(Blob blob, ByteSpan& metadata) {
   if (blob.tag != kTagExecutionMetadata) return false;
-  metadata.cmp_data.assign(blob.data, blob.data + blob.size);
+  metadata = {blob.data, blob.size};
   return true;
 }
 

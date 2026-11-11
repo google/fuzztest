@@ -120,6 +120,9 @@ class WorkDir {
   PathShards CrashMetadataDirPaths() const;
   // Returns the paths for the sharded corpus file.
   PathShards CorpusFilePaths() const;
+  // Returns the paths for the sharded input metadata file. Stored at the
+  // binary-independent workdir root alongside the corpus files.
+  PathShards InputMetadataFilePaths() const;
   // Returns the paths for the sharded distilled corpus file.
   PathShards DistilledCorpusFilePaths() const;
   // Returns the paths for the sharded features file.

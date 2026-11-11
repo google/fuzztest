@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "./centipede/corpus_io.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -22,12 +23,14 @@
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "./centipede/feature.h"
 #include "./centipede/rusage_profiler.h"
 #include "./centipede/util.h"
+#include "./centipede/workdir.h"
 #include "./common/blob_file.h"
 #include "./common/defs.h"
 #include "./common/hash.h"
@@ -152,6 +155,41 @@ void ExportCorpus(absl::Span<const std::string> sharded_file_paths,
     }
     FUZZTEST_LOG(INFO) << "Exported " << num_read << " inputs from " << file;
   }
+}
+
+absl::flat_hash_map<std::string, ByteArray> ReadInputMetadata(
+    absl::Span<const std::string> metadata_paths) {
+  absl::flat_hash_map<std::string, ByteArray> hash_to_metadata;
+  for (const std::string& path : metadata_paths) {
+    if (path.empty() || !RemotePathExists(path)) continue;
+    auto reader = DefaultBlobFileReaderFactory();
+    FUZZTEST_CHECK_OK(reader->Open(path)) << VV(path);
+    ByteSpan blob;
+    while (reader->Read(blob).ok()) {
+      if (blob.size() < kHashLen) continue;
+      ByteArray metadata;
+      std::string hash = UnpackInputMetadataAndHash(blob, &metadata);
+      hash_to_metadata[std::move(hash)] = std::move(metadata);
+    }
+  }
+  return hash_to_metadata;
+}
+
+absl::flat_hash_map<std::string, ByteArray> ReadInputMetadataFromDir(
+    std::string_view dir) {
+  if (dir.empty() || !RemotePathIsDirectory(dir)) return {};
+  const auto metadata_file_paths =
+      WorkDir{dir, "", "", 0}.InputMetadataFilePaths();
+  const auto files = RemoteListFiles(dir, /*recursively=*/false);
+  FUZZTEST_CHECK_OK(files.status()) << VV(dir);
+  std::vector<std::string> metadata_paths;
+  for (const std::string& path : *files) {
+    if (metadata_file_paths.GetShardIndex(path).has_value()) {
+      metadata_paths.push_back(path);
+    }
+  }
+  std::sort(metadata_paths.begin(), metadata_paths.end());
+  return ReadInputMetadata(metadata_paths);
 }
 
 }  // namespace fuzztest::internal

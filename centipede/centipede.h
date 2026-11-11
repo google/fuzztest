@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
@@ -51,7 +52,9 @@ class Centipede {
  public:
   Centipede(const Environment& env, CentipedeCallbacks& user_callbacks,
             const BinaryInfo& binary_info, CoverageLogger& coverage_logger,
-            std::atomic<Stats>& stats, StopCondition& stop_condition);
+            std::atomic<Stats>& stats, StopCondition& stop_condition,
+            const absl::flat_hash_map<std::string, ByteArray>* absl_nullable
+                shared_input_metadata = nullptr);
   virtual ~Centipede() = default;
 
   // Non-copyable and non-movable.
@@ -62,6 +65,9 @@ class Centipede {
 
   // Main loop.
   void FuzzingLoop();
+
+  // Returns the number of input metadata entries written by this instance.
+  size_t num_saved_input_metadata() const { return num_saved_input_metadata_; }
 
   // Saves the sharded corpus into `dir`, one file per input.
   static void CorpusToFiles(const Environment &env, std::string_view dir);
@@ -77,34 +83,56 @@ class Centipede {
                                      std::string_view dir);
 
  private:
+  struct BatchOutputFiles {
+    BlobFileWriter* absl_nullable corpus = nullptr;
+    BlobFileWriter* absl_nullable features = nullptr;
+    BlobFileWriter* absl_nullable unconditional_features = nullptr;
+    BlobFileWriter* absl_nullable metadata = nullptr;
+    BlobFileWriter* absl_nullable unconditional_metadata = nullptr;
+  };
+
   // Executes inputs from `mutants` and update the corpus.
   // For every input, its pruned features are written to
-  // `unconditional_features_file`, (if that's non-null).
+  // `outputs.unconditional_features` (if non-null), and its non-empty metadata
+  // is written to `outputs.unconditional_metadata` (if non-null).
   // For every input that caused new features to be observed:
   //   * the input is added to the corpus (corpus_ and fs_ are updated).
-  //   * the input is written to `corpus_file` (if that's non-null).
-  //   * its features are written to `features_file` (if that's non-null).
+  //   * the input is written to `outputs.corpus` (if non-null).
+  //   * its features are written to `outputs.features` (if non-null).
+  //   * its non-empty metadata is written to `outputs.metadata` (if non-null).
+  // If `num_processed` is non-null, sets it to the number of leading inputs in
+  // `mutants` that were processed by `env_.binary` (including a failing input
+  // skipped on batch failure) and do not need to be re-run in a subsequent
+  // batch. `env_.extra_binaries` are executed on only this processed leading
+  // prefix of `mutants`, and feature/corpus updates are restricted to it, so
+  // callers that re-run the remaining tail do not execute tail inputs twice on
+  // `env_.extra_binaries`.
   // Returns true if new features were observed.
   // Post-condition: `batch_result.results.size()` == `mutants.size()`.
   bool RunBatch(absl::Span<const MutantRef> mutants,
-                BlobFileWriter* absl_nullable corpus_file,
-                BlobFileWriter* absl_nullable features_file,
-                BlobFileWriter* absl_nullable unconditional_features_file);
+                const BatchOutputFiles& outputs,
+                size_t* absl_nullable num_processed = nullptr);
   // Loads seed inputs from the user callbacks, execute them, and store them
-  // with the corresponding features into `corpus_file` and `features_file`.
-  void LoadSeedInputs(BlobFileWriter *absl_nonnull corpus_file,
-                      BlobFileWriter *absl_nonnull features_file);
+  // with the corresponding features and metadata into `corpus_file`,
+  // `features_file`, and `metadata_file`.
+  void LoadSeedInputs(BlobFileWriter* absl_nonnull corpus_file,
+                      BlobFileWriter* absl_nonnull features_file,
+                      BlobFileWriter* absl_nullable metadata_file);
   // Loads a shard `shard_index` from `load_env.workdir`.
   // Note: `load_env_` may be different from `env_`.
   // If `rerun` is true, then also re-runs any inputs
   // for which the features are not found in `load_env.workdir`.
-  void LoadShard(const Environment &load_env, size_t shard_index, bool rerun);
+  // If `load_metadata` is true, also loads persisted per-input metadata from
+  // `load_env.workdir`.
+  void LoadShard(const Environment& load_env, size_t shard_index, bool rerun,
+                 bool load_metadata = true);
   // Loads all the shards from corpus files in `load_env.workdir` in random
   // order. If `rerun_my_shard` is true, then also re-runs any inputs found in
   // `load_env.my_shard_index`th shard. Note: `load_env_` may be different from
   // `env_`.
-  void LoadAllShardsInRandomOrder(const Environment &load_env,
-                                  bool rerun_my_shard);
+  void LoadAllShardsInRandomOrder(const Environment& load_env,
+                                  bool rerun_my_shard,
+                                  bool load_metadata = true);
   // Runs all inputs from `to_rerun`, adds their features to the features file
   // of env_.my_shard_index, adds interesting inputs to the corpus.
   void Rerun(std::vector<ByteArray> &to_rerun);
@@ -143,6 +171,11 @@ class Centipede {
 
   // Returns true if `input` passes env_.input_filter.
   bool InputPassesFilter(ByteSpan input);
+  // Executes `binary` on `input_vec`, attaching inbound metadata to `Execute`
+  // if any input has loaded metadata.
+  bool ExecuteWithInboundMetadata(std::string_view binary,
+                                  absl::Span<const ByteSpan> input_vec,
+                                  BatchResult& batch_result);
   // Executes `binary` with `input_vec` and `batch_result` as input/output.
   // If the binary crashes, calls ReportCrash().
   // Returns true iff there were no crashes.
@@ -220,6 +253,14 @@ class Centipede {
   // Path and command for the input_filter.
   std::string input_filter_path_;
   Command input_filter_cmd_;
+
+  // Optional read-only input metadata loaded once across all shards (keyed by
+  // input hash). Not owned.
+  const absl::flat_hash_map<std::string, ByteArray>* absl_nullable
+      shared_input_metadata_ = nullptr;
+
+  // Number of input metadata entries written by this instance.
+  size_t num_saved_input_metadata_ = 0;
 
   // Resource usage stats collection & reporting.
   RUsageProfiler rusage_profiler_;

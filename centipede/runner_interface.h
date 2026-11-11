@@ -184,6 +184,17 @@ class RunnerCallbacks {
   virtual void* DeserializeInput(ByteSpan bytes) = 0;
   // Called when the runner is done with `input`.
   virtual void FreeInput(void* input) = 0;
+  // Called before `Execute(input)` with the non-empty custom metadata
+  // previously attached to `input`. Not called when inbound custom metadata is
+  // empty, so subclasses must not rely on it for per-input state reset.
+  // `metadata` does not outlive the call. The default implementation ignores
+  // it.
+  virtual void SetCustomMetadata(void* input, ByteSpan metadata);
+  // Called after `Execute(input)` when `Execute(input)` returns true (skipped
+  // when `Execute(input)` returns false for a rejected input). Returns the
+  // custom metadata to attach to `input`, or empty if none. The default
+  // implementation returns empty.
+  virtual ByteArray GetCustomMetadata(void* input);
   virtual ~RunnerCallbacks() = default;
 };
 

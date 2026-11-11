@@ -218,7 +218,8 @@ std::string Configuration::Serialize() const {
       SpaceFor(time_limit_str) + SpaceFor(time_budget_type_str) +
       SpaceFor(jobs) + SpaceFor(centipede_command) +
       SpaceFor(crashing_input_to_reproduce) + SpaceFor(replay_crash_attempts) +
-      SpaceFor(reproduction_command_template));
+      SpaceFor(reproduction_command_template) + SpaceFor(save_input_metadata) +
+      SpaceFor(load_input_metadata));
   size_t offset = 0;
   offset = WriteString(out, offset, corpus_database);
   offset = WriteString(out, offset, stats_root);
@@ -246,6 +247,8 @@ std::string Configuration::Serialize() const {
   offset = WriteOptionalString(out, offset, crashing_input_to_reproduce);
   offset = WriteIntegral(out, offset, replay_crash_attempts);
   offset = WriteOptionalString(out, offset, reproduction_command_template);
+  offset = WriteIntegral(out, offset, save_input_metadata);
+  offset = WriteIntegral(out, offset, load_input_metadata);
   FUZZTEST_CHECK_EQ(offset, out.size());
   return out;
 }
@@ -283,6 +286,8 @@ absl::StatusOr<Configuration> Configuration::Deserialize(
     ASSIGN_OR_RETURN(replay_crash_attempts, Consume<size_t>(serialized));
     ASSIGN_OR_RETURN(reproduction_command_template,
                      ConsumeOptionalString(serialized));
+    ASSIGN_OR_RETURN(save_input_metadata, Consume<bool>(serialized));
+    ASSIGN_OR_RETURN(load_input_metadata, Consume<bool>(serialized));
     if (!serialized.empty()) {
       return absl::InvalidArgumentError(
           "Buffer is not empty after consuming a serialized configuration.");
@@ -319,7 +324,9 @@ absl::StatusOr<Configuration> Configuration::Deserialize(
                          *std::move(centipede_command),
                          *std::move(crashing_input_to_reproduce),
                          *replay_crash_attempts,
-                         *std::move(reproduction_command_template)};
+                         *std::move(reproduction_command_template),
+                         *save_input_metadata,
+                         *load_input_metadata};
   }();
 }
 

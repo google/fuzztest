@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/types/span.h"
 #include "./centipede/feature.h"
 #include "./common/defs.h"
@@ -47,6 +48,18 @@ void ReadShard(std::string_view corpus_path, std::string_view features_path,
 // individual file in `out_dir`. The file names are the inputs' hashes.
 void ExportCorpus(absl::Span<const std::string> sharded_file_paths,
                   std::string_view out_dir);
+
+// Reads all `{metadata, hash}` records created by `PackInputMetadataAndHash()`
+// from `metadata_paths` into a map from input hash to serialized metadata.
+// Empty or non-existent paths are skipped. When multiple records share the same
+// hash, later records win.
+absl::flat_hash_map<std::string, ByteArray> ReadInputMetadata(
+    absl::Span<const std::string> metadata_paths);
+
+// Reads all sharded `input-metadata.*` files in `dir` (if `dir` exists and
+// contains any shards) via `ReadInputMetadata()`, in sorted shard-path order.
+absl::flat_hash_map<std::string, ByteArray> ReadInputMetadataFromDir(
+    std::string_view dir);
 
 }  // namespace fuzztest::internal
 
