@@ -58,6 +58,9 @@ class FakeRunnerCallbacks : public RunnerCallbacks {
     if (str == "crash_me") {
       CentipedeSetFailureDescription("runner_callbacks_crash");
     }
+    if (str == "reject_me") {
+      return false;
+    }
     return true;
   }
 
@@ -100,6 +103,19 @@ class FakeRunnerCallbacks : public RunnerCallbacks {
   void FreeInput(void* input) override {
     delete reinterpret_cast<std::string*>(input);
   }
+
+  void SetCustomMetadata(void* input, ByteSpan metadata) override {
+    received_custom_metadata_.push_back(ToString(metadata));
+  }
+
+  ByteArray GetCustomMetadata(void* input) override {
+    ++get_custom_metadata_calls_;
+    return next_custom_metadata_;
+  }
+
+  ByteArray next_custom_metadata_;
+  std::vector<std::string> received_custom_metadata_;
+  int get_custom_metadata_calls_ = 0;
 
  private:
   int next_seed_ = 0;
@@ -177,6 +193,106 @@ TEST(CreateFuzzTestAdapterManagerTest, AdapterDisablesTracingWhileAlive) {
     EXPECT_FALSE(GetCurrentThreadTraced());
   }
   EXPECT_TRUE(GetCurrentThreadTraced());
+}
+
+TEST(CreateFuzzTestAdapterManagerTest, RoundTripsCustomMetadata) {
+  FakeRunnerCallbacks runner_callbacks;
+  runner_callbacks.next_custom_metadata_ = ToByteArray("custom_payload");
+  const FuzzTestAdapterManager manager =
+      CreateFuzzTestAdapterManager(&runner_callbacks);
+  const Environment env = GetTestEnvironment();
+  StopCondition stop_condition;
+  InProcessCentipedeCallbacks callbacks(env, stop_condition, &manager);
+
+  const ByteArray input = ToByteArray("some_input");
+  BatchResult record_result;
+  ASSERT_TRUE(callbacks.Execute("binary", {input}, record_result));
+  ASSERT_EQ(record_result.num_outputs_read(), 1);
+  const ByteArray recorded_metadata = record_result.results()[0].metadata();
+  ASSERT_FALSE(recorded_metadata.empty());
+
+  EXPECT_EQ(ToString(ExecutionMetadata::GetCustomData(recorded_metadata)),
+            "custom_payload");
+
+  // Passing the serialized metadata back invokes `SetCustomMetadata`.
+  runner_callbacks.next_custom_metadata_.clear();
+  BatchResult replay_result;
+  ASSERT_TRUE(
+      callbacks.Execute("binary", {input}, {recorded_metadata}, replay_result));
+  EXPECT_THAT(runner_callbacks.received_custom_metadata_,
+              ::testing::ElementsAre("custom_payload"));
+
+  // Metadata containing only CMP hints does not invoke `SetCustomMetadata`.
+  runner_callbacks.received_custom_metadata_.clear();
+  ExecutionMetadata cmp_only;
+  ASSERT_TRUE(cmp_only.AppendCmpEntry({1, 2}, {3, 4}));
+  ASSERT_TRUE(callbacks.Execute("binary", {input}, {cmp_only.raw_bytes},
+                                replay_result));
+  EXPECT_TRUE(runner_callbacks.received_custom_metadata_.empty());
+}
+
+TEST(CreateFuzzTestAdapterManagerTest, SkipsGetCustomMetadataOnRejectedInput) {
+  FakeRunnerCallbacks runner_callbacks;
+  runner_callbacks.next_custom_metadata_ = ToByteArray("should_not_attach");
+  const FuzzTestAdapterManager manager =
+      CreateFuzzTestAdapterManager(&runner_callbacks);
+  const Environment env = GetTestEnvironment();
+  StopCondition stop_condition;
+  InProcessCentipedeCallbacks callbacks(env, stop_condition, &manager);
+
+  BatchResult result;
+  ASSERT_TRUE(callbacks.Execute("binary", {ToByteArray("reject_me")}, result));
+  ASSERT_EQ(result.num_outputs_read(), 1);
+  EXPECT_EQ(runner_callbacks.get_custom_metadata_calls_, 0);
+  EXPECT_TRUE(
+      ExecutionMetadata::GetCustomData(result.results()[0].metadata()).empty());
+}
+
+TEST(CreateFuzzTestAdapterManagerTest,
+     SetCustomMetadataCalledOnlyDuringExecuteNotMutateOrCrossOver) {
+  FakeRunnerCallbacks runner_callbacks;
+  const FuzzTestAdapterManager manager =
+      CreateFuzzTestAdapterManager(&runner_callbacks);
+  const ByteArray input_a = ToByteArray("input_a");
+  const ByteArray input_b = ToByteArray("input_b");
+  ExecutionMetadata meta;
+  meta.SetCustomData(ToByteArray("custom_payload"));
+
+  // Mutate (crossover_level = 0) must not invoke SetCustomMetadata.
+  {
+    Environment env = GetTestEnvironment();
+    env.crossover_level = 0;
+    StopCondition stop_condition;
+    InProcessCentipedeCallbacks callbacks(env, stop_condition, &manager);
+    const std::vector<MutationInputRef> mutation_inputs = {
+        {input_a, &meta.raw_bytes}};
+    const std::vector<Mutant> mutants =
+        callbacks.Mutate(mutation_inputs, /*num_mutants=*/1);
+    ASSERT_THAT(mutants, SizeIs(1));
+    EXPECT_EQ(ToString(mutants[0].data), "input_a_mut");
+    EXPECT_TRUE(runner_callbacks.received_custom_metadata_.empty());
+  }
+
+  // CrossOver (crossover_level = 100) must not invoke SetCustomMetadata, while
+  // Execute with metadata must invoke it.
+  {
+    Environment env = GetTestEnvironment();
+    env.crossover_level = 100;
+    StopCondition stop_condition;
+    InProcessCentipedeCallbacks callbacks(env, stop_condition, &manager);
+    const std::vector<MutationInputRef> mutation_inputs = {
+        {input_a, &meta.raw_bytes}, {input_b, &meta.raw_bytes}};
+    const std::vector<Mutant> mutants =
+        callbacks.Mutate(mutation_inputs, /*num_mutants=*/2);
+    ASSERT_THAT(mutants, SizeIs(2));
+    EXPECT_TRUE(runner_callbacks.received_custom_metadata_.empty());
+
+    BatchResult replay_result;
+    ASSERT_TRUE(callbacks.Execute("binary", {input_a}, {meta.raw_bytes},
+                                  replay_result));
+    EXPECT_THAT(runner_callbacks.received_custom_metadata_,
+                ::testing::ElementsAre("custom_payload"));
+  }
 }
 
 TEST(CreateFuzzTestAdapterManagerTest, AllowsAdaptersAliveOneAtATime) {

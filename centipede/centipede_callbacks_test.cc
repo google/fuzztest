@@ -31,6 +31,7 @@ class FakeCallbacks : public CentipedeCallbacks {
   explicit FakeCallbacks(const Environment& env)
       : CentipedeCallbacks(env, internal_stop_condition_) {}
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     return true;
   }

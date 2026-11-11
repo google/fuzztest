@@ -137,7 +137,7 @@ void SanCovRuntimeConvertToEngineFeatures(uint64_t* features,
 }
 
 FuzzTestBytesView SanCovRuntimeGetCmpData(void) {
-  const auto& cmp_data = fuzztest::internal::sancov_state->metadata.cmp_data;
+  const auto cmp_data = fuzztest::internal::sancov_state->metadata.GetCmpData();
   return {cmp_data.data(), cmp_data.size()};
 }
 

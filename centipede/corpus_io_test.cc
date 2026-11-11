@@ -29,12 +29,15 @@
 #include "./centipede/workdir.h"
 #include "./common/blob_file.h"
 #include "./common/defs.h"
+#include "./common/hash.h"
 #include "./common/logging.h"
 #include "./common/test_util.h"
 
 namespace fuzztest::internal {
 namespace {
 
+using ::testing::IsEmpty;
+using ::testing::Pair;
 using ::testing::UnorderedElementsAre;
 
 void WriteBlobsToFile(std::string_view blob_file_path,
@@ -122,6 +125,57 @@ TEST(ExportCorpusTest, ExportsCorpusToIndividualFiles) {
   EXPECT_THAT(ReadInputsFromFiles(out_dir.c_str()),
               UnorderedElementsAre(ByteArray{1, 2}, ByteArray{3}, ByteArray{4},
                                    ByteArray{5, 6}));
+}
+
+TEST(ReadInputMetadataTest, ReadsAcrossShardsWithLastWriteWins) {
+  TempDir tmp_dir{test_info_->name()};
+  const ByteArray input1 = {1, 2};
+  const ByteArray input2 = {3, 4};
+  const ByteArray meta1_old = {10, 11};
+  const ByteArray meta1_new = {12, 13, 14};
+  const ByteArray meta2 = {20};
+
+  const std::string shard0 = tmp_dir.GetFilePath("input-metadata.000000");
+  const std::string shard1 = tmp_dir.GetFilePath("input-metadata.000001");
+  // Include a short malformed blob (< kHashLen) to verify it is skipped.
+  WriteBlobsToFile(shard0, {PackInputMetadataAndHash(input1, meta1_old),
+                            ByteArray{0xFF, 0xFE}});
+  WriteBlobsToFile(shard1, {PackInputMetadataAndHash(input2, meta2),
+                            PackInputMetadataAndHash(input1, meta1_new)});
+
+  const auto metadata_map =
+      ReadInputMetadata({"", tmp_dir.GetFilePath("missing"), shard0, shard1});
+  EXPECT_THAT(metadata_map, UnorderedElementsAre(Pair(Hash(input1), meta1_new),
+                                                 Pair(Hash(input2), meta2)));
+}
+
+TEST(ReadInputMetadataTest, ReadInputMetadataFromDir) {
+  TempDir tmp_dir{test_info_->name()};
+  EXPECT_THAT(ReadInputMetadataFromDir(""), IsEmpty());
+  EXPECT_THAT(ReadInputMetadataFromDir(tmp_dir.GetFilePath("nonexistent")),
+              IsEmpty());
+  EXPECT_THAT(ReadInputMetadataFromDir(tmp_dir.path().c_str()), IsEmpty());
+
+  const WorkDir workdir{tmp_dir.path().c_str(), "", "", 0};
+  const ByteArray input1 = {1};
+  const ByteArray input2 = {2};
+  const ByteArray meta1_v1 = {10};
+  const ByteArray meta1_v2 = {11};
+  const ByteArray meta2 = {20};
+  WriteBlobsToFile(workdir.InputMetadataFilePaths().Shard(0),
+                   {PackInputMetadataAndHash(input1, meta1_v1)});
+  WriteBlobsToFile(workdir.InputMetadataFilePaths().Shard(1),
+                   {PackInputMetadataAndHash(input1, meta1_v2),
+                    PackInputMetadataAndHash(input2, meta2)});
+  // Unrelated files and non-shard filenames with the same prefix must be
+  // ignored.
+  WriteBlobsToFile(workdir.CorpusFilePaths().Shard(0), {input1});
+  WriteBlobsToFile(tmp_dir.GetFilePath("input-metadata.notashard"),
+                   {PackInputMetadataAndHash(input1, ByteArray{99})});
+
+  EXPECT_THAT(ReadInputMetadataFromDir(tmp_dir.path().c_str()),
+              UnorderedElementsAre(Pair(Hash(input1), meta1_v2),
+                                   Pair(Hash(input2), meta2)));
 }
 
 }  // namespace

@@ -520,6 +520,19 @@ CENTIPEDE_FLAG(std::string, fuzztest_workdir_root, "",
                "The root directory for Centipede workdirs for working on the "
                "corpus database.")
 CENTIPEDE_FLAG(
+    bool, fuzztest_save_input_metadata, false,
+    "If set, save sharded input-metadata.* files from workdir under "
+    "<workdir_root>/<fuzztest_binary_identifier>/input-metadata/<test_name>/.")
+CENTIPEDE_FLAG(
+    bool, fuzztest_load_input_metadata, false,
+    "If set, load sharded input-metadata.* files (read-only) from "
+    "<workdir_root>/<fuzztest_binary_identifier>/input-metadata/<test_name>/ "
+    "and pass matching metadata back before execution.")
+CENTIPEDE_FLAG(
+    std::string, read_only_input_metadata_dir, "",
+    "If non-empty, load sharded input-metadata.* files (read-only) from this "
+    "directory and pass matching metadata back before execution.")
+CENTIPEDE_FLAG(
     std::vector<std::string>, fuzztest_seed_corpus_databases, {},
     "A comma-separated list of read-only corpus databases. When fuzzing with "
     "the corpus database, the coverage inputs of the test in these databases "

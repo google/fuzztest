@@ -36,6 +36,7 @@
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "./centipede/centipede_callbacks.h"
+#include "./centipede/corpus_io.h"
 #include "./centipede/crash_summary.h"
 #include "./centipede/environment.h"
 #include "./centipede/runner_result.h"
@@ -253,14 +254,22 @@ std::string_view IncompleteReplayReason(bool stopped,
 // Marks `crash` as attempted only if the crash reproduced or all
 // `max_attempts` inputs ran without it reproducing.
 // Returns false if execution was stopped by `stop_condition`.
-bool ReplayCrash(CentipedeCallbacks& callbacks, const Environment& env,
-                 const StopCondition& stop_condition, size_t max_attempts,
-                 CrashReplayTask& crash) {
+bool ReplayCrash(
+    CentipedeCallbacks& callbacks, const Environment& env,
+    const StopCondition& stop_condition, size_t max_attempts,
+    const absl::flat_hash_map<std::string, ByteArray>& input_metadata,
+    CrashReplayTask& crash) {
   if (stop_condition.ShouldStop()) return false;
 
   const std::vector<ByteSpan> inputs(max_attempts, crash.input_bytes);
+  std::vector<ByteSpan> metadata;
+  if (const auto it = input_metadata.find(Hash(crash.input_bytes));
+      it != input_metadata.end()) {
+    metadata.assign(max_attempts, it->second);
+  }
   BatchResult batch_result;
-  const bool success = callbacks.Execute(env.binary, inputs, batch_result);
+  const bool success =
+      callbacks.Execute(env.binary, inputs, metadata, batch_result);
   const bool stopped = stop_condition.ShouldStop();
 
   // The batch hit the global deadline or the per-batch timeout.
@@ -299,10 +308,11 @@ bool ReplayCrash(CentipedeCallbacks& callbacks, const Environment& env,
   return !stopped;
 }
 
-absl::Status ReplayCrashes(CentipedeCallbacks& callbacks,
-                           const Environment& env,
-                           const StopCondition& stop_condition,
-                           absl::Span<CrashReplayTask> crashes) {
+absl::Status ReplayCrashes(
+    CentipedeCallbacks& callbacks, const Environment& env,
+    const StopCondition& stop_condition,
+    const absl::flat_hash_map<std::string, ByteArray>& input_metadata,
+    absl::Span<CrashReplayTask> crashes) {
   for (CrashReplayTask& crash : crashes) {
     crash.new_signature.clear();
     crash.details.description.clear();
@@ -312,8 +322,8 @@ absl::Status ReplayCrashes(CentipedeCallbacks& callbacks,
   const size_t max_attempts = std::max<size_t>(1, env.replay_crash_attempts);
   size_t num_attempted = 0;
   for (CrashReplayTask& crash : crashes) {
-    const bool stopped =
-        !ReplayCrash(callbacks, env, stop_condition, max_attempts, crash);
+    const bool stopped = !ReplayCrash(callbacks, env, stop_condition,
+                                      max_attempts, input_metadata, crash);
     if (crash.was_attempted) ++num_attempted;
     if (stopped) break;
   }
@@ -778,19 +788,25 @@ absl::Status OrganizeCrashingInputs(
   ASSIGN_OR_RETURN_IF_NOT_OK(auto incubating_crashes,
                              ReadIncubatingCrashes(incubating_dir));
 
+  absl::flat_hash_map<std::string, ByteArray> input_metadata;
+  if (!env.read_only_input_metadata_dir.empty() &&
+      (!existing_crashes.empty() || !incubating_crashes.empty())) {
+    input_metadata = ReadInputMetadataFromDir(env.read_only_input_metadata_dir);
+  }
+
   ScopedCentipedeCallbacks scoped_callbacks(callbacks_factory, env,
                                             stop_condition);
   ASSIGN_OR_RETURN_IF_NOT_OK(
       std::vector<CrashReplayTask> existing_to_replay,
       ToCrashReplayTasks(absl::MakeSpan(existing_crashes)));
   RETURN_IF_NOT_OK(ReplayCrashes(*scoped_callbacks.callbacks(), env,
-                                 stop_condition,
+                                 stop_condition, input_metadata,
                                  absl::MakeSpan(existing_to_replay)));
   ASSIGN_OR_RETURN_IF_NOT_OK(
       std::vector<CrashReplayTask> incubating_to_replay,
       ToCrashReplayTasks(absl::MakeSpan(incubating_crashes)));
   RETURN_IF_NOT_OK(ReplayCrashes(*scoped_callbacks.callbacks(), env,
-                                 stop_condition,
+                                 stop_condition, input_metadata,
                                  absl::MakeSpan(incubating_to_replay)));
 
   absl::flat_hash_map<std::string, CrashDetails> new_crashes = FindNewCrashes(

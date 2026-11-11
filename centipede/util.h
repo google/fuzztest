@@ -151,6 +151,14 @@ ByteArray PackFeaturesAndHashAsRawBytes(ByteSpan data, ByteSpan features);
 std::string UnpackFeaturesAndHash(ByteSpan blob,
                                   FeatureVec *absl_nonnull features);
 
+// Packs serialized input `metadata` and the hash of `data` into a byte array.
+ByteArray PackInputMetadataAndHash(ByteSpan data, ByteSpan metadata);
+
+// Given a `blob` created by `PackInputMetadataAndHash`, unpacks the metadata
+// into `metadata` and returns the hash. Requires `blob.size() >= kHashLen`.
+std::string UnpackInputMetadataAndHash(ByteSpan blob,
+                                       ByteArray* absl_nonnull metadata);
+
 // Parses `dictionary_text` representing an AFL/libFuzzer dictionary.
 // https://github.com/google/AFL/blob/master/dictionaries/README.dictionaries
 // https://llvm.org/docs/LibFuzzer.html#dictionaries

@@ -46,7 +46,9 @@ class TestCallbacks : public CentipedeCallbacks {
  public:
   explicit TestCallbacks(const Environment& env)
       : CentipedeCallbacks(env, internal_stop_condition_) {}
+  using CentipedeCallbacks::Execute;
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     int result =
         ExecuteCentipedeSancovBinaryWithShmem(binary, inputs, batch_result);

@@ -20,6 +20,7 @@
 #include <filesystem>  // NOLINT
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -29,6 +30,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
@@ -37,6 +39,7 @@
 #include "./centipede/centipede_callbacks.h"
 #include "./centipede/centipede_default_callbacks.h"
 #include "./centipede/centipede_interface.h"
+#include "./centipede/corpus_io.h"
 #include "./centipede/environment.h"
 #include "./centipede/feature.h"
 #include "./centipede/mutation_data.h"
@@ -44,10 +47,12 @@
 #include "./centipede/stop.h"
 #include "./centipede/util.h"
 #include "./centipede/workdir.h"
+#include "./common/blob_file.h"
 #include "./common/defs.h"
 #include "./common/hash.h"
 #include "./common/logging.h"
 #include "./common/test_util.h"
+#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 namespace {
@@ -63,7 +68,10 @@ using ::testing::IsEmpty;
 using ::testing::IsSupersetOf;
 using ::testing::Le;
 using ::testing::Not;
+using ::testing::Pair;
 using ::testing::SizeIs;
+using ::testing::UnorderedElementsAre;
+using ::testing::UnorderedElementsAreArray;
 
 inline std::vector<ByteSpan> AsByteSpans(const std::vector<ByteArray>& inputs) {
   std::vector<ByteSpan> results;
@@ -81,6 +89,7 @@ class CentipedeMock : public CentipedeCallbacks {
   // Sets `batch_result.results()` based on the values of `inputs`:
   // Collects various stats about the inputs, to be checked in tests.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.results().clear();
     // For every input, we create a 256-element array `counters`, where
@@ -108,6 +117,7 @@ class CentipedeMock : public CentipedeCallbacks {
       }
       num_inputs_++;
     }
+    batch_result.num_outputs_read() = inputs.size();
     num_executions_++;
     max_batch_size_ = std::max(max_batch_size_, inputs.size());
     min_batch_size_ = std::min(min_batch_size_, inputs.size());
@@ -361,6 +371,7 @@ class MutateCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_) {}
   // Will not be called.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     FUZZTEST_LOG(FATAL);
     return false;
@@ -513,12 +524,14 @@ class MergeMock : public CentipedeCallbacks {
   // All inputs are 1-byte long.
   // For an input {X}, the feature output is {X}.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.results().resize(inputs.size());
     for (size_t i = 0, n = inputs.size(); i < n; ++i) {
       FUZZTEST_CHECK_EQ(inputs[i].size(), 1);
       batch_result.results()[i].mutable_features() = {inputs[i][0]};
     }
+    batch_result.num_outputs_read() = inputs.size();
     return true;
   }
 
@@ -604,6 +617,7 @@ class FunctionFilterMock : public CentipedeCallbacks {
 
   // Executes the target in the normal way.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     return ExecuteCentipedeSancovBinaryWithShmem(env_.binary, inputs,
                                                  batch_result) == EXIT_SUCCESS;
@@ -716,6 +730,7 @@ class ExtraBinariesMock : public CentipedeCallbacks {
   // Doesn't execute anything.
   // On certain combinations of {binary,input} returns false.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     bool res = true;
     for (const auto& input : inputs) {
@@ -730,6 +745,7 @@ class ExtraBinariesMock : public CentipedeCallbacks {
       }
     }
     batch_result.results().resize(inputs.size());
+    batch_result.num_outputs_read() = inputs.size();
     return res;
   }
 
@@ -838,6 +854,7 @@ class UndetectedCrashingInputMock : public CentipedeCallbacks {
   // Crash when 0th char of input to binary b1 equals `crashing_input_idx_`, but
   // only on 1st exec.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     bool res = true;
@@ -967,6 +984,7 @@ class FlakyCrashingInputMock : public CentipedeCallbacks {
         fail_on_triage_attempt_(fail_on_triage_attempt) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     if (first_pass_) {
@@ -1132,10 +1150,14 @@ class CrashWithStopRequestMock : public CentipedeCallbacks {
         crashing_batch_num_(crashing_batch_num) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     ++num_executed_batches_;
-    if (num_executed_batches_ != crashing_batch_num_) return true;
+    if (num_executed_batches_ != crashing_batch_num_) {
+      batch_result.num_outputs_read() = inputs.size();
+      return true;
+    }
     stop_condition_.RequestStop(EXIT_SUCCESS, "Requested by the test");
     batch_result.exit_code() = 1;
     return false;
@@ -1226,12 +1248,14 @@ class SeedBatchingMock : public CentipedeCallbacks {
         stop_after_num_batches_(stop_after_num_batches) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_sizes_.push_back(inputs.size());
     batch_result.results().clear();
     for (size_t i = 0; i < inputs.size(); ++i) {
       batch_result.results().emplace_back(ExecutionResult{FeatureVec{}});
     }
+    batch_result.num_outputs_read() = inputs.size();
     if (stop_after_num_batches_ != 0 &&
         batch_sizes_.size() == stop_after_num_batches_) {
       stop_condition_.RequestStop(EXIT_SUCCESS, "Requested by the test");
@@ -1321,12 +1345,78 @@ TEST_F(CentipedeWithTemporaryLocalDir, CleansUpMetadataAfterStartup) {
   ASSERT_TRUE(callbacks.Execute(env.binary, AsByteSpans(inputs), batch_result));
   ASSERT_EQ(batch_result.results().size(), 1);
   bool found_startup_cmp_entry = false;
-  batch_result.results()[0].metadata().ForEachCmpEntry(
-      [&](ByteSpan a, ByteSpan b) {
+  ASSERT_TRUE(ExecutionMetadata::ForEachCmpEntry(
+      batch_result.results()[0].metadata(), [&](ByteSpan a, ByteSpan b) {
         if (a == ByteArray{'F', 'u', 'z', 'z'}) found_startup_cmp_entry = true;
         if (b == ByteArray{'F', 'u', 'z', 'z'}) found_startup_cmp_entry = true;
-      });
+      }));
   EXPECT_FALSE(found_startup_cmp_entry);
+}
+
+TEST_F(CentipedeWithTemporaryLocalDir,
+       ExecutesOutOfProcessWithMixedInboundMetadata) {
+  Environment env;
+  env.binary = GetDataDependencyFilepath(
+      "centipede/testing/fuzz_target_with_custom_metadata");
+  CentipedeDefaultCallbacks callbacks(env, stop_condition);
+
+  auto to_bytes = [](std::string_view sv) {
+    return ByteArray(sv.begin(), sv.end());
+  };
+  auto to_string = [](ByteSpan span) {
+    return std::string(reinterpret_cast<const char*>(span.data()), span.size());
+  };
+
+  const std::vector<ByteArray> inputs = {
+      to_bytes("in0"),
+      to_bytes("in1"),
+      to_bytes("in2"),
+      to_bytes("in3"),
+  };
+  ExecutionMetadata meta1;
+  meta1.SetCustomData(to_bytes("meta1"));
+  ExecutionMetadata meta3;
+  ASSERT_TRUE(meta3.AppendCmpEntry({0xaa}, {0xbb}));
+  meta3.SetCustomData(to_bytes("meta3"));
+
+  // Mixed empty and non-empty inbound metadata across shared memory:
+  // empty -> non-empty -> empty (verifies no cross-input leak) -> cmp+custom.
+  const std::vector<ByteSpan> inbound_metadata = {
+      {},
+      meta1.raw_bytes,
+      {},
+      meta3.raw_bytes,
+  };
+
+  BatchResult batch_result;
+  ASSERT_TRUE(callbacks.Execute(env.binary, AsByteSpans(inputs),
+                                inbound_metadata, batch_result));
+  ASSERT_EQ(batch_result.num_outputs_read(), 4);
+  ASSERT_EQ(batch_result.results().size(), 4);
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                batch_result.results()[0].metadata())),
+            "none:in0");
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                batch_result.results()[1].metadata())),
+            "echo:meta1:in1");
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                batch_result.results()[2].metadata())),
+            "none:in2");
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                batch_result.results()[3].metadata())),
+            "echo:meta3:in3");
+
+  // Also verify the 3-argument Execute overload sends no inbound metadata.
+  BatchResult no_metadata_result;
+  ASSERT_TRUE(
+      callbacks.Execute(env.binary, AsByteSpans(inputs), no_metadata_result));
+  ASSERT_EQ(no_metadata_result.num_outputs_read(), 4);
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                no_metadata_result.results()[0].metadata())),
+            "none:in0");
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                no_metadata_result.results()[1].metadata())),
+            "none:in1");
 }
 
 class FakeCentipedeCallbacksForThreadChecking : public CentipedeCallbacks {
@@ -1337,8 +1427,10 @@ class FakeCentipedeCallbacksForThreadChecking : public CentipedeCallbacks {
         execute_thread_id_(execute_thread_id) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
+    batch_result.num_outputs_read() = inputs.size();
     thread_check_passed_ = thread_check_passed_ &&
                            std::this_thread::get_id() == execute_thread_id_;
     return true;
@@ -1388,12 +1480,474 @@ TEST_F(CentipedeWithTemporaryLocalDir, DetectsStackOverflow) {
   EXPECT_EQ(batch_result.failure_description(), "stack-limit-exceeded");
 }
 
+// Fails the batch at every input whose only byte is in `crashing_values` (or
+// truncates cleanly after `max_inputs_per_call` inputs when > 0), and counts
+// the successful executions of every input value.
+class FakeTailRerunCallbacks : public CentipedeCallbacks {
+ public:
+  FakeTailRerunCallbacks(
+      const Environment& env, absl::flat_hash_set<uint8_t> crashing,
+      size_t max_inputs_per_call = 0, std::string failure_description = "crash",
+      std::optional<size_t> crash_first_batch_at = std::nullopt,
+      bool zero_outputs_first_call = false)
+      : CentipedeCallbacks(env, internal_stop_condition_),
+        crashing_values_(std::move(crashing)),
+        max_inputs_per_call_(max_inputs_per_call),
+        failure_description_(std::move(failure_description)),
+        crash_first_batch_at_(crash_first_batch_at),
+        zero_outputs_first_call_(zero_outputs_first_call) {}
+
+  bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
+               BatchResult& batch_result) override {
+    if (binary != env_.binary) {
+      batch_result.ClearAndResize(inputs.size());
+      std::vector<uint8_t> batch;
+      batch.reserve(inputs.size());
+      for (const ByteSpan input : inputs) {
+        FUZZTEST_CHECK_EQ(input.size(), 1);
+        batch.push_back(input[0]);
+      }
+      extra_binary_batches_[std::string(binary)].push_back(std::move(batch));
+      batch_result.num_outputs_read() = inputs.size();
+      return true;
+    }
+    ++execute_calls_;
+    std::vector<uint8_t> call_inputs;
+    call_inputs.reserve(inputs.size());
+    for (const ByteSpan input : inputs) {
+      FUZZTEST_CHECK_EQ(input.size(), 1);
+      call_inputs.push_back(input[0]);
+    }
+    execute_batches_.push_back(std::move(call_inputs));
+    if (execute_calls_ == 1 && !inputs.empty()) {
+      first_batch_first_input_ = inputs[0][0];
+    }
+    if (execute_calls_ == 1 && crash_first_batch_at_.has_value() &&
+        *crash_first_batch_at_ < inputs.size()) {
+      crashing_values_.insert(inputs[*crash_first_batch_at_][0]);
+    }
+    batch_result.ClearAndResize(inputs.size());
+    if (execute_calls_ == 1 && zero_outputs_first_call_) {
+      batch_result.num_outputs_read() = 0;
+      return true;
+    }
+    const size_t limit = max_inputs_per_call_ > 0
+                             ? std::min(inputs.size(), max_inputs_per_call_)
+                             : inputs.size();
+    for (size_t i = 0; i < limit; ++i) {
+      FUZZTEST_CHECK_EQ(inputs[i].size(), 1);
+      ++num_attempts_[inputs[i][0]];
+      if (crashing_values_.contains(inputs[i][0])) {
+        batch_result.num_outputs_read() = i;
+        batch_result.exit_code() = EXIT_FAILURE;
+        batch_result.failure_description() = failure_description_;
+        return false;
+      }
+      batch_result.results()[i].mutable_features() = {
+          feature_domains::kPCs.ConvertToMe(inputs[i][0])};
+      ++num_executions_[inputs[i][0]];
+    }
+    batch_result.num_outputs_read() = limit;
+    return true;
+  }
+
+  // Generates the 1-byte mutants 100, 101, ... (distinct from the seed {0}).
+  std::vector<Mutant> Mutate(absl::Span<const MutationInputRef> inputs,
+                             size_t num_mutants) override {
+    std::vector<Mutant> mutants;
+    mutants.reserve(num_mutants);
+    for (size_t i = 0; i < num_mutants; ++i) {
+      mutants.push_back({/*data=*/{static_cast<uint8_t>(next_value_++)},
+                         Mutant::kOriginNone});
+    }
+    return mutants;
+  }
+
+  const absl::flat_hash_map<uint8_t, int>& num_executions() const {
+    return num_executions_;
+  }
+  const absl::flat_hash_map<uint8_t, int>& num_attempts() const {
+    return num_attempts_;
+  }
+  int execute_calls() const { return execute_calls_; }
+  const std::vector<std::vector<uint8_t>>& execute_batches() const {
+    return execute_batches_;
+  }
+  std::optional<uint8_t> first_batch_first_input() const {
+    return first_batch_first_input_;
+  }
+  const absl::flat_hash_map<std::string, std::vector<std::vector<uint8_t>>>&
+  extra_binary_batches() const {
+    return extra_binary_batches_;
+  }
+
+ private:
+  absl::flat_hash_set<uint8_t> crashing_values_;
+  size_t max_inputs_per_call_;
+  std::string failure_description_;
+  std::optional<size_t> crash_first_batch_at_;
+  bool zero_outputs_first_call_;
+  absl::flat_hash_map<uint8_t, int> num_executions_;
+  absl::flat_hash_map<uint8_t, int> num_attempts_;
+  std::vector<std::vector<uint8_t>> execute_batches_;
+  std::optional<uint8_t> first_batch_first_input_;
+  absl::flat_hash_map<std::string, std::vector<std::vector<uint8_t>>>
+      extra_binary_batches_;
+  int execute_calls_ = 0;
+  size_t next_value_ = 100;
+  StopCondition internal_stop_condition_;
+};
+
+// Reads all raw (hash, features) records from `features_path` without
+// deduplicating, so tests can assert that every input is persisted once.
+std::vector<std::pair<std::string, FeatureVec>> ReadAllFeatureRecords(
+    std::string_view features_path) {
+  std::vector<std::pair<std::string, FeatureVec>> records;
+  auto reader = DefaultBlobFileReaderFactory();
+  FUZZTEST_CHECK_OK(reader->Open(features_path));
+  ByteSpan blob;
+  while (reader->Read(blob).ok()) {
+    FeatureVec features;
+    std::string hash = UnpackFeaturesAndHash(blob, &features);
+    records.emplace_back(std::move(hash), std::move(features));
+  }
+  return records;
+}
+
+Environment ReplayTailEnv(std::string_view workdir, size_t num_inputs = 10,
+                          size_t batch_size = 10) {
+  Environment env;
+  env.log_level = 0;
+  env.workdir = workdir;
+  env.batch_size = batch_size;
+  env.require_pc_table = false;
+  env.exit_on_crash = false;
+  env.fuzztest_only_replay = true;
+  env.load_shards_only = true;
+  // Only re-execute the suspect when reporting a crash, so that the counts
+  // below reflect the batch executions.
+  env.batch_triage_suspect_only = true;
+  auto corpus_writer = DefaultBlobFileWriterFactory(env.riegeli);
+  FUZZTEST_CHECK_OK(
+      corpus_writer->Open(WorkDir(env).CorpusFilePaths().Shard(0), "w"));
+  for (size_t i = 0; i < num_inputs; ++i) {
+    FUZZTEST_CHECK_OK(
+        corpus_writer->Write(ByteArray{static_cast<uint8_t>(100 + i)}));
+  }
+  FUZZTEST_CHECK_OK(corpus_writer->Close());
+  return env;
+}
+
+TEST(Centipede, ReplayReRunsTheTailOfAFailedBatch) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{103, 106});
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // All 8 non-crashing inputs of the replayed shard (100..109 \ {103, 106}).
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(100, 1), Pair(101, 1), Pair(102, 1),
+                                   Pair(104, 1), Pair(105, 1), Pair(107, 1),
+                                   Pair(108, 1), Pair(109, 1)));
+  // Verify the processed-prefix feature-persistence loop records every input
+  // exactly once (with real features for non-crashing inputs, including the
+  // re-run tail, and empty features for crashing inputs).
+  std::vector<std::pair<std::string, FeatureVec>> expected_features;
+  for (uint8_t v = 100; v < 110; ++v) {
+    FeatureVec fv;
+    if (v != 103 && v != 106) {
+      fv.push_back(feature_domains::kPCs.ConvertToMe(v));
+    }
+    expected_features.emplace_back(Hash(ByteArray{v}), std::move(fv));
+  }
+  EXPECT_THAT(ReadAllFeatureRecords(WorkDir(env).FeaturesFilePaths().Shard(0)),
+              UnorderedElementsAreArray(expected_features));
+  // Verify both crash reproducers are saved on disk.
+  const std::filesystem::path crashes_dir =
+      WorkDir(env).CrashReproducerDirPaths().Shard(0);
+  for (uint8_t crashing_value : {uint8_t{103}, uint8_t{106}}) {
+    const std::filesystem::path reproducer_path =
+        crashes_dir / Hash(ByteArray{crashing_value});
+    ASSERT_TRUE(std::filesystem::exists(reproducer_path)) << reproducer_path;
+    ByteArray reproducer_bytes;
+    ReadFromLocalFile(reproducer_path.string(), reproducer_bytes);
+    EXPECT_EQ(reproducer_bytes, (ByteArray{crashing_value}));
+  }
+}
+
+TEST(Centipede,
+     ReplaySlidingWindowRefillsAcrossBatchBoundariesAndConsecutiveCrashes) {
+  TempDir temp_dir{test_info_->name()};
+  constexpr size_t kNumInputs = 12;
+  constexpr size_t kBatchSize = 5;
+  Environment env =
+      ReplayTailEnv(temp_dir.path().string(), kNumInputs, kBatchSize);
+  // ReadShard iterates inputs in lexicographical Hash() order. Sort 100..111
+  // by Hash() so we can place two consecutive crashes at indices 2 and 3.
+  std::vector<uint8_t> ordered_inputs;
+  ordered_inputs.reserve(kNumInputs);
+  for (size_t i = 0; i < kNumInputs; ++i) {
+    ordered_inputs.push_back(static_cast<uint8_t>(100 + i));
+  }
+  std::sort(ordered_inputs.begin(), ordered_inputs.end(),
+            [](uint8_t a, uint8_t b) {
+              return Hash(ByteArray{a}) < Hash(ByteArray{b});
+            });
+  const uint8_t crash_a = ordered_inputs[2];
+  const uint8_t crash_b = ordered_inputs[3];
+
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{crash_a, crash_b});
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+  // Batch 1: [0..4] crashes at 2 (processed = 3) -> triage [2].
+  // Batch 2: refilled sliding window [3..7] across the initial batch boundary
+  //          immediately crashes at 3 (processed = 1) -> triage [3].
+  // Batch 3: refilled sliding window [4..8] succeeds (processed = 5).
+  // Batch 4: remaining [9..11] succeeds (processed = 3).
+  EXPECT_THAT(
+      fake.execute_batches(),
+      ElementsAre(
+          ElementsAre(ordered_inputs[0], ordered_inputs[1], ordered_inputs[2],
+                      ordered_inputs[3], ordered_inputs[4]),
+          ElementsAre(crash_a),
+          ElementsAre(ordered_inputs[3], ordered_inputs[4], ordered_inputs[5],
+                      ordered_inputs[6], ordered_inputs[7]),
+          ElementsAre(crash_b),
+          ElementsAre(ordered_inputs[4], ordered_inputs[5], ordered_inputs[6],
+                      ordered_inputs[7], ordered_inputs[8]),
+          ElementsAre(ordered_inputs[9], ordered_inputs[10],
+                      ordered_inputs[11])));
+
+  std::vector<std::pair<uint8_t, int>> expected_executions;
+  std::vector<std::pair<std::string, FeatureVec>> expected_features;
+  for (uint8_t v : ordered_inputs) {
+    FeatureVec fv;
+    if (v != crash_a && v != crash_b) {
+      expected_executions.emplace_back(v, 1);
+      fv.push_back(feature_domains::kPCs.ConvertToMe(v));
+    }
+    expected_features.emplace_back(Hash(ByteArray{v}), std::move(fv));
+  }
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAreArray(expected_executions));
+  EXPECT_THAT(ReadAllFeatureRecords(WorkDir(env).FeaturesFilePaths().Shard(0)),
+              UnorderedElementsAreArray(expected_features));
+  const std::filesystem::path crashes_dir =
+      WorkDir(env).CrashReproducerDirPaths().Shard(0);
+  for (uint8_t crashing_value : {crash_a, crash_b}) {
+    const std::filesystem::path reproducer_path =
+        crashes_dir / Hash(ByteArray{crashing_value});
+    ASSERT_TRUE(std::filesystem::exists(reproducer_path)) << reproducer_path;
+    ByteArray reproducer_bytes;
+    ReadFromLocalFile(reproducer_path.string(), reproducer_bytes);
+    EXPECT_EQ(reproducer_bytes, (ByteArray{crashing_value}));
+  }
+}
+
+TEST(Centipede, ReplayCrashOnFinalElementDoesNotIssueEmptyTailBatch) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/9);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 1 replay batch (10 inputs) + 1 suspect triage = 2 Execute calls
+  // (no empty tail batch after the final element).
+  EXPECT_EQ(fake.execute_calls(), 2);
+  EXPECT_EQ(fake.num_executions().size(), 9);
+}
+
+TEST(Centipede, ReplayReRunsTruncatedSubBatches) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{},
+                              /*max_inputs_per_call=*/4);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 3 batches (4 + 4 + 2) for 100..109 = 3 calls.
+  EXPECT_EQ(fake.execute_calls(), 3);
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(100, 1), Pair(101, 1), Pair(102, 1),
+                                   Pair(103, 1), Pair(104, 1), Pair(105, 1),
+                                   Pair(106, 1), Pair(107, 1), Pair(108, 1),
+                                   Pair(109, 1)));
+}
+
+TEST(Centipede, ReplayReRunsTailOnPerBatchTimeout) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{},
+                              /*max_inputs_per_call=*/0,
+                              std::string(kExecutionFailurePerBatchTimeout),
+                              /*crash_first_batch_at=*/2);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 1 initial batch (fails at index 2, no suspect triage for per-batch timeout)
+  // + 1 tail batch for the remaining 7 inputs = 2 Execute calls.
+  EXPECT_EQ(fake.execute_calls(), 2);
+  // The 2 inputs before the per-batch timeout and the 7 inputs after the
+  // skipped in-flight input all ran.
+  EXPECT_EQ(fake.num_executions().size(), 9);
+}
+
+TEST(Centipede, ReplayZeroOutputsOnFailureAdvancesAndReRunsTail) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/0);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 1 initial batch (fails at index 0, num_outputs_read == 0) + 1 suspect
+  // triage + 1 tail batch (9 inputs) = 3 Execute calls.
+  EXPECT_EQ(fake.execute_calls(), 3);
+  EXPECT_EQ(fake.num_executions().size(), 9);
+}
+
+TEST(Centipede, ReplayZeroOutputsOnSuccessAdvancesAndReRunsTail) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/std::nullopt,
+                              /*zero_outputs_first_call=*/true);
+  NonOwningCallbacksFactory factory(fake);
+  testing::internal::CaptureStderr();
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  const std::string stderr_output = testing::internal::GetCapturedStderr();
+  // 1 initial batch (0 outputs, advances by 1) + 1 tail batch (9 inputs) = 2
+  // Execute calls.
+  EXPECT_EQ(fake.execute_calls(), 2);
+  EXPECT_EQ(fake.num_executions().size(), 9);
+  ASSERT_TRUE(fake.first_batch_first_input().has_value());
+  EXPECT_THAT(stderr_output,
+              AllOf(HasSubstr("Skipping input " +
+                              Hash(ByteArray{*fake.first_batch_first_input()})),
+                    HasSubstr("shmem_size_mb")));
+}
+
+TEST(Centipede, ReplayReRunsTailOnIgnoredFailureWithoutDoubleExecution) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{103},
+                              /*max_inputs_per_call=*/0,
+                              "IGNORED FAILURE: ignored on purpose");
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 1 initial batch (fails at index 3 with an ignored failure, no suspect
+  // triage) + 1 tail batch for the remaining 6 inputs = 2 Execute calls.
+  EXPECT_EQ(fake.execute_calls(), 2);
+  // Input 103 is attempted once (skipped on the tail rerun), and all 9 other
+  // inputs succeed once.
+  EXPECT_THAT(fake.num_attempts(),
+              UnorderedElementsAre(Pair(100, 1), Pair(101, 1), Pair(102, 1),
+                                   Pair(103, 1), Pair(104, 1), Pair(105, 1),
+                                   Pair(106, 1), Pair(107, 1), Pair(108, 1),
+                                   Pair(109, 1)));
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(100, 1), Pair(101, 1), Pair(102, 1),
+                                   Pair(104, 1), Pair(105, 1), Pair(106, 1),
+                                   Pair(107, 1), Pair(108, 1), Pair(109, 1)));
+}
+
+TEST(Centipede, ReplayDoesNotReRunTailWithExitOnCrash) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  env.exit_on_crash = true;
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/3);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_FAILURE);
+  EXPECT_EQ(fake.execute_calls(), 2);
+  EXPECT_EQ(fake.num_executions().size(), 3);
+}
+
+TEST(Centipede, ReplayExtraBinariesRunOnlyProcessedPrefixOnFailure) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  env.binary = "main";
+  env.extra_binaries = {"extra"};
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/3);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  EXPECT_EQ(fake.num_executions().size(), 9);
+  // Batch 1 crashes at index 3 (4 processed inputs); batch 2 runs the remaining
+  // 6 inputs. `extra` receives only the processed prefix of each batch, so
+  // every input runs once on `extra` without duplicating the tail.
+  ASSERT_TRUE(fake.extra_binary_batches().contains("extra"));
+  const auto& extra_batches = fake.extra_binary_batches().at("extra");
+  EXPECT_THAT(extra_batches, ElementsAre(SizeIs(4), SizeIs(6)));
+  std::vector<uint8_t> flattened;
+  for (const auto& batch : extra_batches) {
+    flattened.insert(flattened.end(), batch.begin(), batch.end());
+  }
+  EXPECT_THAT(flattened, UnorderedElementsAre(100, 101, 102, 103, 104, 105, 106,
+                                              107, 108, 109));
+}
+
+TEST(Centipede, ReplayExtraBinariesRunOnlyProcessedPrefixOnTruncation) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  env.binary = "main";
+  env.extra_binaries = {"extra"};
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{},
+                              /*max_inputs_per_call=*/4);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  ASSERT_TRUE(fake.extra_binary_batches().contains("extra"));
+  const auto& extra_batches = fake.extra_binary_batches().at("extra");
+  EXPECT_THAT(extra_batches, ElementsAre(SizeIs(4), SizeIs(4), SizeIs(2)));
+  std::vector<uint8_t> flattened;
+  for (const auto& batch : extra_batches) {
+    flattened.insert(flattened.end(), batch.begin(), batch.end());
+  }
+  EXPECT_THAT(flattened, UnorderedElementsAre(100, 101, 102, 103, 104, 105, 106,
+                                              107, 108, 109));
+}
+
+TEST(Centipede, FuzzingCorpusRerunReRunsTheTailOfAFailedBatch) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  env.fuzztest_only_replay = false;
+  env.load_shards_only = false;
+  env.num_runs = 0;
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{103, 106});
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // All 8 non-crashing inputs of the existing corpus shard plus default seed 0.
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(0, 1), Pair(100, 1), Pair(101, 1),
+                                   Pair(102, 1), Pair(104, 1), Pair(105, 1),
+                                   Pair(107, 1), Pair(108, 1), Pair(109, 1)));
+}
+
+TEST(Centipede, FuzzingDoesNotReRunTheTailOfAFailedBatch) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env;
+  env.log_level = 0;
+  env.workdir = temp_dir.path().string();
+  env.batch_size = 10;
+  env.num_runs = 10;
+  env.require_pc_table = false;
+  env.exit_on_crash = false;
+  env.fuzztest_only_replay = false;
+  env.batch_triage_suspect_only = true;
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{103, 106});
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(0, 1), Pair(100, 1), Pair(101, 1),
+                                   Pair(102, 1)));
+}
+
 class SetupFailureCallbacks : public CentipedeCallbacks {
  public:
   explicit SetupFailureCallbacks(const Environment& env)
       : CentipedeCallbacks(env, internal_stop_condition_) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     ++execute_count_;
     batch_result.ClearAndResize(inputs.size());
@@ -1433,6 +1987,7 @@ class SkippedTestCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     ++execute_count_;
     batch_result.ClearAndResize(inputs.size());
@@ -1473,6 +2028,7 @@ class IgnoredFailureCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     ++execute_count_;
     batch_result.ClearAndResize(inputs.size());
@@ -1517,6 +2073,7 @@ class CentipedeMockForInputReduction : public CentipedeCallbacks {
   // Doesn't execute anything
   // Sets `batch_result.results()` based on the first 4 bits of `inputs`:
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.results().clear();
     for (auto& input : inputs) {
@@ -1525,6 +2082,7 @@ class CentipedeMockForInputReduction : public CentipedeCallbacks {
       features.push_back(feature_domains::kPCs.ConvertToMe(input[0] % 16));
       batch_result.results().emplace_back(ExecutionResult{features});
     }
+    batch_result.num_outputs_read() = inputs.size();
     return true;
   }
 
@@ -1937,6 +2495,327 @@ TEST_F(EngineWorkerDiagnosticsTest,
         ExecuteInput(callbacks, "finding_on_first_execute", batch_result));
     EXPECT_EQ(batch_result.failure_description(), "first_execute_description");
   }
+}
+
+// Callbacks that attach per-input metadata during Execute and record the
+// metadata passed to Mutate and Execute.
+class InputMetadataCallbacks : public CentipedeCallbacks {
+ public:
+  explicit InputMetadataCallbacks(const Environment& env)
+      : CentipedeCallbacks(env, internal_stop_condition_) {}
+
+  bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
+               BatchResult& batch_result) override {
+    batch_result.ClearAndResize(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      const ByteArray input(inputs[i].begin(), inputs[i].end());
+      const ByteArray in_meta =
+          i < metadata.size()
+              ? ByteArray(metadata[i].begin(), metadata[i].end())
+              : ByteArray{};
+      received_metadata_.emplace_back(input, in_meta);
+
+      if (crash_input_.has_value() && input == *crash_input_ &&
+          (!crash_requires_metadata_.has_value() ||
+           in_meta == *crash_requires_metadata_)) {
+        batch_result.exit_code() = EXIT_FAILURE;
+        batch_result.failure_description() = "metadata-triggered crash";
+        batch_result.failure_signature() = "meta_crash_sig";
+        return false;
+      }
+
+      auto& res = batch_result.results()[i];
+      if (!input.empty()) {
+        res.mutable_features().push_back(
+            feature_domains::kPCs.ConvertToMe(input[0]));
+      }
+      if (emit_metadata_) {
+        res.metadata() = ByteArray{'m', input.empty() ? uint8_t{0} : input[0]};
+      }
+      batch_result.num_outputs_read() = i + 1;
+    }
+    return true;
+  }
+
+  std::vector<Mutant> Mutate(absl::Span<const MutationInputRef> inputs,
+                             size_t num_mutants) override {
+    for (const auto& input : inputs) {
+      const ByteArray data(input.data.begin(), input.data.end());
+      if (input.metadata != nullptr && !input.metadata->empty()) {
+        mutated_metadata_[data] = *input.metadata;
+      } else {
+        mutated_empty_metadata_.insert(data);
+      }
+    }
+    std::vector<Mutant> mutants;
+    mutants.reserve(num_mutants);
+    for (size_t i = 0; i < num_mutants; ++i) {
+      ++next_mutant_;
+      mutants.push_back({{next_mutant_}, Mutant::kOriginNone});
+    }
+    return mutants;
+  }
+
+  bool emit_metadata_ = true;
+  std::optional<ByteArray> crash_input_;
+  std::optional<ByteArray> crash_requires_metadata_;
+  std::vector<std::pair<ByteArray, ByteArray>> received_metadata_;
+  absl::flat_hash_map<ByteArray, ByteArray> mutated_metadata_;
+  absl::flat_hash_set<ByteArray> mutated_empty_metadata_;
+
+ private:
+  uint8_t next_mutant_ = 0;
+  StopCondition internal_stop_condition_;
+};
+
+TEST(Centipede, PersistsAndReloadsInputMetadataAcrossRuns) {
+  TempDir tmp_dir{test_info_->name()};
+  Environment env;
+  env.log_level = 0;
+  env.workdir = tmp_dir.path();
+  env.num_runs = 4;
+  env.batch_size = 2;
+  env.require_pc_table = false;
+
+  {
+    InputMetadataCallbacks callbacks(env);
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  }
+
+  // Verify input-metadata.000000 was persisted in workdir.
+  const auto persisted = ReadInputMetadataFromDir(env.workdir);
+  EXPECT_THAT(persisted,
+              IsSupersetOf({Pair(Hash(ByteArray{0}), ByteArray{'m', 0}),
+                            Pair(Hash(ByteArray{1}), ByteArray{'m', 1}),
+                            Pair(Hash(ByteArray{2}), ByteArray{'m', 2})}));
+
+  // Resume from the same workdir and verify reloaded metadata reaches Mutate().
+  {
+    env.num_runs = 2;
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+    EXPECT_FALSE(callbacks.mutated_metadata_.empty());
+    for (const auto& [input, meta] : callbacks.mutated_metadata_) {
+      ASSERT_EQ(input.size(), 1);
+      EXPECT_EQ(meta, (ByteArray{'m', input[0]}));
+    }
+  }
+}
+
+TEST(Centipede, RerunPersistsMetadataAndForwardsReadOnlyMetadata) {
+  TempDir record_dir{test_info_->name(), "record"};
+  TempDir replay_dir{test_info_->name(), "replay"};
+
+  auto write_corpus_shard = [](std::string_view workdir_path) {
+    const WorkDir wd{workdir_path, "", "", 0};
+    auto writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(writer->Open(wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(writer->Write(ByteArray{1}));
+    FUZZTEST_CHECK_OK(writer->Write(ByteArray{2}));
+    FUZZTEST_CHECK_OK(writer->Write(ByteArray{3}));
+    FUZZTEST_CHECK_OK(writer->Close());
+  };
+
+  // Phase 1: Rerun with {2} crashing mid-batch. Verify metadata is persisted
+  // for completing inputs {1} and {3}, and NOT for crashing input {2}.
+  write_corpus_shard(record_dir.path().c_str());
+  {
+    Environment env;
+    env.log_level = 0;
+    env.workdir = record_dir.path();
+    env.load_shards_only = true;
+    env.fuzztest_only_replay = true;
+    env.batch_size = 3;
+    env.require_pc_table = false;
+    InputMetadataCallbacks callbacks(env);
+    callbacks.crash_input_ = ByteArray{2};
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  }
+  const auto recorded = ReadInputMetadataFromDir(record_dir.path().c_str());
+  EXPECT_THAT(recorded, UnorderedElementsAre(
+                            Pair(Hash(ByteArray{1}), ByteArray{'m', 1}),
+                            Pair(Hash(ByteArray{3}), ByteArray{'m', 3})));
+
+  // Phase 2: Replay from a separate workdir with read_only_input_metadata_dir
+  // pointing to record_dir. Input {3} crashes ONLY when it receives its
+  // recorded metadata {'m', 3} (testing both batch execution and 1-by-1 crash
+  // triage in ReportCrash).
+  write_corpus_shard(replay_dir.path().c_str());
+  {
+    Environment env;
+    env.log_level = 0;
+    env.workdir = replay_dir.path();
+    env.read_only_input_metadata_dir = record_dir.path();
+    env.load_shards_only = true;
+    env.fuzztest_only_replay = true;
+    env.batch_size = 3;
+    env.require_pc_table = false;
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    callbacks.crash_input_ = ByteArray{3};
+    callbacks.crash_requires_metadata_ = ByteArray{'m', 3};
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+    // Batch run saw {1}->m1, {2}->empty, {3}->m3 (crashed), and 1-by-1 triage
+    // re-ran {3} with m3.
+    EXPECT_THAT(callbacks.received_metadata_,
+                Contains(Pair(ByteArray{1}, ByteArray{'m', 1})));
+    EXPECT_THAT(callbacks.received_metadata_,
+                Contains(Pair(ByteArray{2}, ByteArray{})));
+    EXPECT_GE(std::count(callbacks.received_metadata_.begin(),
+                         callbacks.received_metadata_.end(),
+                         std::make_pair(ByteArray{3}, ByteArray{'m', 3})),
+              2);
+  }
+
+  // Verify the crash was saved (proving 1-by-1 triage reproduced the crash
+  // with inbound metadata).
+  const WorkDir replay_wd{replay_dir.path().c_str(), "", "", 0};
+  EXPECT_TRUE(
+      std::filesystem::exists(replay_wd.CrashReproducerDirPaths().Shard(0)));
+  EXPECT_EQ(CountFilesInDir(replay_wd.CrashReproducerDirPaths().Shard(0)), 1);
+
+  // Verify read_only_input_metadata_dir was not modified.
+  EXPECT_EQ(ReadInputMetadataFromDir(record_dir.path().c_str()), recorded);
+}
+
+TEST(Centipede, LoadShardPreservesMetadataForDuplicateCorpusInputs) {
+  TempDir tmp_dir{test_info_->name()};
+  Environment env;
+  env.log_level = 0;
+  env.workdir = tmp_dir.path();
+  env.num_runs = 20;
+  env.batch_size = 2;
+  env.mutate_batch_size = 10;
+  env.seed = 1;
+  env.require_pc_table = false;
+
+  const WorkDir wd{env};
+  const ByteArray dup_input = {42};
+  const ByteArray expected_meta = {'m', 42};
+  {
+    auto corpus_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(corpus_writer->Open(wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(corpus_writer->Write(dup_input));
+    FUZZTEST_CHECK_OK(corpus_writer->Write(dup_input));
+    FUZZTEST_CHECK_OK(corpus_writer->Close());
+
+    std::filesystem::create_directories(
+        std::filesystem::path(wd.FeaturesFilePaths().Shard(0)).parent_path());
+    auto features_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        features_writer->Open(wd.FeaturesFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(features_writer->Write(PackFeaturesAndHash(
+        dup_input, {feature_domains::kPCs.ConvertToMe(1)})));
+    FUZZTEST_CHECK_OK(features_writer->Write(PackFeaturesAndHash(
+        dup_input, {feature_domains::kPCs.ConvertToMe(2)})));
+    FUZZTEST_CHECK_OK(features_writer->Close());
+
+    auto metadata_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        metadata_writer->Open(wd.InputMetadataFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(metadata_writer->Write(
+        PackInputMetadataAndHash(dup_input, expected_meta)));
+    FUZZTEST_CHECK_OK(metadata_writer->Close());
+  }
+
+  InputMetadataCallbacks callbacks(env);
+  callbacks.emit_metadata_ = false;
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  EXPECT_THAT(callbacks.mutated_metadata_,
+              Contains(Pair(dup_input, expected_meta)));
+  EXPECT_FALSE(callbacks.mutated_empty_metadata_.contains(dup_input));
+}
+
+TEST(Centipede, InputWildcardsWithReadOnlyInputMetadataFailsFast) {
+  TempDir tmp_dir{test_info_->name()};
+  Environment env;
+  env.workdir = tmp_dir.path();
+  env.has_input_wildcards = true;
+  env.read_only_input_metadata_dir = tmp_dir.path();
+  InputMetadataCallbacks callbacks(env);
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_DEATH(CentipedeMain(env, factory),
+               "read_only_input_metadata_dir is not supported");
+}
+
+TEST(Centipede, SaveInputMetadataCopiesFromCallerWorkdirAndPreservesOnTimeout) {
+  TempDir db_dir{test_info_->name(), "db"};
+  TempDir caller_workdir{test_info_->name(), "workdir"};
+
+  const std::filesystem::path test_db_dir =
+      db_dir.path() / "bin_id" / "Suite.Test";
+  const std::filesystem::path regression_dir = test_db_dir / "regression";
+  std::filesystem::create_directories(regression_dir);
+  const ByteArray seed_input = {7};
+  WriteToLocalFile((regression_dir / "seed").string(), seed_input);
+
+  Environment env;
+  env.log_level = 0;
+  env.binary = "fake_binary";
+  env.workdir = caller_workdir.path().string();
+  env.fuzztest_corpus_database = db_dir.path().string();
+  env.fuzztest_binary_identifier = "bin_id";
+  env.test_name = "Suite.Test";
+  env.fuzztest_configuration = "(null)";
+  env.fuzztest_time_limit_per_test = absl::Seconds(10);
+  env.fuzztest_only_replay = true;
+  env.fuzztest_save_input_metadata = true;
+  env.load_shards_only = true;
+  env.populate_binary_info = false;
+  env.require_pc_table = false;
+
+  {
+    InputMetadataCallbacks callbacks(env);
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  }
+
+  const std::filesystem::path saved_dir =
+      db_dir.path() / "bin_id" / "input-metadata" / "Suite.Test";
+  const auto expected_metadata =
+      UnorderedElementsAre(Pair(Hash(seed_input), ByteArray{'m', 7}));
+  EXPECT_THAT(ReadInputMetadataFromDir(saved_dir.string()), expected_metadata);
+  // Caller-supplied --workdir must keep its input-metadata shards (copied, not
+  // renamed away).
+  EXPECT_THAT(ReadInputMetadataFromDir(caller_workdir.path().string()),
+              expected_metadata);
+
+  // If a subsequent replay times out before finishing, Centipede must fail and
+  // preserve the prior complete baseline in `saved_dir`.
+  class TimeoutCallbacks : public InputMetadataCallbacks {
+   public:
+    TimeoutCallbacks(const Environment& env, StopCondition& stop_condition)
+        : InputMetadataCallbacks(env),
+          external_stop_condition_(stop_condition) {}
+
+    bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+                 absl::Span<const ByteSpan> metadata,
+                 BatchResult& batch_result) override {
+      external_stop_condition_.SetStopTime(absl::InfinitePast());
+      return InputMetadataCallbacks::Execute(binary, inputs, metadata,
+                                             batch_result);
+    }
+
+   private:
+    StopCondition& external_stop_condition_;
+  };
+
+  TempDir timeout_workdir{test_info_->name(), "timeout_workdir"};
+  env.workdir = timeout_workdir.path().string();
+  StopCondition stop_condition;
+  TimeoutCallbacks timeout_callbacks(env, stop_condition);
+  timeout_callbacks.emit_metadata_ = false;
+  NonOwningCallbacksFactory timeout_factory(timeout_callbacks);
+  EXPECT_EQ(CentipedeMain(env, timeout_factory, &stop_condition), EXIT_FAILURE);
+  EXPECT_THAT(ReadInputMetadataFromDir(saved_dir.string()), expected_metadata);
 }
 
 }  // namespace

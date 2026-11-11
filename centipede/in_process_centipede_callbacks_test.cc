@@ -45,7 +45,6 @@
 #include "./common/defs.h"
 #include "./common/hash.h"
 #include "./common/temp_dir.h"
-#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 namespace {
@@ -304,6 +303,11 @@ void FakeExecute(FuzzTestAdapterCtx* ctx, FuzzTestInputHandle input,
     // = 44.
     features.push_back(MakeEngineFeature(1, 10, 0xB0));
     input_obj->metadata = "recorded_cmp_meta";
+  } else if (input_obj->content == "with_echo_meta") {
+    features.push_back(MakeEngineFeature(0, 8, 0));
+    // Echo what the engine passed (if anything), so that tests can observe
+    // both directions.
+    input_obj->metadata = absl::StrCat("echo(", input_obj->metadata, ")");
   }
 
   const FuzzTestUint64sView features_view{features.data(), features.size()};
@@ -336,8 +340,8 @@ void FakeSerializeInputMetadata(FuzzTestAdapterCtx* ctx,
                                 FuzzTestInputHandle input,
                                 const FuzzTestBytesSink* sink) {
   const auto* input_obj = reinterpret_cast<FakeInput*>(input);
-  const FuzzTestBytesView bytes = ToBytesView(input_obj->metadata);
-  sink->Emit(sink->ctx, &bytes);
+  const FuzzTestBytesView metadata = ToBytesView(input_obj->metadata);
+  sink->Emit(sink->ctx, &metadata);
 }
 
 void FakeUpdateInputMetadata(FuzzTestAdapterCtx* ctx,
@@ -493,8 +497,7 @@ TEST(InProcessCentipedeCallbacksTest, MutateUsesMetadataAndCrossOver) {
   const FuzzTestAdapterManager manager =
       MakeFakeAdapterManager(&state, /*enable_crossover=*/true);
   const ByteArray input_bytes = ToByteArray("input_a");
-  ExecutionMetadata metadata;
-  metadata.cmp_data = ToByteArray("cmp_payload");
+  const ByteArray metadata = ToByteArray("cmp_payload");
   const std::vector<MutationInputRef> mutation_inputs = {
       MutationInputRef{input_bytes, &metadata},
   };
@@ -577,8 +580,7 @@ TEST(InProcessCentipedeCallbacksTest, GetSeedsReportsAdapterDiagnostics) {
 
 TEST(InProcessCentipedeCallbacksTest, MutateReportsAdapterDiagnostics) {
   const ByteArray input_bytes = ToByteArray("input_a");
-  ExecutionMetadata metadata;
-  metadata.cmp_data = ToByteArray("cmp_payload");
+  const ByteArray metadata = ToByteArray("cmp_payload");
   const std::vector<MutationInputRef> mutation_inputs = {
       MutationInputRef{input_bytes, &metadata},
       MutationInputRef{input_bytes, &metadata},
@@ -717,15 +719,34 @@ TEST(InProcessCentipedeCallbacksTest,
               ElementsAre(feature_domains::Domain{0}.ConvertToMe(0),
                           feature_domains::Domain{0}.ConvertToMe(1),
                           feature_domains::Domain{0}.ConvertToMe(2)));
-  EXPECT_THAT(batch_result.results()[0].metadata().cmp_data, IsEmpty());
+  EXPECT_THAT(batch_result.results()[0].metadata(), IsEmpty());
 
   const uint64_t expected_counter_feature_id = (10ULL << 6) | (0xB0 >> 2);
   EXPECT_THAT(batch_result.results()[1].features(),
               ElementsAre(feature_domains::Domain{0}.ConvertToMe(7),
                           feature_domains::Domain{1}.ConvertToMe(
                               expected_counter_feature_id)));
-  EXPECT_EQ(ToString(batch_result.results()[1].metadata().cmp_data),
+  EXPECT_EQ(ToString(batch_result.results()[1].metadata()),
             "recorded_cmp_meta");
+  EXPECT_EQ(state.active_inputs, 0);
+}
+
+TEST(InProcessCentipedeCallbacksTest, ExecutePassesInboundMetadataToAdapter) {
+  FakeAdapterState state;
+  const FuzzTestAdapterManager manager = MakeFakeAdapterManager(&state);
+
+  Environment env;
+  StopCondition stop_condition;
+  InProcessCentipedeCallbacks callbacks(env, stop_condition, &manager);
+
+  const ByteArray input = ToByteArray("with_echo_meta");
+  const ByteArray inbound_meta = ToByteArray("prior_meta");
+  BatchResult batch_result;
+  EXPECT_TRUE(
+      callbacks.Execute("binary", {input}, {inbound_meta}, batch_result));
+  ASSERT_EQ(batch_result.num_outputs_read(), 1);
+
+  EXPECT_EQ(ToString(batch_result.results()[0].metadata()), "echo(prior_meta)");
   EXPECT_EQ(state.active_inputs, 0);
 }
 

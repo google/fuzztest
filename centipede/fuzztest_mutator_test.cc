@@ -178,9 +178,9 @@ TEST_P(MutationStepTest, GeneratesExpectedMutantsAndAvoidsUnexpectedMutants) {
       GetParam().expected_mutants;
   const auto& unexpected_mutants = GetParam().unexpected_mutants;
   ExecutionMetadata metadata;
-  metadata.cmp_data = GetParam().cmp_data;
+  metadata.SetCmpData(GetParam().cmp_data);
   const std::vector<MutationInputRef> inputs = {
-      {/*data=*/GetParam().seed_input, /*metadata=*/&metadata}};
+      {/*data=*/GetParam().seed_input, /*metadata=*/&metadata.raw_bytes}};
   for (size_t i = 0; i < GetParam().max_num_iterations; i++) {
     const std::vector<Mutant> mutants = mutator.MutateMany(inputs, 1);
     ASSERT_EQ(mutants.size(), 1);
