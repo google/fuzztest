@@ -119,10 +119,12 @@ fn replay_all_reproduces_all_failures(fixture: &EnvVars) {
         .status()
         .expect("Failed to spawn binary");
 
-    // 2. Replay all findings using FUZZTEST_REPLAY_FINDINGS=true.
+    // 2. Replay all findings using FUZZTEST_REPLAY_FINDINGS=true; all crashes must be replayed
+    // and the test must exit non-zero when any finding reproduces.
     let process = Command::new(&target_binary_path)
         .arg(test_name)
         .arg("--exact")
+        .arg("--nocapture")
         .env("FUZZTEST_REPLAY_FINDINGS", "true")
         .env("FUZZTEST_CORPUS_DB", &db_dir)
         .stdout(Stdio::piped())
@@ -133,7 +135,29 @@ fn replay_all_reproduces_all_failures(fixture: &EnvVars) {
     let output = process.wait_with_output().expect("Should terminate");
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    expect_that!(output.status.success(), eq(true));
+    expect_false!(output.status.success());
     expect_that!(stderr, matchers::contains_substring("Bug 1 found!"));
     expect_that!(stderr, matchers::contains_substring("Bug 2 found!"));
+    expect_that!(stderr, matchers::contains_substring("FuzzTest replay findings failed"));
+}
+
+#[gtest]
+fn replay_all_succeeds_with_no_crashes(fixture: &EnvVars) {
+    let target_binary_path = fixture.binary_path("replay_fuzz_tests_bin");
+
+    let db_dir =
+        fixture.tmp_dir_path.join("replay_all_succeeds_with_no_crashes").join("corpus_db");
+    fs::create_dir_all(&db_dir).expect("Failed to create db directory");
+
+    let output = Command::new(&target_binary_path)
+        .arg("__fuzztest_mod__untargeted_test_1::untargeted_test_1")
+        .arg("--exact")
+        .env("FUZZTEST_REPLAY_FINDINGS", "true")
+        .env("FUZZTEST_CORPUS_DB", &db_dir)
+        .output()
+        .expect("Failed to execute target binary");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    expect_true!(output.status.success());
+    expect_that!(stdout, matchers::contains_substring("1 passed; 0 failed"));
 }
