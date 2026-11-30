@@ -268,6 +268,19 @@ fuzztest::internal::Environment CreateCentipedeEnvironmentFromConfiguration(
   if (total_time_limit == absl::ZeroDuration() &&
       run_mode == RunMode::kUnitTest) {
     total_time_limit = kUnitTestDefaultDuration;
+    // When smoke testing (unguided fuzzing with the hardcoded unit-size
+    // duration), skip triaging to allow crash to be reported even when the
+    // crash handling (stack trace dumping) took longer than the set duration.
+    // This is an intended trade-off: reporting the crash within the short
+    // duration matters more than confirming the reproducer.
+    env.skip_batch_triage = true;
+    FUZZTEST_LOG_FIRST_N(INFO, 1)
+        << "Crash triage is skipped when running with the default unit test "
+           "duration: the suspect input of a crashing batch is saved as the "
+           "reproducer without being re-executed for confirmation, and the "
+           "crashing batch is not saved for crashes that need multiple inputs "
+           "to reproduce. To enable triage, set the duration explicitly with "
+           "--" FUZZTEST_FLAG_PREFIX "fuzz_for.";
   }
   {
     Configuration single_test_configuration = configuration;

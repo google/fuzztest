@@ -1080,6 +1080,114 @@ TEST(Centipede, SingleInputNonPersistentSkipsTriageReplay) {
       std::filesystem::exists(metadata_dir / (crashing_input_hash + ".sig")));
 }
 
+TEST(Centipede, SkipBatchTriageSavesSuspectInputWithoutReexecution) {
+  constexpr size_t kNumBatches = 5;
+  constexpr size_t kBatchSize = 10;
+  // Not the first input of its batch, so that saving the suspect input can be
+  // told apart from saving the first input.
+  constexpr size_t kCrashingInputIdx = 15;
+
+  TempDir temp_dir{test_info_->name()};
+  Environment env;
+  env.workdir = temp_dir.path();
+  env.num_runs = kBatchSize * kNumBatches;
+  env.batch_size = kBatchSize;
+  env.require_pc_table = false;
+  env.exit_on_crash = true;
+  env.skip_batch_triage = true;
+
+  // Would fail on the first triage attempt, if triage was not skipped.
+  FlakyCrashingInputMock mock(env, kCrashingInputIdx,
+                              /*fail_on_triage_attempt=*/1);
+  NonOwningCallbacksFactory factory(mock);
+  CentipedeMain(env, factory);
+
+  EXPECT_EQ(mock.triage_attempts(), 0);
+  const auto crash_dir =
+      std::filesystem::path{WorkDir{env}.CrashReproducerDirPaths().MyShard()};
+  const auto crashing_input_hash = Hash(mock.crashing_input());
+  // The suspect input must be the only thing saved: no other reproducer and no
+  // `crashing_batch-*` directory.
+  std::vector<std::string> saved_names;
+  for (const auto& dir_ent : std::filesystem::directory_iterator(crash_dir)) {
+    saved_names.push_back(dir_ent.path().filename());
+  }
+  EXPECT_THAT(saved_names, ElementsAre(crashing_input_hash));
+  const auto metadata_dir =
+      std::filesystem::path{WorkDir{env}.CrashMetadataDirPaths().MyShard()};
+  EXPECT_TRUE(
+      std::filesystem::exists(metadata_dir / (crashing_input_hash + ".desc")));
+  EXPECT_TRUE(
+      std::filesystem::exists(metadata_dir / (crashing_input_hash + ".sig")));
+}
+
+// Mock callback that fails a specific batch, and requests a stop on
+// `stop_condition` while executing that batch.
+class CrashWithStopRequestMock : public CentipedeCallbacks {
+ public:
+  CrashWithStopRequestMock(const Environment& env,
+                           StopCondition& stop_condition,
+                           size_t crashing_batch_num)
+      : CentipedeCallbacks(env, stop_condition),
+        crashing_batch_num_(crashing_batch_num) {}
+
+  bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               BatchResult& batch_result) override {
+    batch_result.ClearAndResize(inputs.size());
+    ++num_executed_batches_;
+    if (num_executed_batches_ != crashing_batch_num_) return true;
+    stop_condition_.RequestStop(EXIT_SUCCESS, "Requested by the test");
+    batch_result.exit_code() = 1;
+    return false;
+  }
+
+  std::vector<Mutant> Mutate(absl::Span<const MutationInputRef> inputs,
+                             size_t num_mutants) override {
+    std::vector<Mutant> mutants;
+    mutants.reserve(num_mutants);
+    for (size_t i = 0; i < num_mutants; ++i) {
+      mutants.push_back({/*data=*/{static_cast<uint8_t>(curr_input_idx_++)},
+                         Mutant::kOriginNone});
+    }
+    return mutants;
+  }
+
+  size_t num_executed_batches() const { return num_executed_batches_; }
+
+ private:
+  const size_t crashing_batch_num_;
+  size_t curr_input_idx_ = 0;
+  size_t num_executed_batches_ = 0;
+};
+
+TEST(Centipede, SkipBatchTriageDoesNotReportCrashWhenStopIsRequested) {
+  constexpr size_t kNumBatches = 5;
+  constexpr size_t kBatchSize = 10;
+  constexpr size_t kCrashingBatchNum = 3;
+
+  TempDir temp_dir{test_info_->name()};
+  Environment env;
+  env.workdir = temp_dir.path();
+  env.num_runs = kBatchSize * kNumBatches;
+  env.batch_size = kBatchSize;
+  env.require_pc_table = false;
+  env.skip_batch_triage = true;
+
+  StopCondition stop_condition;
+  CrashWithStopRequestMock mock(env, stop_condition, kCrashingBatchNum);
+  NonOwningCallbacksFactory factory(mock);
+  CentipedeMain(env, factory, &stop_condition);
+
+  // Nothing must be executed after the crashing batch, and no reproducer must
+  // be saved.
+  EXPECT_EQ(mock.num_executed_batches(), kCrashingBatchNum);
+  const auto crash_dir =
+      std::filesystem::path{WorkDir{env}.CrashReproducerDirPaths().MyShard()};
+  EXPECT_TRUE(!std::filesystem::exists(crash_dir) ||
+              std::filesystem::is_empty(crash_dir))
+      << crash_dir;
+}
+
 TEST_F(CentipedeWithTemporaryLocalDir, GetsSeedInputs) {
   Environment env;
   env.binary =
