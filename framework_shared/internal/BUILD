@@ -72,6 +72,17 @@ cc_test(
 )
 
 cc_library(
+    name = "crash_reporting_internal",
+    hdrs = ["crash_reporting_internal.h"],
+    deps = [
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/types:span",
+    ],
+)
+
+cc_library(
     name = "execution_metadata",
     srcs = ["execution_metadata.cc"],
     hdrs = ["execution_metadata.h"],

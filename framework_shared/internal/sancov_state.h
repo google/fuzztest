@@ -354,11 +354,6 @@ void PrepareSancov(bool full_clear);
 __attribute__((noinline))  // so that we see it in profile.
 void PostProcessSancov(bool reject_input = false);
 
-// Gets the execution metadata gathered in `PostProcessSancov`.
-// TODO(b/587967420): Remove once Swift's centipede_shim migrates to
-// `SanCovRuntimeGetCmpData`.
-const ExecutionMetadata& SanCovRuntimeGetExecutionMetadata();
-
 using StackLimitCallback = void (*)(size_t stack_usage, bool is_current_stack);
 
 // Registered callback for stack-limit checks.

@@ -554,8 +554,4 @@ void PostProcessSancov(bool reject_input) {
   }
 }
 
-const ExecutionMetadata& SanCovRuntimeGetExecutionMetadata() {
-  return fuzztest::internal::sancov_state->metadata;
-}
-
 }  // namespace fuzztest::internal

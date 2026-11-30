@@ -163,11 +163,30 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
         "@com_google_fuzztest//common:logging",
+        "@com_google_fuzztest//framework_shared/internal:crash_reporting_internal",
         "@com_google_fuzztest//framework_shared/internal:symbol_name_utils",
     ] + select({
         "//conditions:default": [],
     }),
     alwayslink = True,
+)
+
+cc_test(
+    name = "crash_reporting_c_test",
+    srcs = ["crash_reporting_c_test.c"],
+    copts = ["-Werror=strict-prototypes"],
+    deps = [
+        ":crash_reporting",
+    ],
+)
+
+cc_test(
+    name = "sancov_runtime_c_test",
+    srcs = ["sancov_runtime_c_test.c"],
+    copts = DISABLE_SANCOV_COPTS + ["-Werror=strict-prototypes"],
+    deps = [
+        ":sancov_runtime",
+    ],
 )
 
 cc_test(
@@ -182,6 +201,7 @@ cc_test(
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/strings:string_view",
         "@abseil-cpp//absl/types:span",
+        "@com_google_fuzztest//framework_shared/internal:crash_reporting_internal",
         "@googletest//:gtest_main",
     ],
 )

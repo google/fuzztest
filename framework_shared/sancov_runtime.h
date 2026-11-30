@@ -107,8 +107,9 @@ void SanCovRuntimeConvertToEngineFeatures(uint64_t* features,
                                           size_t num_features);
 
 // Returns the serialized CMP metadata gathered by the most recent
-// `SanCovRuntimePostProcessCoverage` call. The returned view remains valid
-// until the next `SanCovRuntimePostProcessCoverage` call.
+// `SanCovRuntimePostProcessCoverage` call, as packed entries of the form
+// `[size: uint8_t][value0: size bytes][value1: size bytes]...`. The returned
+// view remains valid until the next `SanCovRuntimePostProcessCoverage` call.
 FuzzTestBytesView SanCovRuntimeGetCmpData(void);
 
 // Registers the SanCov coverage domains. Returns next available domain ID.
@@ -116,15 +117,15 @@ size_t SanCovRuntimeSetUpCoverageDomains(
     const FuzzTestCoverageDomainRegistry* registry);
 
 // Post-processes all coverage data, and saves it internally for later emission
-// and retrival.
+// and retrieval.
 //
 // If `reject_input==true`, no coverage would be saved.
 void SanCovRuntimePostProcessCoverage(bool reject_input);
 
 // Emits post-processed SanCov coverage features into the engine `sink`.
 //
-// Should be called at most once after `SanCovPostProcessCoverage` - later calls
-// will emit empty coverage.
+// Should be called at most once after `SanCovRuntimePostProcessCoverage` -
+// later calls will emit empty coverage.
 void SanCovRuntimeEmitFeatures(const FuzzTestFeedbackSink* sink);
 
 #ifdef __cplusplus
