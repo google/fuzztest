@@ -33,6 +33,9 @@ fuzztest::internal::maybe_set_var_to_executable_path \
   TARGET_BINARY "${CENTIPEDE_TEST_SRCDIR}/dso_example/main"
 
 fuzztest::internal::maybe_set_var_to_executable_path \
+  TARGET_BINARY_SANCOV "${CENTIPEDE_TEST_SRCDIR}/dso_example/main_sancov"
+
+fuzztest::internal::maybe_set_var_to_executable_path \
   TARGET_BINARY_DLOPEN \
   "${CENTIPEDE_TEST_SRCDIR}/dso_example/main_with_dlopen"
 
@@ -42,15 +45,15 @@ fuzztest::internal::maybe_set_var_to_executable_path \
 fuzztest::internal::maybe_set_var_to_executable_path \
   OBJDUMP "$(fuzztest::internal::get_objdump_path)"
 
-echo "Running the dso_example binary with dl_path_suffix; expecting it to pass"
-CENTIPEDE_RUNNER_FLAGS=":dl_path_suffix=/fuzz_me.so:" "${TARGET_BINARY}"
+echo "Running the dso_example binary directly; expecting it to pass"
+"${TARGET_BINARY}"
 
 echo "Running fuzzing for some number of iterations: ${TARGET_BINARY}"
 WD="${TEST_TMPDIR}/WD"
 LOG="${TEST_TMPDIR}/log2"
 fuzztest::internal::ensure_empty_dir "${WD}"
 "${CENTIPEDE_BINARY}" --workdir "${WD}" --binary "${TARGET_BINARY} @@" \
-  --runner_dl_path_suffix "/fuzz_me.so" --coverage_binary "${TARGET_DSO}" \
+  --coverage_binary "${TARGET_DSO}" \
   --objdump_path="${OBJDUMP}" \
   --num_runs=100  2>&1 | tee "${LOG}"
 fuzztest::internal::assert_fuzzing_success "${LOG}"
@@ -66,9 +69,21 @@ fuzztest::internal::ensure_empty_dir "${WD}"
 "${CENTIPEDE_BINARY}" --workdir "${WD}" \
   --binary \
   "LD_PRELOAD=${CENTIPEDE_RUNNER_NO_MAIN_SO} ${TARGET_BINARY_DLOPEN} @@" \
-  --runner_dl_path_suffix "/fuzz_me.so" --coverage_binary "${TARGET_DSO}" \
+  --coverage_binary "${TARGET_DSO}" \
   --objdump_path="${OBJDUMP}" \
   --num_runs=100 --fork_server=0 2>&1 | tee "${LOG}"
+fuzztest::internal::assert_fuzzing_success "${LOG}"
+
+# Check that we observe the edge coverage, not just random features.
+fuzztest::internal::assert_regex_in_file "cov: [234] " "${LOG}"
+
+echo "Running fuzzing for pc-table DSO: ${TARGET_BINARY_SANCOV}"
+WD="${TEST_TMPDIR}/WD"
+LOG="${TEST_TMPDIR}/log4"
+fuzztest::internal::ensure_empty_dir "${WD}"
+"${CENTIPEDE_BINARY}" --workdir "${WD}" --binary "${TARGET_BINARY_SANCOV} @@" \
+  --coverage_binary "${TARGET_BINARY_SANCOV}" \
+  --num_runs=100 2>&1 | tee "${LOG}"
 fuzztest::internal::assert_fuzzing_success "${LOG}"
 
 # Check that we observe the edge coverage, not just random features.

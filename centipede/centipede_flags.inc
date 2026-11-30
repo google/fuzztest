@@ -342,12 +342,8 @@ CENTIPEDE_FLAG(
     "Path to the objdump tool. By default, we use the system objdump "
     "and assume it is in PATH.")
 CENTIPEDE_FLAG(std::string, runner_dl_path_suffix, "",
-               "If non-empty, this flag is passed to the Centipede runner. "
-               "It tells the runner that this dynamic library is instrumented "
-               "while the main binary is not. "
-               "The value could be the full path, like '/path/to/my.so' "
-               "or a suffix, like '/my.so' or 'my.so'."
-               "This flag is experimental and may be removed in future")
+               "Deprecated and ignored; the SanCov runtime now auto-detects "
+               "instrumented dynamic libraries.")
 CENTIPEDE_FLAG(
     std::string, input_filter, "",
     "Path to a tool that filters bad inputs. The tool is invoked as "

@@ -31,6 +31,16 @@ cc_binary(
     linkstatic = False,
 )
 
+# Shared library instrumented with standard SanitizerCoverage PC-guard + PC-table
+# callbacks so __sanitizer_cov_pcs_init exercises DSO main_object auto-detection.
+cc_binary(
+    name = "fuzz_me_sancov.so",
+    srcs = ["fuzz_me.cc"],
+    copts = ["-fsanitize-coverage=trace-pc-guard,pc-table,trace-cmp"],
+    linkshared = True,
+    linkstatic = False,
+)
+
 # The main binary that calls into :fuzz_me, which is linked dynamically.
 # Not instrumented with coverage.
 cc_binary(
@@ -38,6 +48,20 @@ cc_binary(
     srcs = [
         "main.cc",
         ":fuzz_me.so",
+    ],
+    linkopts = ["-ldl"],
+    linkstatic = False,
+    deps = [
+        "@com_google_fuzztest//centipede:centipede_runner_no_main",  # build-cleaner:keep
+    ],
+)
+
+# Uninstrumented main binary linked dynamically against :fuzz_me_sancov.so.
+cc_binary(
+    name = "main_sancov",
+    srcs = [
+        "main.cc",
+        ":fuzz_me_sancov.so",
     ],
     linkopts = ["-ldl"],
     linkstatic = False,
@@ -59,7 +83,9 @@ sh_test(
     srcs = ["dso_example_test.sh"],
     data = [
         ":fuzz_me.so",
+        ":fuzz_me_sancov.so",
         ":main",
+        ":main_sancov",
         ":main_with_dlopen",
         "@com_google_fuzztest//centipede",
         "@com_google_fuzztest//centipede:centipede_runner_no_main.so",

@@ -18,8 +18,6 @@
 #include <cstdint>
 #include <cstring>
 
-#include "absl/base/nullability.h"
-
 namespace fuzztest::internal {
 
 // Basic information about one dynamic library (or executable).
@@ -44,12 +42,10 @@ struct DlInfo {
   }
 };
 
-// Returns DlInfo for the dynamic library who's exact path is `dl_path_suffix`.
-// If `dl_path_suffix` is `nullptr`, returns DlInfo for the main binary.
-// If the required library is not found, returns empty DlInfo (`!IsSet()`).
-DlInfo GetDlInfo(const char* absl_nullable dl_path_suffix);
+// Returns DlInfo for the main binary.
+DlInfo GetDlInfo();
 
-// Returns DlInfo for the dynamic library that contains `pc`.
+// Returns DlInfo for the dynamic library (or main binary) that contains `pc`.
 DlInfo GetDlInfo(uintptr_t pc);
 
 }  // namespace fuzztest::internal

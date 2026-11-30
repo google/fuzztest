@@ -222,14 +222,10 @@ struct SancovState {
       /*skip_seen_features=*/flag_helper.HasSwitchFlag("skip_seen_features"),
   };
 
-  // Computed by DlInfo().
-  // Usually, the main object is the executable binary containing main()
-  // and most of the executable code (we assume that the target is
-  // built in mostly-static mode, i.e. -dynamic_mode=off).
-  // When the `dl_path_suffix` runner flag is provided, the main_object refers
-  // to the dynamic library (DSO) pointed to by this flag.
+  // Computed automatically via GetDlInfo() from the instrumented SanCov object
+  // (either the main executable or a single instrumented DSO).
   //
-  // Note: this runner currently does not support more than one instrumented
+  // Note: this runtime currently does not support more than one instrumented
   // DSO in the process, i.e. you either instrument the main binary, or one DSO.
   // Supporting more than one DSO will require major changes,
   // major added complexity, and potentially cause slowdown.

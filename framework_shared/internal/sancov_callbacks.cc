@@ -17,6 +17,7 @@
 
 #include <pthread.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,7 @@
 #include "./framework_shared/internal/int_utils.h"
 #include "./framework_shared/internal/reverse_pc_table.h"
 #include "./framework_shared/internal/runner_dl_info.h"
+#include "./framework_shared/internal/sancov_object_array.h"
 #include "./framework_shared/internal/sancov_state.h"
 
 namespace fuzztest::internal {
@@ -251,6 +253,9 @@ void __sanitizer_cov_8bit_counters_init(uint8_t *beg, uint8_t *end) {
 void __sanitizer_cov_pcs_init(const PCInfo *absl_nonnull beg,
                               const PCInfo *end) {
   sancov_state->sancov_objects.PCInfoInit(beg, end);
+  sancov_state->main_object =
+      sancov_state->sancov_objects.ResolveMainObjectDlInfo(
+          fuzztest::internal::GetDlInfo());
 }
 
 // https://clang.llvm.org/docs/SanitizerCoverage.html#tracing-control-flow
@@ -330,11 +335,9 @@ static void UpdatePcCounterSetSizeAligned(size_t size) {
   sancov_state->actual_pc_counter_set_size_aligned = (size + kMask) & ~kMask;
 }
 
-// MainObjectLazyInit() and helpers allow us to initialize state.main_object
-// lazily and thread-safely on the first call to __sanitizer_cov_trace_pc().
-//
-// TODO(b/586537122): Consider removing :dl_path_suffix= since with lazy init
-// we can auto-detect the instrumented DSO.
+// MainObjectLazyInit() initializes state.main_object lazily and thread-safely
+// on the first call to __sanitizer_cov_trace_pc() from the instrumented
+// caller's PC.
 //
 // TODO(b/586537122): This lazy init is brittle.
 // It assumes that __sanitizer_cov_trace_pc is the only code that touches
@@ -346,19 +349,19 @@ static void UpdatePcCounterSetSizeAligned(size_t size) {
 //
 // We do not call MainObjectLazyInit() in
 // __sanitizer_cov_trace_pc_guard() because
-// a) there is not use case for that currently and
-// b) it will slowdown the hot function.
-static pthread_once_t main_object_lazy_init_once = PTHREAD_ONCE_INIT;
-static void MainObjectLazyInitOnceCallback() {
-  sancov_state->main_object = fuzztest::internal::GetDlInfo(
-      sancov_state->flag_helper.GetStringFlag("dl_path_suffix="));
-  fprintf(stderr, "MainObjectLazyInitOnceCallback %zx\n",
+// a) __sanitizer_cov_pcs_init already initializes state.main_object, and
+// b) it would slow down the hot function.
+static pthread_mutex_t main_object_lazy_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::atomic<bool> trace_pc_main_object_initialized{false};
+
+__attribute__((noinline)) static void MainObjectLazyInit(uintptr_t caller_pc) {
+  fuzztest::internal::LockGuard lock(main_object_lazy_init_mu);
+  if (trace_pc_main_object_initialized.load(std::memory_order_relaxed)) return;
+  sancov_state->main_object = fuzztest::internal::GetDlInfo(caller_pc);
+  fprintf(stderr, "MainObjectLazyInit %zx\n",
           sancov_state->main_object.start_address);
   UpdatePcCounterSetSizeAligned(sancov_state->reverse_pc_table.NumPcs());
-}
-
-__attribute__((noinline)) static void MainObjectLazyInit() {
-  pthread_once(&main_object_lazy_init_once, MainObjectLazyInitOnceCallback);
+  trace_pc_main_object_initialized.store(true, std::memory_order_release);
 }
 
 // TODO(b/586537122): Add proper testing for this callback.
@@ -375,15 +378,15 @@ FUZZTEST_NO_SANITIZE
 void __sanitizer_cov_trace_pc() {
   if (ABSL_PREDICT_FALSE(!tls.traced)) return;
   uintptr_t pc = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-  if (!sancov_state->main_object.start_address ||
-      !sancov_state->actual_pc_counter_set_size_aligned) {
+  if (ABSL_PREDICT_FALSE(
+          !trace_pc_main_object_initialized.load(std::memory_order_acquire))) {
     // Don't track coverage at all before the PC table is initialized.
     if (sancov_state->reverse_pc_table.NumPcs() == 0) return;
-    MainObjectLazyInit();
+    MainObjectLazyInit(pc);
   }
   pc -= sancov_state->main_object.start_address;
   pc = ReturnAddressToCallerPc(pc);
-  const auto pc_guard = sancov_state->reverse_pc_table.GetPCGuard(pc);
+  const PCGuard pc_guard = sancov_state->reverse_pc_table.GetPCGuard(pc);
   // TODO(b/586537122): Compute is_function_entry for this case.
   if (pc_guard.IsValid()) HandleOnePc(pc_guard);
 }

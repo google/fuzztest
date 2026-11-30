@@ -96,6 +96,11 @@ class SanCovObjectArray {
   // Returns a DsoTable computed from all SanCovObjects.
   DsoTable CreateDsoTable() const;
 
+  // Returns the DlInfo of `main_executable` if it is among the instrumented
+  // objects, otherwise the DlInfo of the first instrumented object with valid
+  // DlInfo, or `main_executable` if no instrumented object has DlInfo yet.
+  DlInfo ResolveMainObjectDlInfo(const DlInfo& main_executable) const;
+
  private:
   static constexpr size_t kMaxSize = 64 * 1024;
   // Set by `PCGuardInit`/`Inline8BitCountersInit` if the current DSO has an

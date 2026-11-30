@@ -58,4 +58,4 @@ echo "Fuzzing until the first crash"
 /tmp/centipede --workdir=/tmp/wd \
   --binary="LD_PRELOAD=/tmp/centipede_runner_no_main.so FUZZ_ME_PATH=./fuzz_me.so ./main_executable @@" \
   --exit_on_crash=1 \
-  --coverage_binary="${PWD}/fuzz_me.so" --runner_dl_path_suffix="/fuzz_me.so"
+  --coverage_binary="${PWD}/fuzz_me.so"
