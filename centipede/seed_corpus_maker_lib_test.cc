@@ -14,11 +14,10 @@
 
 #include "./centipede/seed_corpus_maker_lib.h"
 
-#include <unistd.h>
-
 #include <cmath>
 #include <cstddef>
 #include <filesystem>  // NOLINT
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -26,6 +25,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "./centipede/feature.h"
 #include "./centipede/workdir.h"
@@ -41,6 +41,8 @@ namespace fs = std::filesystem;
 
 using ::testing::IsSubsetOf;
 using ::testing::IsSupersetOf;
+using ::testing::UnitTest;
+using ::testing::UnorderedElementsAre;
 
 inline constexpr auto kIdxDigits = WorkDir::kDigitsInShardIndex;
 
@@ -94,9 +96,17 @@ void VerifyDumpedConfig(           //
       << VV(workdir);
 }
 
-TEST(SeedCorpusMakerLibTest, RoundTripWriteReadWrite) {
-  const fs::path test_dir = GetTestTempDir(test_info_->name());
-  chdir(test_dir.c_str());
+struct SeedCorpusMakerLibTestParam {
+  bool use_globs;
+};
+
+class SeedCorpusMakerLibTest
+    : public testing::TestWithParam<SeedCorpusMakerLibTestParam> {};
+
+TEST_P(SeedCorpusMakerLibTest, RoundTripWriteReadWrite) {
+  const fs::path test_dir =
+      GetTestTempDir(UnitTest::GetInstance()->current_test_info()->name());
+  fs::current_path(test_dir);
 
   const InputAndFeaturesVec kElements = {
       {{0}, {}},
@@ -118,13 +128,18 @@ TEST(SeedCorpusMakerLibTest, RoundTripWriteReadWrite) {
     constexpr size_t kNumShards = 2;
     const SeedCorpusDestination destination = {
         /*dir_path=*/std::string(kRelDir1),
-        /*shard_rel_glob=*/absl::StrCat("distilled-", kCovBin, ".*"),
+        /*shard_rel_glob=*/GetParam().use_globs
+            ? absl::StrCat("distilled-", kCovBin, ".*")
+            : "",
+        /*shard_rel_prefix=*/GetParam().use_globs
+            ? std::nullopt
+            : std::make_optional(absl::StrCat("distilled-", kCovBin, ".")),
         /*shard_index_digits=*/kIdxDigits,
         /*num_shards=*/kNumShards,
     };
     ASSERT_OK(WriteSeedCorpusElementsToDestination(  //
         kElements, kCovBin, kCovHash, destination));
-    const std::string workdir = (test_dir / kRelDir1).c_str();
+    const std::string workdir = (test_dir / kRelDir1).string();
     ASSERT_NO_FATAL_FAILURE(VerifyShardsExist(  //
         workdir, kCovBin, kCovHash, kNumShards, ShardType::kDistilled));
   }
@@ -134,9 +149,14 @@ TEST(SeedCorpusMakerLibTest, RoundTripWriteReadWrite) {
   {
     for (const float fraction : {1.0, 0.5, 0.2}) {
       SeedCorpusSource source;
-      source.dir_glob = std::string(kRelDir1);
       source.num_recent_dirs = 2;
-      source.shard_rel_glob = absl::StrCat("distilled-", kCovBin, ".*");
+      if (GetParam().use_globs) {
+        source.dir_glob = std::string(kRelDir1);
+        source.shard_rel_glob = absl::StrCat("distilled-", kCovBin, ".*");
+      } else {
+        source.src_dirs = {std::string(kRelDir1)};
+        source.shard_rel_prefix = absl::StrCat("distilled-", kCovBin, ".");
+      }
       source.sampled_fraction_or_count = fraction;
 
       InputAndFeaturesVec elements;
@@ -155,16 +175,24 @@ TEST(SeedCorpusMakerLibTest, RoundTripWriteReadWrite) {
     constexpr size_t kNumShards = 3;
 
     SeedCorpusSource source;
-    source.dir_glob = std::string(kRelDir1);
     source.num_recent_dirs = 1;
-    source.shard_rel_glob = absl::StrCat("distilled-", kCovBin, ".*");
+    if (GetParam().use_globs) {
+      source.dir_glob = std::string(kRelDir1);
+      source.shard_rel_glob = absl::StrCat("distilled-", kCovBin, ".*");
+    } else {
+      source.src_dirs = {std::string(kRelDir1)};
+      source.shard_rel_prefix = absl::StrCat("distilled-", kCovBin, ".");
+    }
     source.sampled_fraction_or_count = 1.0f;
     const SeedCorpusConfig config = {
         /*sources=*/{{source}},
         /*destination=*/
         {
             /*dir_path=*/std::string(kRelDir2),
-            /*shard_rel_glob=*/"corpus.*",
+            /*shard_rel_glob=*/GetParam().use_globs ? "corpus.*" : "",
+            /*shard_rel_prefix=*/GetParam().use_globs
+                ? std::nullopt
+                : std::optional<std::string>("corpus."),
             /*shard_index_digits=*/kIdxDigits,
             /*num_shards=*/kNumShards,
         },
@@ -173,16 +201,17 @@ TEST(SeedCorpusMakerLibTest, RoundTripWriteReadWrite) {
     {
       ASSERT_OK(GenerateSeedCorpusFromConfig(  //
           config, kCovBin, kCovHash));
-      const std::string workdir = (test_dir / kRelDir2).c_str();
+      const std::string workdir = (test_dir / kRelDir2).string();
       ASSERT_NO_FATAL_FAILURE(VerifyShardsExist(  //
           workdir, kCovBin, kCovHash, kNumShards, ShardType::kNormal));
     }
   }
 }
 
-TEST(SeedCorpusMakerLibTest, LoadsBothIndividualInputsAndShardsFromSource) {
-  const fs::path test_dir = GetTestTempDir(test_info_->name());
-  chdir(test_dir.c_str());
+TEST_P(SeedCorpusMakerLibTest, LoadsBothIndividualInputsAndShardsFromSource) {
+  const fs::path test_dir =
+      GetTestTempDir(UnitTest::GetInstance()->current_test_info()->name());
+  fs::current_path(test_dir);
 
   const InputAndFeaturesVec kShardedInputs = {
       {{0}, {}},
@@ -203,13 +232,18 @@ TEST(SeedCorpusMakerLibTest, LoadsBothIndividualInputsAndShardsFromSource) {
     constexpr size_t kNumShards = 2;
     const SeedCorpusDestination destination = {
         /*dir_path=*/std::string(kRelDir),
-        /*shard_rel_glob=*/absl::StrCat("distilled-", kCovBin, ".*"),
+        /*shard_rel_glob=*/GetParam().use_globs
+            ? absl::StrCat("distilled-", kCovBin, ".*")
+            : "",
+        /*shard_rel_prefix=*/GetParam().use_globs
+            ? std::nullopt
+            : std::make_optional(absl::StrCat("distilled-", kCovBin, ".")),
         /*shard_index_digits=*/kIdxDigits,
         /*num_shards=*/kNumShards,
     };
     FUZZTEST_CHECK_OK(WriteSeedCorpusElementsToDestination(  //
         kShardedInputs, kCovBin, kCovHash, destination));
-    const std::string workdir = (test_dir / kRelDir).c_str();
+    const std::string workdir = (test_dir / kRelDir).string();
     ASSERT_NO_FATAL_FAILURE(VerifyShardsExist(  //
         workdir, kCovBin, kCovHash, kNumShards, ShardType::kDistilled));
   }
@@ -227,12 +261,24 @@ TEST(SeedCorpusMakerLibTest, LoadsBothIndividualInputsAndShardsFromSource) {
     InputAndFeaturesVec elements;
     ASSERT_OK(SampleSeedCorpusElementsFromSource(  //
         SeedCorpusSource{
-            /*dir_glob=*/std::string(kRelDir),
+            /*dir_glob=*/GetParam().use_globs ? std::string(kRelDir) : "",
+            /*src_dirs=*/GetParam().use_globs
+                ? std::vector<std::string>{}
+                : std::vector<std::string>{std::string{kRelDir}},
             /*num_recent_dirs=*/1,
-            /*shard_rel_glob=*/absl::StrCat("distilled-", kCovBin, ".*"),
+            /*shard_rel_glob=*/GetParam().use_globs
+                ? absl::StrCat("distilled-", kCovBin, ".*")
+                : "",
+            /*shard_rel_prefix=*/GetParam().use_globs
+                ? std::nullopt
+                : std::make_optional(absl::StrCat("distilled-", kCovBin, ".")),
             // Intentionally try to match the shard files and test if they will
             // be read as individual inputs.
-            /*individual_input_rel_glob=*/"*",
+            /*individual_input_rel_glob=*/GetParam().use_globs ? "*" : "",
+            /*individual_input_rel_path=*/GetParam().use_globs
+                ? std::nullopt
+                : std::optional<std::string>{""},
+            /*individual_input_rel_path_is_prefix=*/!GetParam().use_globs,
             /*sampled_fraction_or_count=*/1.0f,
         },
         kCovBin, kCovHash, elements));
@@ -245,9 +291,10 @@ TEST(SeedCorpusMakerLibTest, LoadsBothIndividualInputsAndShardsFromSource) {
   }
 }
 
-TEST(SeedCorpusMakerLibTest, FeaturesStartPointCanDropFeatures) {
-  const fs::path test_dir = GetTestTempDir(test_info_->name());
-  chdir(test_dir.c_str());
+TEST_P(SeedCorpusMakerLibTest, FeaturesStartPointCanDropFeatures) {
+  const fs::path test_dir =
+      GetTestTempDir(UnitTest::GetInstance()->current_test_info()->name());
+  fs::current_path(test_dir);
 
   const InputAndFeaturesVec kElementsSrc1 = {
       {{0}, {}},
@@ -270,7 +317,12 @@ TEST(SeedCorpusMakerLibTest, FeaturesStartPointCanDropFeatures) {
     constexpr size_t kNumShards = 2;
     const SeedCorpusDestination destination_src1 = {
         /*dir_path=*/std::string(kSrcDir1),
-        /*shard_rel_glob=*/absl::StrCat("distilled-", kCovBin, ".*"),
+        /*shard_rel_glob=*/GetParam().use_globs
+            ? absl::StrCat("distilled-", kCovBin, ".*")
+            : "",
+        /*shard_rel_prefix=*/GetParam().use_globs
+            ? std::nullopt
+            : std::make_optional(absl::StrCat("distilled-", kCovBin, ".")),
         /*shard_index_digits=*/kIdxDigits,
         /*num_shards=*/kNumShards,
     };
@@ -279,7 +331,12 @@ TEST(SeedCorpusMakerLibTest, FeaturesStartPointCanDropFeatures) {
 
     const SeedCorpusDestination destination_src2 = {
         /*dir_path=*/std::string(kSrcDir2),
-        /*shard_rel_glob=*/absl::StrCat("distilled-", kCovBin, ".*"),
+        /*shard_rel_glob=*/GetParam().use_globs
+            ? absl::StrCat("distilled-", kCovBin, ".*")
+            : "",
+        /*shard_rel_prefix=*/GetParam().use_globs
+            ? std::nullopt
+            : std::make_optional(absl::StrCat("distilled-", kCovBin, ".")),
         /*shard_index_digits=*/kIdxDigits,
         /*num_shards=*/kNumShards,
     };
@@ -288,9 +345,17 @@ TEST(SeedCorpusMakerLibTest, FeaturesStartPointCanDropFeatures) {
   }
 
   SeedCorpusSource source;
-  source.dir_glob = std::string("dir/src/*");
+  if (GetParam().use_globs) {
+    source.dir_glob = std::string("dir/src/*");
+  } else {
+    source.src_dirs = {std::string{kSrcDir1}, std::string{kSrcDir2}};
+  }
   source.num_recent_dirs = 2;
-  source.shard_rel_glob = absl::StrCat("distilled-", kCovBin, ".*");
+  if (GetParam().use_globs) {
+    source.shard_rel_glob = absl::StrCat("distilled-", kCovBin, ".*");
+  } else {
+    source.shard_rel_prefix = absl::StrCat("distilled-", kCovBin, ".");
+  }
   source.sampled_fraction_or_count = 1.0f;
 
   InputAndFeaturesVec elements;
@@ -317,9 +382,10 @@ TEST(SeedCorpusMakerLibTest, FeaturesStartPointCanDropFeatures) {
   ASSERT_EQ(get_num_features(elements), get_num_features(kElementsSrc2));
 }
 
-TEST(SeedCorpusMakerLibTest, SkipsFailingSourcesThatIgnoreErrors) {
-  const fs::path test_dir = GetTestTempDir(test_info_->name());
-  chdir(test_dir.c_str());
+TEST_P(SeedCorpusMakerLibTest, SkipsFailingSourcesThatIgnoreErrors) {
+  const fs::path test_dir =
+      GetTestTempDir(UnitTest::GetInstance()->current_test_info()->name());
+  fs::current_path(test_dir);
 
   constexpr std::string_view kCovBin = "bin";
   constexpr std::string_view kCovHash = "hash";
@@ -330,23 +396,33 @@ TEST(SeedCorpusMakerLibTest, SkipsFailingSourcesThatIgnoreErrors) {
   ASSERT_OK(RemoteMkdir("dir/good"));
   ASSERT_OK(RemoteFileSetContents("dir/good/input", kGoodInput));
 
-  SeedCorpusSource bad_source;
-  bad_source.dir_glob = "dir/bad";
-  bad_source.num_recent_dirs = 1;
-  bad_source.individual_input_rel_glob = "*";
+  const auto make_input_source = [](std::string_view dir) {
+    SeedCorpusSource source;
+    if (GetParam().use_globs) {
+      source.dir_glob = std::string(dir);
+      source.individual_input_rel_glob = "*";
+    } else {
+      source.src_dirs = {std::string(dir)};
+      source.individual_input_rel_path = "";
+      source.individual_input_rel_path_is_prefix = true;
+    }
+    source.num_recent_dirs = 1;
+    return source;
+  };
+  SeedCorpusSource bad_source = make_input_source("dir/bad");
   // An invalid fraction makes reading the source fail.
   bad_source.sampled_fraction_or_count = 2.0f;
-  SeedCorpusSource good_source;
-  good_source.dir_glob = "dir/good";
-  good_source.num_recent_dirs = 1;
-  good_source.individual_input_rel_glob = "*";
+  SeedCorpusSource good_source = make_input_source("dir/good");
   good_source.sampled_fraction_or_count = 1.0f;
   SeedCorpusConfig config = {
       /*sources=*/{bad_source, good_source},
       /*destination=*/
       {
           /*dir_path=*/"dir/out",
-          /*shard_rel_glob=*/"corpus.*",
+          /*shard_rel_glob=*/GetParam().use_globs ? "corpus.*" : "",
+          /*shard_rel_prefix=*/GetParam().use_globs
+              ? std::nullopt
+              : std::optional<std::string>("corpus."),
           /*shard_index_digits=*/kIdxDigits,
           /*num_shards=*/1,
       },
@@ -357,15 +433,137 @@ TEST(SeedCorpusMakerLibTest, SkipsFailingSourcesThatIgnoreErrors) {
   config.sources[0].ignore_errors = true;
   ASSERT_OK(GenerateSeedCorpusFromConfig(config, kCovBin, kCovHash));
   SeedCorpusSource out_source;
-  out_source.dir_glob = "dir/out";
+  if (GetParam().use_globs) {
+    out_source.dir_glob = "dir/out";
+    out_source.shard_rel_glob = "corpus.*";
+  } else {
+    out_source.src_dirs = {"dir/out"};
+    out_source.shard_rel_prefix = "corpus.";
+  }
   out_source.num_recent_dirs = 1;
-  out_source.shard_rel_glob = "corpus.*";
   out_source.sampled_fraction_or_count = 1.0f;
   InputAndFeaturesVec elements;
   ASSERT_OK(SampleSeedCorpusElementsFromSource(out_source, kCovBin, kCovHash,
                                                elements));
   ASSERT_EQ(elements.size(), 1);
   EXPECT_EQ(std::get<0>(elements[0]), kGoodInput);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SeedCorpusMakerLibTestWithConfigurations, SeedCorpusMakerLibTest,
+    testing::Values(SeedCorpusMakerLibTestParam{/*use_globs=*/false},
+                    SeedCorpusMakerLibTestParam{/*use_globs=*/true}));
+
+TEST(SeedCorpusMakerLibNonGlobTest,
+     IndividualInputRelPathMatchesExactlyUnlessUsedAsPrefix) {
+  const fs::path test_dir =
+      GetTestTempDir(UnitTest::GetInstance()->current_test_info()->name());
+  fs::current_path(test_dir);
+
+  const ByteArray kInput = {1, 2, 3};
+  const ByteArray kInputWithSamePrefix = {4, 5, 6};
+  ASSERT_OK(RemoteMkdir("dir"));
+  ASSERT_OK(RemoteFileSetContents("dir/input", kInput));
+  ASSERT_OK(RemoteFileSetContents("dir/input_2", kInputWithSamePrefix));
+
+  SeedCorpusSource source;
+  source.src_dirs = {"dir"};
+  source.num_recent_dirs = 1;
+  source.individual_input_rel_path = "input";
+  source.sampled_fraction_or_count = 1.0f;
+
+  {
+    InputAndFeaturesVec elements;
+    ASSERT_OK(SampleSeedCorpusElementsFromSource(source, "", "", elements));
+    ASSERT_EQ(elements.size(), 1);
+    EXPECT_EQ(std::get<0>(elements[0]), kInput);
+  }
+
+  // A non-existent path matches nothing, even if it is a prefix of some files.
+  {
+    source.individual_input_rel_path = "inp";
+    InputAndFeaturesVec elements;
+    ASSERT_OK(SampleSeedCorpusElementsFromSource(source, "", "", elements));
+    EXPECT_TRUE(elements.empty());
+  }
+
+  {
+    source.individual_input_rel_path = "input";
+    source.individual_input_rel_path_is_prefix = true;
+    InputAndFeaturesVec elements;
+    ASSERT_OK(SampleSeedCorpusElementsFromSource(source, "", "", elements));
+    EXPECT_THAT(elements, UnorderedElementsAre(
+                              InputAndFeatures{kInput, {}},
+                              InputAndFeatures{kInputWithSamePrefix, {}}));
+  }
+}
+
+TEST(SeedCorpusMakerLibNonGlobTest, ExplicitSrcDirsAreNotLimitedByRecentDirs) {
+  const fs::path test_dir =
+      GetTestTempDir(UnitTest::GetInstance()->current_test_info()->name());
+  fs::current_path(test_dir);
+
+  const ByteArray kInput1 = {1, 2, 3};
+  const ByteArray kInput2 = {4, 5, 6};
+  ASSERT_OK(RemoteMkdir("dir/1"));
+  ASSERT_OK(RemoteFileSetContents("dir/1/input", kInput1));
+  ASSERT_OK(RemoteMkdir("dir/2"));
+  ASSERT_OK(RemoteFileSetContents("dir/2/input", kInput2));
+
+  SeedCorpusSource source;
+  source.src_dirs = {"dir/1", "dir/2"};
+  source.num_recent_dirs = 1;
+  source.individual_input_rel_path = "input";
+  source.sampled_fraction_or_count = 1.0f;
+
+  InputAndFeaturesVec elements;
+  ASSERT_OK(SampleSeedCorpusElementsFromSource(source, "", "", elements));
+  EXPECT_THAT(elements, UnorderedElementsAre(InputAndFeatures{kInput1, {}},
+                                             InputAndFeatures{kInput2, {}}));
+}
+
+TEST(SeedCorpusMakerLibNonGlobTest,
+     RejectsInvalidSourceEvenWithoutMatchingDirs) {
+  const fs::path test_dir =
+      GetTestTempDir(UnitTest::GetInstance()->current_test_info()->name());
+  fs::current_path(test_dir);
+
+  const auto make_source = [] {
+    SeedCorpusSource source;
+    source.src_dirs = {"non_existent_dir"};
+    source.num_recent_dirs = 1;
+    source.sampled_fraction_or_count = 1.0f;
+    return source;
+  };
+  InputAndFeaturesVec elements;
+
+  {
+    SeedCorpusSource source = make_source();
+    source.shard_rel_prefix = "corpus.";
+    source.shard_rel_glob = "corpus.*";
+    EXPECT_TRUE(absl::IsInvalidArgument(
+        SampleSeedCorpusElementsFromSource(source, "", "", elements)));
+  }
+  {
+    SeedCorpusSource source = make_source();
+    source.individual_input_rel_path = "input";
+    source.individual_input_rel_glob = "*";
+    EXPECT_TRUE(absl::IsInvalidArgument(
+        SampleSeedCorpusElementsFromSource(source, "", "", elements)));
+  }
+  {
+    SeedCorpusSource source = make_source();
+    source.individual_input_rel_path = "";
+    EXPECT_TRUE(absl::IsInvalidArgument(
+        SampleSeedCorpusElementsFromSource(source, "", "", elements)));
+  }
+  {
+    SeedCorpusSource source = make_source();
+    source.individual_input_rel_path_is_prefix = true;
+    EXPECT_TRUE(absl::IsInvalidArgument(
+        SampleSeedCorpusElementsFromSource(source, "", "", elements)));
+  }
+  EXPECT_TRUE(elements.empty());
 }
 
 }  // namespace

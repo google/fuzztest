@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,12 +38,31 @@ namespace fuzztest::internal {
 // difference is commented below.
 struct SeedCorpusSource {
   std::string dir_glob;
-  uint32_t num_recent_dirs;
+  // Source directories to use in addition to the ones matching `dir_glob`.
+  // Unlike the `dir_glob` matches, these are always used and are not limited by
+  // `num_recent_dirs`.
+  std::vector<std::string> src_dirs;
+  // The max number of the most recent (i.e. lexicographically last) dirs
+  // matching `dir_glob` to use. Does not apply to `src_dirs`.
+  uint32_t num_recent_dirs = 0;
   std::string shard_rel_glob;
+  // A path prefix relative to the source dirs used to find corpus shards.
+  std::optional<std::string> shard_rel_prefix;
   // If non-empty, will be used to glob the individual input files (with one
   // input in each file) in the source dirs. Any files matching `shard_rel_glob`
   // will be skipped.
   std::string individual_input_rel_glob;
+  // A path relative to the source dirs used to find individual input files
+  // (with one input in each file). By default it must be non-empty and names
+  // exactly one file in each source dir. Must not be specified together with
+  // `individual_input_rel_glob`. Any files matching the corpus shards will be
+  // skipped.
+  std::optional<std::string> individual_input_rel_path;
+  // If true, `individual_input_rel_path` is used as a path prefix instead: all
+  // the files in the same dir whose names start with the last component of the
+  // path are used. In particular, the empty path matches all the files directly
+  // under the source dirs.
+  bool individual_input_rel_path_is_prefix = false;
   std::variant<float, uint32_t> sampled_fraction_or_count;
 
   std::string features_start_point;
@@ -62,6 +82,8 @@ struct SeedCorpusSource {
 struct SeedCorpusDestination {
   std::string dir_path;
   std::string shard_rel_glob;
+  // A path prefix relative to `dir_path` to generate output shards.
+  std::optional<std::string> shard_rel_prefix;
   uint32_t shard_index_digits;
   uint32_t num_shards;
 };

@@ -42,6 +42,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
 #include "absl/time/time.h"
 #include "./centipede/corpus_io.h"
@@ -76,6 +77,20 @@ std::string ShardPathsForLogging(  //
   return "";
 }
 
+// Returns a description of where `source` reads from, for logging.
+std::string SourceForLogging(const SeedCorpusSource& source) {
+  return absl::StrCat("{dir_glob: \"", source.dir_glob, "\", src_dirs: [",
+                      absl::StrJoin(source.src_dirs, ", "), "]}");
+}
+
+void RemoveNonDirectories(std::vector<std::string>& paths) {
+  paths.erase(std::remove_if(paths.begin(), paths.end(),
+                             [](const auto& path) {
+                               return !RemotePathIsDirectory(path);
+                             }),
+              paths.end());
+}
+
 }  // namespace
 
 // TODO(ussuri): Refactor into smaller functions.
@@ -90,6 +105,28 @@ absl::Status SampleSeedCorpusElementsFromSource(  //
                      "provided or empty, got ",
                      coverage_binary_name, ", and ", coverage_binary_hash));
   }
+  if (source.shard_rel_prefix.has_value() && !source.shard_rel_glob.empty()) {
+    return absl::InvalidArgumentError(
+        "Must not specify both shard_rel_prefix and shard_rel_glob");
+  }
+  if (source.individual_input_rel_path.has_value()) {
+    if (!source.individual_input_rel_glob.empty()) {
+      return absl::InvalidArgumentError(
+          "Must not specify both individual_input_rel_path and "
+          "individual_input_rel_glob");
+    }
+    if (!source.individual_input_rel_path_is_prefix &&
+        source.individual_input_rel_path->empty()) {
+      return absl::InvalidArgumentError(
+          "individual_input_rel_path must not be empty unless "
+          "individual_input_rel_path_is_prefix is set");
+    }
+  } else if (source.individual_input_rel_path_is_prefix) {
+    return absl::InvalidArgumentError(
+        "individual_input_rel_path_is_prefix must not be set without "
+        "individual_input_rel_path");
+  }
+  const std::string source_for_logging = SourceForLogging(source);
 
   RPROF_THIS_FUNCTION_WITH_TIMELAPSE(                   //
       /*enable=*/FUZZTEST_VLOG_IS_ON(1),                //
@@ -97,26 +134,48 @@ absl::Status SampleSeedCorpusElementsFromSource(  //
       absl::Seconds(FUZZTEST_VLOG_IS_ON(2) ? 10 : 60),  //
       /*also_log_timelapses=*/FUZZTEST_VLOG_IS_ON(10));
 
-  FUZZTEST_LOG(INFO)
-      << "Reading/sampling seed corpus elements from source glob: "
-      << source.dir_glob;
+  FUZZTEST_LOG(INFO) << "Reading/sampling seed corpus elements from source: "
+                     << source_for_logging;
 
   // Find `source.dir_glob()`-matching dirs and pick at most
   // `source.num_recent_dirs()` most recent ones.
 
   std::vector<std::string> src_dirs;
-  if (const auto match_status = RemoteGlobMatch(source.dir_glob, src_dirs);
-      !match_status.ok() && !absl::IsNotFound(match_status)) {
-    return match_status;
+  if (!source.dir_glob.empty()) {
+    if (const auto match_status = RemoteGlobMatch(source.dir_glob, src_dirs);
+        !match_status.ok() && !absl::IsNotFound(match_status)) {
+      return match_status;
+    }
+    FUZZTEST_LOG(INFO) << "Found " << src_dirs.size()
+                       << " corpus dir(s) candidates matching "
+                       << source.dir_glob;
+    // Sort in the ascending lexicographical order. We expect that dir names
+    // contain timestamps and therefore will be sorted from oldest to newest.
+    std::sort(src_dirs.begin(), src_dirs.end(), std::less<std::string>());
+    RemoveNonDirectories(src_dirs);
+    if (source.num_recent_dirs < src_dirs.size()) {
+      src_dirs.erase(src_dirs.begin(), src_dirs.end() - source.num_recent_dirs);
+      FUZZTEST_LOG(INFO) << "Selected " << src_dirs.size() << " corpus dir(s)";
+    }
   }
-  FUZZTEST_LOG(INFO) << "Found " << src_dirs.size()
-                     << " corpus dir(s) matching " << source.dir_glob;
-  // Sort in the ascending lexicographical order. We expect that dir names
-  // contain timestamps and therefore will be sorted from oldest to newest.
+  // The explicitly specified dirs are always used, i.e. they are not limited by
+  // `source.num_recent_dirs`.
+  for (const auto& explicit_src_dir : source.src_dirs) {
+    if (!RemotePathIsDirectory(explicit_src_dir)) {
+      FUZZTEST_LOG(WARNING) << "Skipping the explicitly specified source dir "
+                               "that is not a directory: "
+                            << explicit_src_dir;
+      continue;
+    }
+    src_dirs.push_back(explicit_src_dir);
+  }
   std::sort(src_dirs.begin(), src_dirs.end(), std::less<std::string>());
-  if (source.num_recent_dirs < src_dirs.size()) {
-    src_dirs.erase(src_dirs.begin(), src_dirs.end() - source.num_recent_dirs);
-    FUZZTEST_LOG(INFO) << "Selected " << src_dirs.size() << " corpus dir(s)";
+  src_dirs.erase(std::unique(src_dirs.begin(), src_dirs.end()), src_dirs.end());
+
+  FUZZTEST_LOG(INFO)
+      << "Reading/sampling seed corpus elements from source dir(s): ";
+  for (const auto& src_dir : src_dirs) {
+    FUZZTEST_LOG(INFO) << "  " << src_dir;
   }
 
   // Find all the corpus shard and individual input files in the found dirs.
@@ -125,6 +184,34 @@ absl::Status SampleSeedCorpusElementsFromSource(  //
   std::vector<std::string> individual_input_fnames;
   for (const auto& dir : src_dirs) {
     absl::flat_hash_set<std::string> current_corpus_shard_fnames;
+    if (source.shard_rel_prefix.has_value()) {
+      const auto shard_prefix =
+          std::filesystem::path{fs::path{dir} / *source.shard_rel_prefix};
+      const auto candidates =
+          RemoteListFiles(shard_prefix.parent_path().string(),
+                          /*recursively=*/false);
+      if (candidates.ok()) {
+        const auto shard_prefix_filename = shard_prefix.filename().string();
+        size_t num_added_shards = 0;
+        for (const auto& candidate : *candidates) {
+          if (!absl::StartsWith(
+                  std::filesystem::path{candidate}.filename().string(),
+                  shard_prefix_filename)) {
+            continue;
+          }
+          ++num_added_shards;
+          corpus_shard_fnames.push_back(candidate);
+          current_corpus_shard_fnames.insert(candidate);
+        }
+        FUZZTEST_LOG(INFO) << "Found " << num_added_shards
+                           << " shard(s) matching prefix ["
+                           << *source.shard_rel_prefix << "]";
+      } else {
+        FUZZTEST_LOG(ERROR)
+            << "Got error when listing with " << VV(*source.shard_rel_prefix)
+            << ": " << candidates.status();
+      }
+    }
     if (!source.shard_rel_glob.empty()) {
       std::vector<std::string> matched_fnames;
       const std::string glob = fs::path{dir} / source.shard_rel_glob;
@@ -140,6 +227,52 @@ absl::Status SampleSeedCorpusElementsFromSource(  //
                                    matched_fnames.end());
         FUZZTEST_LOG(INFO) << "Found " << matched_fnames.size()
                            << " shard(s) matching " << glob;
+      }
+    }
+    if (source.individual_input_rel_path.has_value() &&
+        !source.individual_input_rel_path_is_prefix) {
+      const std::string individual_input_fname =
+          (fs::path{dir} / *source.individual_input_rel_path).string();
+      size_t num_added_individual_inputs = 0;
+      if (RemotePathExists(individual_input_fname) &&
+          !RemotePathIsDirectory(individual_input_fname) &&
+          !current_corpus_shard_fnames.contains(individual_input_fname)) {
+        ++num_added_individual_inputs;
+        individual_input_fnames.push_back(individual_input_fname);
+      }
+      FUZZTEST_LOG(INFO) << "Found " << num_added_individual_inputs
+                         << " individual input(s) with path: ["
+                         << *source.individual_input_rel_path << "]";
+    }
+    if (source.individual_input_rel_path.has_value() &&
+        source.individual_input_rel_path_is_prefix) {
+      const auto individual_input_prefix = std::filesystem::path{
+          fs::path{dir} / *source.individual_input_rel_path};
+      // NOTE: `RemoteListFiles()` does not return directories.
+      const auto candidates =
+          RemoteListFiles(individual_input_prefix.parent_path().string(),
+                          /*recursively=*/false);
+      if (candidates.ok()) {
+        const auto individual_input_prefix_filename =
+            individual_input_prefix.filename().string();
+        size_t num_added_individual_inputs = 0;
+        for (const auto& candidate : *candidates) {
+          if (!absl::StartsWith(
+                  std::filesystem::path{candidate}.filename().string(),
+                  individual_input_prefix_filename)) {
+            continue;
+          }
+          if (current_corpus_shard_fnames.contains(candidate)) continue;
+          ++num_added_individual_inputs;
+          individual_input_fnames.push_back(candidate);
+        }
+        FUZZTEST_LOG(INFO) << "Found " << num_added_individual_inputs
+                           << " individual input(s) with prefix: ["
+                           << *source.individual_input_rel_path << "]";
+      } else {
+        FUZZTEST_LOG(ERROR) << "Got error when listing with "
+                            << VV(*source.individual_input_rel_path) << ": "
+                            << candidates.status();
       }
     }
     if (!source.individual_input_rel_glob.empty()) {
@@ -165,10 +298,10 @@ absl::Status SampleSeedCorpusElementsFromSource(  //
   FUZZTEST_LOG(INFO) << "Found " << corpus_shard_fnames.size()
                      << " shard(s) and " << individual_input_fnames.size()
                      << " individual input(s) total in source "
-                     << source.dir_glob;
+                     << source_for_logging;
 
   if (corpus_shard_fnames.empty() && individual_input_fnames.empty()) {
-    FUZZTEST_LOG(WARNING) << "Skipping empty source " << source.dir_glob;
+    FUZZTEST_LOG(WARNING) << "Skipping empty source " << source_for_logging;
     return absl::OkStatus();
   }
 
@@ -292,7 +425,7 @@ absl::Status SampleSeedCorpusElementsFromSource(  //
 
   FUZZTEST_LOG(INFO) << "Read total of " << src_elts.size() << " elements ("
                      << src_num_features << " with features) from source "
-                     << source.dir_glob;
+                     << source_for_logging;
 
   // Extract a sample of the elements of the size specified in
   // `source.sample_size`.
@@ -378,10 +511,19 @@ absl::Status WriteSeedCorpusElementsToDestination(  //
     return absl::InvalidArgumentError(
         "Requested number of destination shards must be > 0");
   }
-  if (!absl::StrContains(destination.shard_rel_glob, "*")) {
+  if (!destination.shard_rel_glob.empty()) {
+    if (!absl::StrContains(destination.shard_rel_glob, "*")) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Destination shard pattern must contain '*', got ",
+                       destination.shard_rel_glob));
+    }
+    if (destination.shard_rel_prefix.has_value()) {
+      return absl::InvalidArgumentError(
+          "Cannot have both shard_rel_glob and shard_rel_prefix");
+    }
+  } else if (!destination.shard_rel_prefix.has_value()) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Destination shard pattern must contain '*', got ",
-                     destination.shard_rel_glob));
+        "Missing shard_rel_glob and shard_rel_prefix");
   }
 
   // Compute shard sizes. If the elements can't be evenly divided between the
@@ -424,7 +566,10 @@ absl::Status WriteSeedCorpusElementsToDestination(  //
         const std::string shard_idx =
             absl::StrFormat("%0*d", destination.shard_index_digits, shard);
         const std::string corpus_rel_fname =
-            absl::StrReplaceAll(destination.shard_rel_glob, {{"*", shard_idx}});
+            !destination.shard_rel_glob.empty()
+                ? absl::StrReplaceAll(destination.shard_rel_glob,
+                                      {{"*", shard_idx}})
+                : absl::StrCat(*destination.shard_rel_prefix, shard_idx);
         const std::string corpus_fname =
             fs::path{destination.dir_path} / corpus_rel_fname;
 
@@ -540,7 +685,8 @@ absl::Status GenerateSeedCorpusFromConfig(  //
         source, coverage_binary_name, coverage_binary_hash, elements);
     if (status.ok()) continue;
     if (!source.ignore_errors) return status;
-    FUZZTEST_LOG(WARNING) << "Skipping seed corpus source " << source.dir_glob
+    FUZZTEST_LOG(WARNING) << "Skipping seed corpus source "
+                          << SourceForLogging(source)
                           << " due to error: " << status;
   }
   FUZZTEST_LOG(INFO) << "Sampled " << elements.size() << " elements from "
