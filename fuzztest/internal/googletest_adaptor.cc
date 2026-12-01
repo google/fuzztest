@@ -124,7 +124,7 @@ class GTest_EventListener : public ::testing::EmptyTestEventListener {
         }
       } else {
         // Otherwise, we report it manually.
-        runtime.PrintReportOnDefaultSink();
+        runtime.PrintReportOnDefaultSink(/*is_fatal=*/false);
       }
       runtime.SetExternalFailureDetected(true);
     } else {

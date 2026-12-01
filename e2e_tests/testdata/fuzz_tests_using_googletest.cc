@@ -34,6 +34,9 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
 #include "./fuzztest/googletest_fixture_adapter.h"
+#ifdef FUZZTEST_USE_CENTIPEDE
+#include "./centipede/runner_interface.h"
+#endif  // FUZZTEST_USE_CENTIPEDE
 #include "./fuzztest/internal/test_protobuf.pb.h"
 
 namespace {
@@ -190,6 +193,18 @@ void CrashOnFailingTestInput(const std::string& input) {
   EXPECT_FALSE(absl::StartsWith(input, "crashing"));
 }
 FUZZ_TEST(MySuite, CrashOnFailingTestInput);
+
+#ifdef FUZZTEST_USE_CENTIPEDE
+void ExecutionResultOverrideDoesNotLeakAcrossInputs(const std::string& s) {
+  if (s.empty()) {
+    CentipedeSetExecutionResult(nullptr, 0);
+    return;
+  }
+  EXPECT_FALSE(absl::StartsWith(s, "ResetMe!"));
+}
+FUZZ_TEST(MySuite, ExecutionResultOverrideDoesNotLeakAcrossInputs)
+    .WithSeeds({""});
+#endif  // FUZZTEST_USE_CENTIPEDE
 
 class SkippedTestFixturePerTest
     : public ::fuzztest::PerFuzzTestFixtureAdapter<testing::Test> {
