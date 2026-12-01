@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <system_error>  // NOLINT
 #include <vector>
@@ -27,6 +28,7 @@
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/flags/marshalling.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
@@ -353,6 +355,43 @@ std::vector<std::string> Environment::CreateFlags() const {
 #include "./centipede/centipede_flags.inc"
 #undef CENTIPEDE_FLAG
   return flags;
+}
+
+void PostProcessEnvironmentFromFlags(Environment& env_from_flags) {
+  if (env_from_flags.j != 0) {
+    env_from_flags.total_shards = env_from_flags.j;
+    env_from_flags.num_threads = env_from_flags.j;
+    env_from_flags.my_shard_index = 0;
+  }
+  FUZZTEST_CHECK_GE(env_from_flags.total_shards, 1);
+  FUZZTEST_CHECK_GE(env_from_flags.batch_size, 1);
+  FUZZTEST_CHECK_GE(env_from_flags.num_threads, 1);
+  FUZZTEST_CHECK_LE(env_from_flags.num_threads, env_from_flags.total_shards);
+  FUZZTEST_CHECK_LE(
+      env_from_flags.my_shard_index,
+      std::numeric_limits<size_t>::max() - env_from_flags.num_threads);
+  FUZZTEST_CHECK_LE(env_from_flags.my_shard_index + env_from_flags.num_threads,
+                    env_from_flags.total_shards)
+      << VV(env_from_flags.my_shard_index) << VV(env_from_flags.num_threads);
+
+  if (!env_from_flags.clang_coverage_binary.empty() &&
+      std::find(env_from_flags.extra_binaries.begin(),
+                env_from_flags.extra_binaries.end(),
+                env_from_flags.clang_coverage_binary) ==
+          env_from_flags.extra_binaries.end()) {
+    env_from_flags.extra_binaries.push_back(
+        env_from_flags.clang_coverage_binary);
+  }
+
+  if (absl::StrContains(env_from_flags.binary, "@@")) {
+    FUZZTEST_LOG(INFO)
+        << "@@ detected; running in standalone mode with batch_size=1";
+    env_from_flags.has_input_wildcards = true;
+    env_from_flags.batch_size = 1;
+    // TODO(kcc): do we need to check if extra_binaries have @@?
+  }
+
+  env_from_flags.ReadKnobsFileIfSpecified();
 }
 
 }  // namespace fuzztest::internal

@@ -974,6 +974,7 @@ TEST_F(UnitTestModeTest, SingleProcessModeHandlesSkippedTestAndContinues) {
                                  HasSubstr("[  SKIPPED ] 1 test")));
   EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
 }
+
 #endif  // FUZZTEST_USE_CENTIPEDE
 
 // Tests for the FuzzTest command line interface.
@@ -1173,23 +1174,34 @@ TEST_F(FuzzingModeCommandLineInterfaceTest,
 }
 
 TEST_F(FuzzingModeCommandLineInterfaceTest,
-       SingleProcessFuzzingFindsBugWithoutSpawningSubprocesses) {
+       SingleProcessFuzzingFindsBugAndReportsFailureDescription) {
 #ifdef FUZZTEST_REPLAY
   GTEST_SKIP() << "Skipping crash-finding test in replay mode.";
 #endif
+  TempDir out_dir;
+  TempDir reproducers_dir;
+  const std::string crash_metadata_path = out_dir.path() / "crash_metadata";
   auto [status, std_out, std_err] = RunWith(
       {{"fuzz", "MySuite.CrashOnFailingTestInput"}, {"fuzz_for", "30s"}},
-      {{"FUZZTEST_SINGLE_PROCESS", "1"}});
+      {{"FUZZTEST_SINGLE_PROCESS", "1"},
+       {"FUZZTEST_CRASH_METADATA_PATH", crash_metadata_path},
+       {"FUZZTEST_REPRODUCERS_OUT_DIR", reproducers_dir.path()}});
   EXPECT_THAT(status, Ne(ExitCode(0)));
   EXPECT_THAT_LOG(std_err, HasSubstr("[.] Using in-process fuzzing execution"));
   EXPECT_THAT_LOG(std_err, HasSubstr("ReportCrash"));
-  EXPECT_THAT_LOG(std_err,
-                  HasSubstr("INPUT FAILURE: external failure detected."));
+  EXPECT_EQ(CountSubstrs(std_err, "=== BUG FOUND!"), 1) << std_err;
+  EXPECT_THAT_LOG(std_err, HasSubstr("argument 0: \"crashing"));
+  EXPECT_THAT_LOG(std_err, HasSubstr("GoogleTest assertion failure"));
+  EXPECT_THAT(ReadFile(crash_metadata_path),
+              Optional(Eq("GoogleTest assertion failure\n"
+                          "CRASH_SIGNATURE=GoogleTest assertion failure")));
+  EXPECT_THAT(ReadFileOrDirectory(reproducers_dir.path().c_str()), SizeIs(1))
+      << std_err;
   EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
 }
 
 TEST_F(FuzzingModeCommandLineInterfaceTest,
-       SingleProcessFuzzingContinuesAfterCrash) {
+       SingleProcessFuzzingContinuesAfterCrashWithStructuredDescription) {
 #ifdef FUZZTEST_REPLAY
   GTEST_SKIP() << "Skipping crash-finding test in replay mode.";
 #endif
@@ -1204,6 +1216,7 @@ TEST_F(FuzzingModeCommandLineInterfaceTest,
   EXPECT_THAT_LOG(std_err, HasSubstr("ReportCrash[2]"));
   EXPECT_THAT_LOG(std_err, HasSubstr("end-fuzz"));
   EXPECT_THAT_LOG(std_err, Not(HasSubstr("--exit_on_crash is enabled")));
+  EXPECT_THAT_LOG(std_err, HasSubstr("GoogleTest assertion failure"));
   EXPECT_THAT(ReadFileOrDirectory(reproducers_dir.path().c_str()),
               Not(IsEmpty()));
   EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
@@ -1246,6 +1259,21 @@ TEST_F(FuzzingModeCommandLineInterfaceTest,
     minimized_corpus_data.push_back(minimized_corpus_file.data);
   }
   EXPECT_THAT(minimized_corpus_data, IsSubsetOf(corpus_data));
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       SingleProcessFuzzingResetsExecutionResultOverrideAcrossInputs) {
+#ifdef FUZZTEST_REPLAY
+  GTEST_SKIP() << "Skipping crash-finding test in replay mode.";
+#endif
+  auto [status, std_out, std_err] = RunWith(
+      {{"fuzz", "MySuite.ExecutionResultOverrideDoesNotLeakAcrossInputs"},
+       {"fuzz_for", "30s"}},
+      {{"FUZZTEST_SINGLE_PROCESS", "1"}});
+  EXPECT_THAT(status, Ne(ExitCode(0)));
+  EXPECT_THAT_LOG(std_err, HasSubstr("=== BUG FOUND!"));
+  EXPECT_THAT_LOG(std_err, HasSubstr("argument 0: \"ResetMe!"));
+  EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
 }
 #endif  // FUZZTEST_USE_CENTIPEDE
 

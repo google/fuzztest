@@ -136,6 +136,10 @@ struct Environment {
   std::vector<std::string> CreateFlags() const;
 };
 
+// Applies derived-field post-processing and invariant checks to
+// `env_from_flags` after flag values have been populated.
+void PostProcessEnvironmentFromFlags(Environment& env_from_flags);
+
 }  // namespace fuzztest::internal
 
 #endif  // THIRD_PARTY_CENTIPEDE_ENVIRONMENT_H_

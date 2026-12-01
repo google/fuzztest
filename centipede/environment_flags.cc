@@ -20,7 +20,6 @@
 #include <vector>
 
 #include "absl/flags/flag.h"
-#include "absl/strings/match.h"
 #include "absl/strings/str_split.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -99,19 +98,6 @@ Environment CreateEnvironmentFromFlags(const std::vector<std::string> &argv) {
   env_from_flags.UpdateTimeoutPerBatchIfEqualTo(
       Environment::Default().timeout_per_batch);
 
-  if (size_t j = absl::GetFlag(FLAGS_j)) {
-    env_from_flags.total_shards = j;
-    env_from_flags.num_threads = j;
-    env_from_flags.my_shard_index = 0;
-  }
-  FUZZTEST_CHECK_GE(env_from_flags.total_shards, 1);
-  FUZZTEST_CHECK_GE(env_from_flags.batch_size, 1);
-  FUZZTEST_CHECK_GE(env_from_flags.num_threads, 1);
-  FUZZTEST_CHECK_LE(env_from_flags.num_threads, env_from_flags.total_shards);
-  FUZZTEST_CHECK_LE(env_from_flags.my_shard_index + env_from_flags.num_threads,
-                    env_from_flags.total_shards)
-      << VV(env_from_flags.my_shard_index) << VV(env_from_flags.num_threads);
-
   if (!argv.empty()) {
     env_from_flags.exec_name = argv[0];
     for (size_t i = 1; i < argv.size(); ++i) {
@@ -119,19 +105,7 @@ Environment CreateEnvironmentFromFlags(const std::vector<std::string> &argv) {
     }
   }
 
-  if (!env_from_flags.clang_coverage_binary.empty())
-    env_from_flags.extra_binaries.push_back(
-        env_from_flags.clang_coverage_binary);
-
-  if (absl::StrContains(env_from_flags.binary, "@@")) {
-    FUZZTEST_LOG(INFO)
-        << "@@ detected; running in standalone mode with batch_size=1";
-    env_from_flags.has_input_wildcards = true;
-    env_from_flags.batch_size = 1;
-    // TODO(kcc): do we need to check if extra_binaries have @@?
-  }
-
-  env_from_flags.ReadKnobsFileIfSpecified();
+  PostProcessEnvironmentFromFlags(env_from_flags);
   return env_from_flags;
 }
 
