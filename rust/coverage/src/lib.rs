@@ -12,18 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Rust bindings to the Centipede SanitizerCoverage runtime (`framework_shared/sancov_runtime.h`).
+//!
+//! This crate serializes all of its calls into the SanitizerCoverage runtime behind an internal
+//! mutex. It assumes no other C++ caller in the same process (such as `centipede:runner`)
+//! invokes `SanCovRuntime*` functions concurrently.
+
+#![deny(clippy::absolute_paths)]
+#![deny(unused_imports)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
 mod coverage;
 
-pub use coverage::SanCovRuntimeRawFeatureParts;
-
-pub fn prepare_coverage(full_clear: bool) {
-    coverage::SanCovRuntimeClearCoverage(full_clear)
-}
-
-pub fn get_coverage(reject_input: bool) -> SanCovRuntimeRawFeatureParts {
-    coverage::SanCovRuntimeGetCoverage(reject_input)
-}
-
-pub fn post_process_coverage(reject_input: bool) {
-    coverage::SanCovRuntimePostProcessCoverage(reject_input)
-}
+pub use coverage::{
+    emit_coverage_features, post_process_coverage, prepare_coverage, set_up_coverage_domains,
+};

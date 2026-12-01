@@ -159,11 +159,22 @@ impl RustFuzzTestAdapter {
         let mut guard = domains.lock().expect("a Domain method panicked while holding the lock");
         f(&mut *guard)
     }
-
+    /// Registers the test's coverage domains with `registry`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This method does not move out of or replace `*registry` (guaranteed by
+    /// [`coverage::set_up_coverage_domains`]'s safety-usable invariant).
     pub fn set_up_coverage_domains(&self, registry: &mut CoverageDomainRegistry) {
-        registry.set_up_sancov_domains();
+        coverage::set_up_coverage_domains(registry);
     }
 
+    /// Initializes a random seed input and emits it into `sink`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This method does not move out of or replace `*sink` (guaranteed by [`InputSink::emit`]'s
+    /// safety-usable invariant).
     pub fn get_random_seed_input(&self, sink: &mut InputSink) {
         match self.with_domains(|domains| domains.init(&mut rand::rng())) {
             Ok(value) => sink.emit(pack_input(value)),
@@ -171,6 +182,12 @@ impl RustFuzzTestAdapter {
         }
     }
 
+    /// Mutates `origin` and emits the mutant into `sink`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This method does not move out of or replace `*sink` (guaranteed by [`InputSink::emit`]'s
+    /// safety-usable invariant).
     pub fn mutate(&self, origin: &GenericCorpusValue, shrink: bool, sink: &mut InputSink) {
         let mut mutant = origin.clone();
         match self.with_domains(|domains| domains.mutate(&mut mutant, &mut rand::rng(), shrink)) {
@@ -179,6 +196,12 @@ impl RustFuzzTestAdapter {
         }
     }
 
+    /// Executes the fuzz test on `input`, emitting coverage features to `sink`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This method does not move out of or replace `*sink` (guaranteed by
+    /// [`coverage::emit_coverage_features`]'s safety-usable invariant).
     pub fn execute(&self, input: &GenericCorpusValue, sink: &mut FeedbackSink) {
         // TODO(the-shank): modify this in order to support persistent mode and batch execution.
         static CLEAR_STARTUP_COVERAGE: AtomicBool = AtomicBool::new(true);
@@ -193,7 +216,7 @@ impl RustFuzzTestAdapter {
 
         if !options::get_fuzztest_options().unguided {
             coverage::post_process_coverage(false);
-            sink.emit_sancov_features();
+            coverage::emit_coverage_features(sink);
         }
 
         if !result {
@@ -203,6 +226,12 @@ impl RustFuzzTestAdapter {
         }
     }
 
+    /// Serializes `input` into `sink`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This method does not move out of or replace `*sink` (guaranteed by [`BytesSink::emit`]'s
+    /// safety-usable invariant).
     pub fn serialize_input_content(&self, input: &GenericCorpusValue, sink: &mut BytesSink) {
         match self.with_domains(|domains| domains.serialize_corpus(input)) {
             Ok(serialized) => sink.emit(&serialized),
@@ -210,6 +239,12 @@ impl RustFuzzTestAdapter {
         }
     }
 
+    /// Deserializes `content` and emits the resulting input into `sink`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This method does not move out of or replace `*sink` (guaranteed by [`InputSink::emit`]'s
+    /// safety-usable invariant).
     pub fn deserialize_input_content(&self, content: &[u8], sink: &mut InputSink) {
         match self.with_domains(|domains| domains.parse_corpus(content)) {
             Ok(value) => sink.emit(pack_input(value)),
@@ -242,6 +277,12 @@ fn binary_id_from_argv0(argv0: Option<&OsStr>) -> &[u8] {
 }
 
 impl RustFuzzTestAdapterManager {
+    /// Emits the binary identifier into `sink`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This method does not move out of or replace `*sink` (guaranteed by [`BytesSink::emit`]'s
+    /// safety-usable invariant).
     pub fn get_binary_id(&self, sink: &mut BytesSink) {
         // The engine asks for the binary ID at most once per process, so nothing is cached. A
         // missing `argv[0]` yields an empty ID and a non-UTF-8 one is emitted as is: this runs
@@ -250,6 +291,12 @@ impl RustFuzzTestAdapterManager {
         sink.emit(binary_id_from_argv0(argv0.as_deref()));
     }
 
+    /// Emits the fuzz test name into `sink`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This method does not move out of or replace `*sink` (guaranteed by [`BytesSink::emit`]'s
+    /// safety-usable invariant).
     // Replaces "::" with "." to avoid parsing issues in Centipede. Centipede uses ":" as a
     // separator in CENTIPEDE_RUNNER_FLAGS and its parser replaces all ":" with "\0", which would
     // truncate Rust paths.
@@ -272,8 +319,8 @@ impl RustFuzzTestAdapterManager {
 ///
 /// The caller must ensure that:
 /// * `ctx` is a valid pointer to the `RustFuzzTestAdapterManager` passed during initialization.
-/// * `sink` is a valid pointer to a `FuzzTestBytesSink` whose lifetime extends for the duration of
-///   this call.
+/// * `sink` satisfies the safety contract of [`BytesSink::from_raw`] for the duration of this call
+///   (per `FuzzTestAdapterManager` in `centipede/engine_abi.h`).
 pub unsafe extern "C" fn get_binary_id_callback(
     ctx: *mut engine_ffi::FuzzTestAdapterManagerCtx,
     sink: *const engine_ffi::FuzzTestBytesSink,
@@ -281,8 +328,12 @@ pub unsafe extern "C" fn get_binary_id_callback(
     // SAFETY: The engine guarantees `ctx` is a valid pointer to the `RustFuzzTestAdapterManager`
     // passed during initialization.
     let manager = unsafe { &*(ctx as *const RustFuzzTestAdapterManager) };
-    // SAFETY: The engine guarantees `sink` is a valid pointer to a `FuzzTestBytesSink`
-    // whose lifetime extends for the duration of this call.
+    // SAFETY: This function's `# Safety` preconditions guarantee that `sink` satisfies
+    // `BytesSink::from_raw` for the duration of this call (sequential single-threaded invocation
+    // with no concurrent or reentrant calls through `(*sink).ctx`). This callback calls `from_raw`
+    // once on `sink`, does not alias it elsewhere, and—by
+    // `RustFuzzTestAdapterManager::get_binary_id`'s safety-usable invariant—does not move out of
+    // `safe_sink` and drops it before returning.
     let mut safe_sink = unsafe { BytesSink::from_raw(sink) };
     manager.get_binary_id(&mut safe_sink);
 }
@@ -291,8 +342,8 @@ pub unsafe extern "C" fn get_binary_id_callback(
 ///
 /// The caller must ensure that:
 /// * `ctx` is a valid pointer to the `RustFuzzTestAdapterManager` passed during initialization.
-/// * `sink` is a valid pointer to a `FuzzTestBytesSink` whose lifetime extends for the duration of
-///   this call.
+/// * `sink` satisfies the safety contract of [`BytesSink::from_raw`] for the duration of this call
+///   (per `FuzzTestAdapterManager` in `centipede/engine_abi.h`).
 pub unsafe extern "C" fn get_test_name_callback(
     ctx: *mut engine_ffi::FuzzTestAdapterManagerCtx,
     sink: *const engine_ffi::FuzzTestBytesSink,
@@ -300,8 +351,12 @@ pub unsafe extern "C" fn get_test_name_callback(
     // SAFETY: The engine guarantees `ctx` is a valid pointer to the `RustFuzzTestAdapterManager`
     // passed during initialization.
     let manager = unsafe { &*(ctx as *const RustFuzzTestAdapterManager) };
-    // SAFETY: The engine guarantees `sink` is a valid pointer to a `FuzzTestBytesSink`
-    // whose lifetime extends for the duration of this call.
+    // SAFETY: This function's `# Safety` preconditions guarantee that `sink` satisfies
+    // `BytesSink::from_raw` for the duration of this call (sequential single-threaded invocation
+    // with no concurrent or reentrant calls through `(*sink).ctx`). This callback calls `from_raw`
+    // once on `sink`, does not alias it elsewhere, and—by
+    // `RustFuzzTestAdapterManager::get_test_name`'s safety-usable invariant—does not move out of
+    // `safe_sink` and drops it before returning.
     let mut safe_sink = unsafe { BytesSink::from_raw(sink) };
     manager.get_test_name(&mut safe_sink);
 }
@@ -363,7 +418,8 @@ pub unsafe extern "C" fn construct_adapter_callback(
 ///
 /// The caller must ensure that:
 /// * `ctx` is a valid pointer to the `RustFuzzTestAdapter` created by `construct_adapter_callback`.
-/// * `registry` is a valid pointer to `FuzzTestCoverageDomainRegistry`.
+/// * `registry` satisfies the safety contract of [`CoverageDomainRegistry::from_raw`] for the
+///   duration of this call (per `FuzzTestAdapter` in `centipede/engine_abi.h`).
 pub unsafe extern "C" fn set_up_coverage_domains_callback(
     ctx: *mut engine_ffi::FuzzTestAdapterCtx,
     registry: *const engine_ffi::FuzzTestCoverageDomainRegistry,
@@ -371,8 +427,12 @@ pub unsafe extern "C" fn set_up_coverage_domains_callback(
     // SAFETY: The engine guarantees `ctx` is a valid pointer to the `RustFuzzTestAdapter`
     // created by `construct_adapter_callback`.
     let adapter = unsafe { &*(ctx as *const RustFuzzTestAdapter) };
-    // SAFETY: The engine guarantees `registry` is a valid pointer to
-    // `FuzzTestCoverageDomainRegistry`.
+    // SAFETY: This function's `# Safety` preconditions guarantee that `registry` satisfies
+    // `CoverageDomainRegistry::from_raw` for the duration of this call (sequential single-threaded
+    // invocation with no concurrent or reentrant calls through `(*registry).ctx`). This callback
+    // calls `from_raw` once on `registry`, does not alias it elsewhere, and—by
+    // `RustFuzzTestAdapter::set_up_coverage_domains`'s safety-usable invariant—does not move out
+    // of `registry` and drops it before returning.
     let mut registry = unsafe { CoverageDomainRegistry::from_raw(registry) };
     adapter.set_up_coverage_domains(&mut registry);
 }
@@ -381,7 +441,8 @@ pub unsafe extern "C" fn set_up_coverage_domains_callback(
 ///
 /// The caller must ensure that:
 /// * `ctx` is a valid pointer to the `RustFuzzTestAdapter` created by `construct_adapter_callback`.
-/// * `sink` is a valid pointer to `FuzzTestInputSink`.
+/// * `sink` satisfies the safety contract of [`InputSink::from_raw`] for the duration of this call
+///   (per `FuzzTestAdapter` in `centipede/engine_abi.h`).
 pub unsafe extern "C" fn get_random_seed_input_callback(
     ctx: *mut engine_ffi::FuzzTestAdapterCtx,
     sink: *const engine_ffi::FuzzTestInputSink,
@@ -389,7 +450,12 @@ pub unsafe extern "C" fn get_random_seed_input_callback(
     // SAFETY: The engine guarantees `ctx` is a valid pointer to the `RustFuzzTestAdapter`
     // created by `construct_adapter_callback`.
     let adapter = unsafe { &*(ctx as *const RustFuzzTestAdapter) };
-    // SAFETY: The engine guarantees `sink` is a valid pointer to `FuzzTestInputSink`.
+    // SAFETY: This function's `# Safety` preconditions guarantee that `sink` satisfies
+    // `InputSink::from_raw` for the duration of this call (sequential single-threaded invocation
+    // with no concurrent or reentrant calls through `(*sink).ctx`). This callback calls `from_raw`
+    // once on `sink`, does not alias it elsewhere, and—by
+    // `RustFuzzTestAdapter::get_random_seed_input`'s safety-usable invariant—does not move out of
+    // `safe_sink` and drops it before returning.
     let mut safe_sink = unsafe { InputSink::from_raw(sink) };
     adapter.get_random_seed_input(&mut safe_sink);
 }
@@ -400,7 +466,8 @@ pub unsafe extern "C" fn get_random_seed_input_callback(
 /// * `ctx` is a valid pointer to the `RustFuzzTestAdapter` created by `construct_adapter_callback`.
 /// * `origin` is a valid `FuzzTestInputHandle` pointing to a heap-allocated `GenericCorpusValue`
 ///   managed by the framework.
-/// * `sink` is a valid pointer to `FuzzTestInputSink`.
+/// * `sink` satisfies the safety contract of [`InputSink::from_raw`] for the duration of this call
+///   (per `FuzzTestAdapter` in `centipede/engine_abi.h`).
 pub unsafe extern "C" fn mutate_callback(
     ctx: *mut engine_ffi::FuzzTestAdapterCtx,
     origin: engine_ffi::FuzzTestInputHandle,
@@ -413,7 +480,11 @@ pub unsafe extern "C" fn mutate_callback(
     // SAFETY: The engine guarantees `origin` is a valid `FuzzTestInputHandle` pointing to
     // a heap-allocated `GenericCorpusValue` managed by the framework.
     let origin_ref = unsafe { &*(origin.0 as *const GenericCorpusValue) };
-    // SAFETY: The engine guarantees `sink` is a valid pointer to `FuzzTestInputSink`.
+    // SAFETY: This function's `# Safety` preconditions guarantee that `sink` satisfies
+    // `InputSink::from_raw` for the duration of this call (sequential single-threaded invocation
+    // with no concurrent or reentrant calls through `(*sink).ctx`). This callback calls `from_raw`
+    // once on `sink`, does not alias it elsewhere, and—by `RustFuzzTestAdapter::mutate`'s
+    // safety-usable invariant—does not move out of `safe_sink` and drops it before returning.
     let mut safe_sink = unsafe { InputSink::from_raw(sink) };
     adapter.mutate(origin_ref, shrink != 0, &mut safe_sink);
 }
@@ -424,7 +495,8 @@ pub unsafe extern "C" fn mutate_callback(
 /// * `ctx` is a valid pointer to the `RustFuzzTestAdapter` created by `construct_adapter_callback`.
 /// * `input` is a valid `FuzzTestInputHandle` pointing to a heap-allocated `GenericCorpusValue`
 ///   managed by the framework.
-/// * `sink` is a valid pointer to `FuzzTestFeedbackSink`.
+/// * `sink` satisfies the safety contract of [`FeedbackSink::from_raw`] for the duration of this
+///   call (per `FuzzTestAdapter` in `centipede/engine_abi.h`).
 pub unsafe extern "C" fn execute_callback(
     ctx: *mut engine_ffi::FuzzTestAdapterCtx,
     input: engine_ffi::FuzzTestInputHandle,
@@ -436,7 +508,12 @@ pub unsafe extern "C" fn execute_callback(
     // SAFETY: The engine guarantees `input` is a valid `FuzzTestInputHandle` pointing to
     // a heap-allocated `GenericCorpusValue` managed by the framework.
     let input_ref = unsafe { &*(input.0 as *const GenericCorpusValue) };
-    // SAFETY: The engine guarantees `sink` is a valid pointer to `FuzzTestFeedbackSink`.
+    // SAFETY: This function's `# Safety` preconditions guarantee that `sink` satisfies
+    // `FeedbackSink::from_raw` for the duration of this call (sequential single-threaded
+    // invocation with no concurrent or reentrant calls through `(*sink).ctx`). This callback
+    // calls `from_raw` once on `sink`, does not alias it elsewhere, and—by
+    // `RustFuzzTestAdapter::execute`'s safety-usable invariant—does not move out of `safe_sink`
+    // and drops it before returning.
     let mut safe_sink = unsafe { FeedbackSink::from_raw(sink) };
 
     adapter.execute(input_ref, &mut safe_sink);
@@ -448,7 +525,8 @@ pub unsafe extern "C" fn execute_callback(
 /// * `ctx` is a valid pointer to the `RustFuzzTestAdapter` created by `construct_adapter_callback`.
 /// * `input` is a valid `FuzzTestInputHandle` pointing to a heap-allocated `GenericCorpusValue`
 ///   managed by the framework.
-/// * `sink` is a valid pointer to `FuzzTestBytesSink`.
+/// * `sink` satisfies the safety contract of [`BytesSink::from_raw`] for the duration of this call
+///   (per `FuzzTestAdapter` in `centipede/engine_abi.h`).
 pub unsafe extern "C" fn serialize_input_content_callback(
     ctx: *mut engine_ffi::FuzzTestAdapterCtx,
     input: engine_ffi::FuzzTestInputHandle,
@@ -460,7 +538,12 @@ pub unsafe extern "C" fn serialize_input_content_callback(
     // SAFETY: The engine guarantees `input` is a valid `FuzzTestInputHandle` pointing to
     // a heap-allocated `GenericCorpusValue` managed by the framework.
     let input_ref = unsafe { &*(input.0 as *const GenericCorpusValue) };
-    // SAFETY: The engine guarantees `sink` is a valid pointer to `FuzzTestBytesSink`.
+    // SAFETY: This function's `# Safety` preconditions guarantee that `sink` satisfies
+    // `BytesSink::from_raw` for the duration of this call (sequential single-threaded invocation
+    // with no concurrent or reentrant calls through `(*sink).ctx`). This callback calls `from_raw`
+    // once on `sink`, does not alias it elsewhere, and—by
+    // `RustFuzzTestAdapter::serialize_input_content`'s safety-usable invariant—does not move out of
+    // `safe_sink` and drops it before returning.
     let mut safe_sink = unsafe { BytesSink::from_raw(sink) };
     adapter.serialize_input_content(input_ref, &mut safe_sink);
 }
@@ -470,7 +553,8 @@ pub unsafe extern "C" fn serialize_input_content_callback(
 /// The caller must ensure that:
 /// * `ctx` is a valid pointer to the `RustFuzzTestAdapter` created by `construct_adapter_callback`.
 /// * `content` is a valid pointer to `FuzzTestBytesView` containing serialized input content.
-/// * `sink` is a valid pointer to `FuzzTestInputSink`.
+/// * `sink` satisfies the safety contract of [`InputSink::from_raw`] for the duration of this call
+///   (per `FuzzTestAdapter` in `centipede/engine_abi.h`).
 pub unsafe extern "C" fn deserialize_input_content_callback(
     ctx: *mut engine_ffi::FuzzTestAdapterCtx,
     content: *const engine_ffi::FuzzTestBytesView,
@@ -482,7 +566,12 @@ pub unsafe extern "C" fn deserialize_input_content_callback(
     // SAFETY: The engine guarantees `content` is a valid pointer to `FuzzTestBytesView`
     // containing serialized input content.
     let bytes = unsafe { &*(*content).to_bytes() };
-    // SAFETY: The engine guarantees `sink` is a valid pointer to `FuzzTestInputSink`.
+    // SAFETY: This function's `# Safety` preconditions guarantee that `sink` satisfies
+    // `InputSink::from_raw` for the duration of this call (sequential single-threaded invocation
+    // with no concurrent or reentrant calls through `(*sink).ctx`). This callback calls `from_raw`
+    // once on `sink`, does not alias it elsewhere, and—by
+    // `RustFuzzTestAdapter::deserialize_input_content`'s safety-usable invariant—does not move out
+    // of `safe_sink` and drops it before returning.
     let mut safe_sink = unsafe { InputSink::from_raw(sink) };
     adapter.deserialize_input_content(bytes, &mut safe_sink);
 }

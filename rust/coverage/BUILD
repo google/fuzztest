@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
 licenses(["notice"])
@@ -26,7 +27,18 @@ rust_library(
     visibility = ["@com_google_fuzztest//rust:__subpackages__"],
     deps = [
         "@com_google_fuzztest//framework_shared:sancov_runtime",
+        "@com_google_fuzztest//rust/engine",
     ],
+)
+
+cc_library(
+    name = "coverage_test_shims",
+    testonly = True,
+    srcs = ["coverage_test_shims.cc"],
+    deps = [
+        "@com_google_fuzztest//centipede:engine_abi",
+    ],
+    alwayslink = True,
 )
 
 rust_test(
@@ -45,6 +57,7 @@ rust_test(
         "-Cllvm-args=-sanitizer-coverage-trace-compares",
     ],
     deps = [
+        ":coverage_test_shims",
         "@crate_index//:googletest",
     ],
 )

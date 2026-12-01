@@ -74,6 +74,12 @@ void SanCovRuntimeSetCurrentThreadIgnored(bool ignored);
 //
 // Will always clear the thread-local data updated during execution, and if
 // `full_clear==true` will clear all accumulated coverage data.
+//
+// REQUIRES: Must not be called concurrently from multiple threads, nor
+// concurrently with `SanCovRuntimeGetCoverage`,
+// `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
+// (accesses unsynchronized process-wide coverage state: counters, bitsets,
+// and TLS).
 void SanCovRuntimeClearCoverage(bool full_clear);
 
 // Post-processes all coverage data, putting it all into an array of features,
@@ -85,6 +91,12 @@ void SanCovRuntimeClearCoverage(bool full_clear);
 // the process.
 //
 // If `reject_input==true`, then it will simply empty the feature array.
+//
+// REQUIRES: Must not be called concurrently from multiple threads, nor
+// concurrently with `SanCovRuntimeClearCoverage`,
+// `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
+// (accesses unsynchronized process-wide coverage state: `g_features` and
+// counters).
 //
 // DEPRECATED: the features here is in the raw Centipede layout instead of
 // the standard engine layout. Use `SanCovRuntimePostProcessCoverage` +
@@ -113,6 +125,12 @@ void SanCovRuntimeConvertToEngineFeatures(uint64_t* features,
 FuzzTestBytesView SanCovRuntimeGetCmpData(void);
 
 // Registers the SanCov coverage domains. Returns next available domain ID.
+//
+// REQUIRES: `registry` and `registry->Register` are non-null.
+// ENSURES: Calls `registry->Register` on the calling thread, before returning,
+// with `registry->ctx` and a domain that is valid for that call and satisfies
+// the limits documented on `FuzzTestCoverageDomain`.
+// ENSURES: Does not retain or use `registry` after returning.
 size_t SanCovRuntimeSetUpCoverageDomains(
     const FuzzTestCoverageDomainRegistry* registry);
 
@@ -120,12 +138,28 @@ size_t SanCovRuntimeSetUpCoverageDomains(
 // and retrieval.
 //
 // If `reject_input==true`, no coverage would be saved.
+//
+// REQUIRES: Must not be called concurrently from multiple threads, nor
+// concurrently with `SanCovRuntimeClearCoverage`,
+// `SanCovRuntimeGetCoverage`, or `SanCovRuntimeEmitFeatures` (accesses
+// unsynchronized process-wide coverage state: `g_features` and counters).
 void SanCovRuntimePostProcessCoverage(bool reject_input);
 
 // Emits post-processed SanCov coverage features into the engine `sink`.
 //
 // Should be called at most once after `SanCovRuntimePostProcessCoverage` -
 // later calls will emit empty coverage.
+//
+// REQUIRES: `sink` and `sink->EmitCoverageFeatures` are non-null.
+// REQUIRES: Must not be called concurrently from multiple threads, nor
+// concurrently with `SanCovRuntimeClearCoverage`,
+// `SanCovRuntimeGetCoverage`, or `SanCovRuntimePostProcessCoverage`, nor
+// reentrantly on the calling thread from within `sink->EmitCoverageFeatures`
+// (which would mutate unsynchronized `g_features` and invalidate the view
+// passed to the callback).
+// ENSURES: Calls `sink->EmitCoverageFeatures` once on the calling thread,
+// before returning, with `sink->ctx` and a view that is valid for that call.
+// ENSURES: Does not retain or use `sink` after returning.
 void SanCovRuntimeEmitFeatures(const FuzzTestFeedbackSink* sink);
 
 #ifdef __cplusplus
