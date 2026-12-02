@@ -911,8 +911,12 @@ TEST_F(GenericCommandLineInterfaceTest,
 }
 
 TEST_F(GenericCommandLineInterfaceTest, IgnoresInvalidJobsLimitInEnvVar) {
+  // Run a single fuzz test, since each test runs with all the requested jobs.
   auto [status, std_out, std_err] = RunWith(
-      /*flags=*/{{"jobs", "10"}}, /*env=*/{{"FUZZTEST_MAX_JOBS", "-1"}});
+      /*flags=*/{{"jobs", "10"}}, /*env=*/{{"FUZZTEST_MAX_JOBS", "-1"}},
+      /*timeout=*/absl::Minutes(10), /*binary=*/kDefaultTargetBinary,
+      /*non_fuzztest_flags=*/
+      {{GTEST_FLAG_PREFIX_ "filter", "MySuite.PassesWithPositiveInput"}});
   EXPECT_THAT_LOG(std_err, HasSubstr("will not limit jobs"));
 }
 
