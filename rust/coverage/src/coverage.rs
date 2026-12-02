@@ -70,42 +70,30 @@ pub fn post_process_coverage(reject_input: bool) {
 }
 
 /// Registers the SanitizerCoverage domains with `registry`.
-///
-/// # Safety-usable invariant
-///
-/// This function does not move out of or replace `*registry` (for example via
-/// `std::mem::replace` or `std::mem::swap`).
-pub fn set_up_coverage_domains(registry: &mut CoverageDomainRegistry) {
+pub fn set_up_coverage_domains(registry: &CoverageDomainRegistry) {
     // The runtime calls `Register` without checking it.
     assert!(registry.has_register(), "Register is required by ABI");
-    // SAFETY: `has_register` returned `true` on this thread, and `registry` stays exclusively
-    // borrowed (`&mut CoverageDomainRegistry`) until the call returns (reborrowed as `&` for the
-    // C `const*` parameter), statically preventing same-thread reentrancy through `registry`. Its
-    // safety-usable invariant then discharges what `SanCovRuntimeSetUpCoverageDomains` requires:
-    // foreign code given `&CoverageDomainRegistry` as a `const FuzzTestCoverageDomainRegistry*`
-    // may call `Register` on this thread, one call at a time, with the `ctx` of `registry` and a
-    // pointer to a valid `FuzzTestCoverageDomain`.
+    // SAFETY: `has_register` returned `true` on this thread, and `registry` stays borrowed
+    // (`&CoverageDomainRegistry`) until the call returns. By
+    // `CoverageDomainRegistry::has_register`'s safety-usable invariant, foreign code given
+    // `&CoverageDomainRegistry` as a `const FuzzTestCoverageDomainRegistry*` may call `Register` on
+    // this thread, one call at a time, with the `ctx` of `registry` and a pointer to a valid
+    // `FuzzTestCoverageDomain` (non-reentrant under `engine_abi.h`).
     unsafe { SanCovRuntimeSetUpCoverageDomains(registry) };
 }
 
 /// Emits the post-processed SanitizerCoverage features into `feedback`.
-///
-/// # Safety-usable invariant
-///
-/// This function does not move out of or replace `*feedback` (for example via
-/// `std::mem::replace` or `std::mem::swap`).
-pub fn emit_coverage_features(feedback: &mut FeedbackSink) {
+pub fn emit_coverage_features(feedback: &FeedbackSink) {
     // The runtime calls `EmitCoverageFeatures` without checking it.
     assert!(feedback.has_emit_coverage_features(), "EmitCoverageFeatures is required by ABI");
     let _runtime = lock_runtime();
     // SAFETY:
-    // 1. `has_emit_coverage_features` returned `true` on this thread, and `feedback` stays
-    //    exclusively borrowed (`&mut FeedbackSink`) until the call returns (reborrowed as `&` for
-    //    the C `const*` parameter), statically preventing same-thread reentrancy through
-    //    `feedback`. Its safety-usable invariant guarantees that foreign code given `&FeedbackSink`
-    //    as a `const FuzzTestFeedbackSink*` may call `EmitCoverageFeatures` on this thread, one
-    //    call at a time, with the `ctx` of `feedback` and a pointer to a valid
-    //    `FuzzTestUint64sView`.
+    // 1. `has_emit_coverage_features` returned `true` on this thread, and `feedback` stays borrowed
+    //    (`&FeedbackSink`) until the call returns. By `FeedbackSink::has_emit_coverage_features`'s
+    //    safety-usable invariant, foreign code given `&FeedbackSink` as a `const
+    //    FuzzTestFeedbackSink*` may call `EmitCoverageFeatures` on this thread, one call at a time,
+    //    with the `ctx` of `feedback` and a pointer to a valid `FuzzTestUint64sView` (non-reentrant
+    //    under `engine_abi.h`).
     // 2. `_runtime` is alive until the call returns. By the safety-usable invariant of
     //    `lock_runtime`, neither another thread nor a reentrant call on the current thread (e.g.
     //    from within `EmitCoverageFeatures`) can acquire `RUNTIME` while `_runtime` is held
@@ -166,13 +154,11 @@ unsafe extern "C" {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `registry` remains exclusively borrowed
-    /// (`&mut CoverageDomainRegistry`) on the calling thread until this function returns
-    /// (reborrowed as `&` for the C `const*` parameter), that its `Register` callback is set, and
-    /// that foreign code given `&CoverageDomainRegistry` as a
-    /// `const FuzzTestCoverageDomainRegistry*` may call `Register` on the calling thread, one call
-    /// at a time, with the `ctx` of `registry` and a pointer to a valid `FuzzTestCoverageDomain`,
-    /// as defined on `CoverageDomainRegistry::has_register`.
+    /// The caller must ensure that `registry` remains borrowed (`&CoverageDomainRegistry`) until
+    /// this function returns, that its `Register` callback is set, and that foreign code given
+    /// `&CoverageDomainRegistry` as a `const FuzzTestCoverageDomainRegistry*` may call `Register`
+    /// on the calling thread, one call at a time, with the `ctx` of `registry` and a pointer to a
+    /// valid `FuzzTestCoverageDomain`, as defined on `CoverageDomainRegistry::has_register`.
     ///
     /// The runtime does nothing else with `registry`: it only reads `registry` through `const*`,
     /// calls `Register` that way, and does not keep `registry` (see
@@ -187,8 +173,7 @@ unsafe extern "C" {
     ///
     /// The caller must ensure that:
     ///
-    /// * `sink` remains exclusively borrowed (`&mut FeedbackSink`) on the calling thread until this
-    ///   function returns (reborrowed as `&` for the C `const*` parameter), its
+    /// * `sink` remains borrowed (`&FeedbackSink`) until this function returns, its
     ///   `EmitCoverageFeatures` callback is set, and foreign code given `&FeedbackSink` as a `const
     ///   FuzzTestFeedbackSink*` may call `EmitCoverageFeatures` on the calling thread, one call at
     ///   a time, with the `ctx` of `sink` and a pointer to a valid `FuzzTestUint64sView`, as
@@ -211,9 +196,8 @@ unsafe extern "C" {
 #[cfg(test)]
 mod test {
     use super::*;
-    use engine::engine_ffi;
     use googletest::prelude::*;
-    use std::ptr;
+    use std::mem::MaybeUninit;
 
     // Serializes all tests in this module across `libtest` worker threads so coverage hooks on one
     // test thread cannot pollute `SanCovRuntimeClearCoverage` / `SanCovRuntimeGetCoverage` or
@@ -301,39 +285,39 @@ mod test {
         feature_count: usize,
     }
 
-    // SAFETY: `:coverage_test_shims` in `cc_deps` defines these Clang-compiled C callbacks with C
-    // linkage and matching signatures, verified by `static_assert` against
-    // `FuzzTestCoverageDomainRegistry::Register` and `FuzzTestFeedbackSink::EmitCoverageFeatures`
-    // in `coverage_test_shims.cc`.
+    // SAFETY: `:coverage_test_shims` in `cc_deps` defines these Clang-compiled C functions with C
+    // linkage and matching signatures (`FuzzTestTestDomainProbe` and `FuzzTestTestFeedbackProbe`
+    // match the `#[repr(C)]` structs of the same names in `coverage_test_shims.cc`, and
+    // `CoverageDomainRegistry` and `FeedbackSink` have the `#[repr(C)]` ABI layout of
+    // `FuzzTestCoverageDomainRegistry` and `FuzzTestFeedbackSink`).
     unsafe extern "C" {
-        /// Records a registered `domain` into the `TestDomainProbe` pointed to by `ctx`.
+        /// Initializes `out` with a registry whose `Register` callback records into `probe`.
         ///
         /// # Safety
         ///
         /// The caller must ensure that:
-        /// * `ctx` is a non-null, properly aligned pointer to a live, exclusively accessed
-        ///   `TestDomainProbe` on the calling thread for the duration of this call;
-        /// * `domain` is a non-null, properly aligned pointer to a valid, initialized
-        ///   `FuzzTestCoverageDomain` for the duration of this call.
+        /// * `probe` is a non-null, properly aligned pointer to an initialized `TestDomainProbe`;
+        /// * `out` is a non-null, properly aligned pointer valid for writes of
+        ///   `size_of::<CoverageDomainRegistry>()` bytes.
         #[allow(improper_ctypes)]
-        fn FuzzTestCoverageTestRecordDomain(
-            ctx: *mut engine_ffi::FuzzTestDomainRegistryCtx,
-            domain: *const engine_ffi::FuzzTestCoverageDomain,
+        fn FuzzTestCoverageTestInitDomainRegistry(
+            probe: *mut TestDomainProbe,
+            out: *mut CoverageDomainRegistry,
         );
 
-        /// Accumulates `features->size` into the `TestFeedbackProbe` pointed to by `ctx`.
+        /// Initializes `out` with a feedback sink whose `EmitCoverageFeatures` callback records
+        /// into `probe`.
         ///
         /// # Safety
         ///
         /// The caller must ensure that:
-        /// * `ctx` is a non-null, properly aligned pointer to a live, exclusively accessed
-        ///   `TestFeedbackProbe` on the calling thread for the duration of this call;
-        /// * `features` is a non-null, properly aligned pointer to a valid, initialized
-        ///   `FuzzTestUint64sView` for the duration of this call.
+        /// * `probe` is a non-null, properly aligned pointer to an initialized `TestFeedbackProbe`;
+        /// * `out` is a non-null, properly aligned pointer valid for writes of
+        ///   `size_of::<FeedbackSink>()` bytes.
         #[allow(improper_ctypes)]
-        fn FuzzTestCoverageTestRecordFeedback(
-            ctx: *mut engine_ffi::FuzzTestFeedbackSinkCtx,
-            features: *const engine_ffi::FuzzTestUint64sView,
+        fn FuzzTestCoverageTestInitFeedbackSink(
+            probe: *mut TestFeedbackProbe,
+            out: *mut FeedbackSink,
         );
     }
 
@@ -349,18 +333,20 @@ mod test {
                 counter_bit_size: 0,
             }; MAX_TEST_COVERAGE_DOMAINS],
         };
-        let raw = engine_ffi::FuzzTestCoverageDomainRegistry {
-            ctx: (&raw mut probe) as *mut engine_ffi::FuzzTestDomainRegistryCtx,
-            register: Some(FuzzTestCoverageTestRecordDomain),
-        };
+        let mut raw = MaybeUninit::<CoverageDomainRegistry>::uninit();
+        // SAFETY: `probe` is an initialized `TestDomainProbe` and `raw` is a properly aligned
+        // `MaybeUninit<CoverageDomainRegistry>` valid for writes.
+        unsafe { FuzzTestCoverageTestInitDomainRegistry(&raw mut probe, raw.as_mut_ptr()) };
         {
-            // SAFETY: `raw` points to a valid local `FuzzTestCoverageDomainRegistry`, `raw.ctx`
-            // points to `probe`, and `FuzzTestCoverageTestRecordDomain` upholds
-            // `CoverageDomainRegistry`'s contract while `probe` remains alive and is only accessed
-            // via `registry` on this thread until this block ends.
-            let mut registry = unsafe { CoverageDomainRegistry::from_raw(&raw) };
+            // SAFETY: `raw` was initialized by `FuzzTestCoverageTestInitDomainRegistry` with
+            // `&raw mut probe` and `FuzzTestCoverageTestRecordDomain`, which only writes into
+            // `probe` without re-entering Rust (or overlapping with any other caller) and is safe
+            // to invoke sequentially on this thread with any valid `const FuzzTestCoverageDomain*`
+            // while `probe` remains alive and exclusively accessed through `registry` until this
+            // block ends.
+            let registry = unsafe { CoverageDomainRegistry::from_raw_for_test(raw.as_ptr()) };
             expect_true!(registry.has_register());
-            crate::set_up_coverage_domains(&mut registry);
+            crate::set_up_coverage_domains(&registry);
         }
 
         expect_gt!(probe.domain_count, 0);
@@ -381,18 +367,20 @@ mod test {
         crate::post_process_coverage(false);
 
         let mut probe = TestFeedbackProbe { feature_count: 0 };
-        let raw = engine_ffi::FuzzTestFeedbackSink {
-            ctx: (&raw mut probe) as *mut engine_ffi::FuzzTestFeedbackSinkCtx,
-            emit_coverage_features: Some(FuzzTestCoverageTestRecordFeedback),
-        };
+        let mut raw = MaybeUninit::<FeedbackSink>::uninit();
+        // SAFETY: `probe` is an initialized `TestFeedbackProbe` and `raw` is a properly aligned
+        // `MaybeUninit<FeedbackSink>` valid for writes.
+        unsafe { FuzzTestCoverageTestInitFeedbackSink(&raw mut probe, raw.as_mut_ptr()) };
         {
-            // SAFETY: `raw` points to a valid local `FuzzTestFeedbackSink`, `raw.ctx` points to
-            // `probe`, and `FuzzTestCoverageTestRecordFeedback` upholds `FeedbackSink`'s contract
-            // while `probe` remains alive and is only accessed via `feedback` on this thread until
-            // this block ends.
-            let mut feedback = unsafe { FeedbackSink::from_raw(&raw) };
+            // SAFETY: `raw` was initialized by `FuzzTestCoverageTestInitFeedbackSink` with
+            // `&raw mut probe` and `FuzzTestCoverageTestRecordFeedback`, which only updates `probe`
+            // without re-entering Rust (or overlapping with any other caller) and is safe to invoke
+            // sequentially on this thread with any valid `const FuzzTestUint64sView*` while
+            // `probe` remains alive and exclusively accessed through `feedback` until this block
+            // ends.
+            let feedback = unsafe { FeedbackSink::from_raw_for_test(raw.as_ptr()) };
             expect_true!(feedback.has_emit_coverage_features());
-            crate::emit_coverage_features(&mut feedback);
+            crate::emit_coverage_features(&feedback);
         }
 
         expect_gt!(probe.feature_count, 0);
@@ -403,24 +391,16 @@ mod test {
     #[gtest]
     #[should_panic(expected = "Register is required by ABI")]
     fn set_up_coverage_domains_panics_when_register_is_null() {
-        let raw =
-            engine_ffi::FuzzTestCoverageDomainRegistry { ctx: ptr::null_mut(), register: None };
-        // SAFETY: `raw` points to a valid local `FuzzTestCoverageDomainRegistry` with a null
-        // `register` callback, satisfying `CoverageDomainRegistry::from_raw`.
-        let mut registry = unsafe { CoverageDomainRegistry::from_raw(&raw) };
+        let registry = CoverageDomainRegistry::null_for_test();
         assert!(!registry.has_register());
-        crate::set_up_coverage_domains(&mut registry);
+        crate::set_up_coverage_domains(&registry);
     }
 
     #[gtest]
     #[should_panic(expected = "EmitCoverageFeatures is required by ABI")]
     fn emit_coverage_features_panics_when_callback_is_null() {
-        let raw =
-            engine_ffi::FuzzTestFeedbackSink { ctx: ptr::null_mut(), emit_coverage_features: None };
-        // SAFETY: `raw` points to a valid local `FuzzTestFeedbackSink` with a null
-        // `emit_coverage_features` callback, satisfying `FeedbackSink::from_raw`.
-        let mut feedback = unsafe { FeedbackSink::from_raw(&raw) };
+        let feedback = FeedbackSink::null_for_test();
         assert!(!feedback.has_emit_coverage_features());
-        crate::emit_coverage_features(&mut feedback);
+        crate::emit_coverage_features(&feedback);
     }
 }

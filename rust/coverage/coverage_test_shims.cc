@@ -64,6 +64,22 @@ void FuzzTestCoverageTestRecordFeedback(FuzzTestFeedbackSinkCtx* ctx,
   probe->feature_count += features->size;
 }
 
+void FuzzTestCoverageTestInitDomainRegistry(
+    FuzzTestTestDomainProbe* probe, FuzzTestCoverageDomainRegistry* out) {
+  *out = FuzzTestCoverageDomainRegistry{
+      /*ctx=*/reinterpret_cast<FuzzTestCoverageDomainRegistryCtx*>(probe),
+      /*Register=*/&FuzzTestCoverageTestRecordDomain,
+  };
+}
+
+void FuzzTestCoverageTestInitFeedbackSink(FuzzTestTestFeedbackProbe* probe,
+                                          FuzzTestFeedbackSink* out) {
+  *out = FuzzTestFeedbackSink{
+      /*ctx=*/reinterpret_cast<FuzzTestFeedbackSinkCtx*>(probe),
+      /*EmitCoverageFeatures=*/&FuzzTestCoverageTestRecordFeedback,
+  };
+}
+
 }  // extern "C"
 
 static_assert(

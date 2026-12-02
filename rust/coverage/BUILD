@@ -43,9 +43,13 @@ cc_library(
 
 rust_test(
     name = "coverage_test",
+    srcs = [
+        "src/coverage.rs",
+        "src/lib.rs",
+    ],
     # Avoid interference on coverage collection between threads.
     args = ["--test-threads=1"],
-    crate = ":coverage",
+    crate_root = "src/lib.rs",
     edition = "2024",
     env = {
         "CENTIPEDE_RUNNER_FLAGS": ":use_cmp_features:",
@@ -58,6 +62,8 @@ rust_test(
     ],
     deps = [
         ":coverage_test_shims",
+        "@com_google_fuzztest//framework_shared:sancov_runtime",
+        "@com_google_fuzztest//rust/engine:engine_for_test",
         "@crate_index//:googletest",
     ],
 )
