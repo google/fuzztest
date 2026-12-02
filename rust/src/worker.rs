@@ -666,8 +666,8 @@ pub enum WorkerStatus {
 /// # Panics
 ///
 /// Panics if the FuzzTest options cannot be turned into an execution action, if the controller
-/// reports a failure (when fuzzing or listing crashes), or if the smoke test panics (see
-/// [`run_smoke_test`]).
+/// reports a failure (including when any finding reproduces during `ReplayAllCrashes` or the
+/// crash list cannot be read or replayed), or if the smoke test panics (see [`run_smoke_test`]).
 pub fn process(manager: RustFuzzTestAdapterManager) {
     super::crash_handler::register_crash_handler();
 
@@ -702,37 +702,53 @@ fn run_controller(manager: &RustFuzzTestAdapterManager, args: CentipedeArgs) {
 
 /// Replays every crash listed in `list_file`, with one controller run per crash ID.
 ///
-/// A list that cannot be read and a replay that cannot be prepared are reported as warnings.
-/// They do not fail the test, in the same way that a crash that reproduces does not: this mode
-/// replays as much as it can.
+/// Replays all listed crashes before failing so every reproducing finding is logged, then panics
+/// if `list_file` cannot be read, any crash replay cannot be prepared, or any replayed crash
+/// reproduces.
 fn replay_listed_crashes(manager: &RustFuzzTestAdapterManager, list_file: &Path) {
-    let crash_ids = match fs::read_to_string(list_file) {
-        Ok(crash_ids) => crash_ids,
-        Err(e) => {
-            let _ = writeln!(
-                io::stderr(),
-                "warning: no crash was replayed, cannot read the crash list {}: {e}",
-                list_file.display()
-            );
-            return;
-        }
-    };
     let options = options::get_fuzztest_options();
-    for crash_id in crash_ids.lines().map(str::trim).filter(|crash_id| !crash_id.is_empty()) {
+    replay_listed_crashes_with(manager.test_name, list_file, |crash_id| {
         let replay_mode = options::ExecutionMode::ReplayCrash(options::ReplayCrashOptions {
             replay_id: crash_id.to_string(),
         });
-        match CentipedeArgs::from_execution_mode(&replay_mode, options, manager.test_name, None) {
-            Ok(Some(replay_args)) => {
-                // The status is ignored: replaying a crash is expected to report a failure, and
-                // the remaining crashes should still be replayed.
-                let _ = run_standalone_mode(manager, replay_args);
+        let replay_args =
+            CentipedeArgs::from_execution_mode(&replay_mode, options, manager.test_name, None)?
+                .expect("replaying a crash always runs Centipede");
+        Ok(run_standalone_mode(manager, replay_args))
+    });
+}
+
+fn replay_listed_crashes_with(
+    test_name: &str,
+    list_file: &Path,
+    mut run_crash: impl FnMut(&str) -> anyhow::Result<engine_ffi::FuzzTestControllerStatus>,
+) {
+    let crash_ids = fs::read_to_string(list_file).unwrap_or_else(|e| {
+        panic!("failed to read the crash list {} for {test_name}: {e}", list_file.display())
+    });
+    let mut reproduced_crashes = Vec::new();
+    let mut failed_to_prepare = Vec::new();
+    for crash_id in crash_ids.lines().map(str::trim).filter(|crash_id| !crash_id.is_empty()) {
+        match run_crash(crash_id) {
+            Ok(engine_ffi::FuzzTestControllerStatus::Success) => {}
+            Ok(engine_ffi::FuzzTestControllerStatus::Failure) => {
+                reproduced_crashes.push(crash_id);
             }
-            Ok(None) => unreachable!("replaying a crash always runs Centipede"),
             Err(e) => {
-                let _ = writeln!(io::stderr(), "warning: crash {crash_id} was not replayed: {e:#}");
+                let _ = writeln!(io::stderr(), "error: crash {crash_id} was not replayed: {e:#}");
+                failed_to_prepare.push(crash_id);
             }
         }
+    }
+    let mut failure_reasons = Vec::new();
+    if !reproduced_crashes.is_empty() {
+        failure_reasons.push(format!("reproduced [{}]", reproduced_crashes.join(", ")));
+    }
+    if !failed_to_prepare.is_empty() {
+        failure_reasons.push(format!("failed to prepare [{}]", failed_to_prepare.join(", ")));
+    }
+    if !failure_reasons.is_empty() {
+        panic!("FuzzTest replay findings failed for {test_name}: {}", failure_reasons.join("; "));
     }
 }
 
@@ -791,6 +807,7 @@ fn run_standalone_mode(
 mod tests {
     use super::*;
     use googletest::prelude::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::{Arc, Mutex};
 
     struct FakeDomain;
@@ -999,5 +1016,117 @@ mod tests {
         assert_input_sink_releases_lock(&adapter, domains, |sink| {
             adapter.deserialize_input_content(b"abcd", sink);
         });
+    }
+
+    #[gtest]
+    fn replay_listed_crashes_succeeds_when_empty_or_all_crashes_no_longer_reproduce() {
+        let empty_file = tempfile::NamedTempFile::new().expect("temp file");
+        replay_listed_crashes_with("my_crate::my_test", empty_file.path(), |_| {
+            panic!("empty crash list should not invoke runner")
+        });
+
+        let mut list_file = tempfile::NamedTempFile::new().expect("temp file");
+        writeln!(list_file, "crash_1\n\n  crash_2  ").expect("write crash IDs");
+        let mut seen = Vec::new();
+        replay_listed_crashes_with("my_crate::my_test", list_file.path(), |crash_id| {
+            seen.push(crash_id.to_string());
+            Ok(engine_ffi::FuzzTestControllerStatus::Success)
+        });
+        expect_eq!(seen, vec!["crash_1".to_string(), "crash_2".to_string()]);
+    }
+
+    #[gtest]
+    fn replay_listed_crashes_runs_all_crashes_before_panicking_on_reproduced_findings() {
+        let mut list_file = tempfile::NamedTempFile::new().expect("temp file");
+        writeln!(list_file, "crash_a\ncrash_b\ncrash_c").expect("write crash IDs");
+
+        let mut attempted = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            replay_listed_crashes_with("my_crate::my_test", list_file.path(), |crash_id| {
+                attempted.push(crash_id.to_string());
+                if crash_id == "crash_b" {
+                    Ok(engine_ffi::FuzzTestControllerStatus::Success)
+                } else {
+                    Ok(engine_ffi::FuzzTestControllerStatus::Failure)
+                }
+            });
+        }));
+
+        expect_eq!(
+            attempted,
+            vec!["crash_a".to_string(), "crash_b".to_string(), "crash_c".to_string()]
+        );
+        let err = result.expect_err("expected panic when findings reproduce");
+        let msg = err.downcast_ref::<String>().expect("String panic payload");
+        expect_that!(
+            msg,
+            contains_substring(
+                "FuzzTest replay findings failed for my_crate::my_test: reproduced [crash_a, crash_c]"
+            )
+        );
+    }
+
+    #[gtest]
+    fn replay_listed_crashes_panics_on_setup_error_after_running_remaining_crashes() {
+        let mut list_file = tempfile::NamedTempFile::new().expect("temp file");
+        writeln!(list_file, "bad_crash\ngood_crash").expect("write crash IDs");
+
+        let mut attempted = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            replay_listed_crashes_with("my_crate::my_test", list_file.path(), |crash_id| {
+                attempted.push(crash_id.to_string());
+                if crash_id == "bad_crash" {
+                    anyhow::bail!("simulated invalid arg")
+                } else {
+                    Ok(engine_ffi::FuzzTestControllerStatus::Success)
+                }
+            });
+        }));
+
+        expect_eq!(attempted, vec!["bad_crash".to_string(), "good_crash".to_string()]);
+        let err = result.expect_err("expected panic on setup error");
+        let msg = err.downcast_ref::<String>().expect("String panic payload");
+        expect_that!(msg, contains_substring("failed to prepare [bad_crash]"));
+    }
+
+    #[gtest]
+    fn replay_listed_crashes_reports_both_reproduced_and_setup_failures() {
+        let mut list_file = tempfile::NamedTempFile::new().expect("temp file");
+        writeln!(list_file, "bad_crash\nrepro_crash").expect("write crash IDs");
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            replay_listed_crashes_with("my_crate::my_test", list_file.path(), |crash_id| {
+                if crash_id == "bad_crash" {
+                    anyhow::bail!("simulated invalid arg")
+                } else {
+                    Ok(engine_ffi::FuzzTestControllerStatus::Failure)
+                }
+            });
+        }));
+
+        let err = result.expect_err("expected panic when setup and reproduction both fail");
+        let msg = err.downcast_ref::<String>().expect("String panic payload");
+        expect_that!(
+            msg,
+            contains_substring(
+                "FuzzTest replay findings failed for my_crate::my_test: reproduced [repro_crash]; failed to prepare [bad_crash]"
+            )
+        );
+    }
+
+    #[gtest]
+    fn replay_listed_crashes_panics_when_crash_list_cannot_be_read() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let missing_path = temp_dir.path().join("does_not_exist.txt");
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            replay_listed_crashes_with("my_crate::my_test", &missing_path, |_| {
+                Ok(engine_ffi::FuzzTestControllerStatus::Success)
+            });
+        }));
+
+        let err = result.expect_err("expected panic when crash list is unreadable");
+        let msg = err.downcast_ref::<String>().expect("String panic payload");
+        expect_that!(msg, contains_substring("failed to read the crash list"));
     }
 }
