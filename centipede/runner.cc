@@ -716,10 +716,10 @@ void GlobalRunnerState::OnTermination() {
       state->run_time_flags.shmem_size_mb != 0) {
     // TODO(xinhaoyuan): do we know our exit status?
     SanCovRuntimePostProcessCoverage(/*reject_input=*/false);
-    SharedMemoryBlobSequence outputs_blobseq(
+    auto outputs_blobseq = OpenSharedMemoryBlobSequence(
         state->arg2, state->run_time_flags.shmem_size_mb << 20);
-    StartSendingOutputsToEngine(outputs_blobseq);
-    FinishSendingOutputsToEngine(outputs_blobseq);
+    StartSendingOutputsToEngine(*outputs_blobseq);
+    FinishSendingOutputsToEngine(*outputs_blobseq);
   }
   {
     LockGuard lock(state->execution_result_override_mu);
@@ -783,9 +783,9 @@ void NotifyControllerAndExitIfNoCustomMutator(RunnerCallbacks& callbacks) {
                 "no custom mutator, and no outputs blobseq specified to notify "
                 "the engine - built-in mutator fallback requires running as an "
                 "engine worker");
-    SharedMemoryBlobSequence outputs_blobseq(
+    auto outputs_blobseq = OpenSharedMemoryBlobSequence(
         state->arg2, state->run_time_flags.shmem_size_mb << 20);
-    RunnerCheck(MutationResult::WriteHasCustomMutator(false, outputs_blobseq),
+    RunnerCheck(MutationResult::WriteHasCustomMutator(false, *outputs_blobseq),
                 "Failed to write the indicator for no custom mutator");
     std::_Exit(0);
   }

@@ -95,10 +95,14 @@ void WorkerLog(const T& first, const Rest&... rest) {
 
 void WorkerEmitError(std::string_view message);
 
+[[noreturn]] inline void WorkerFail(std::string_view error) {
+  WorkerEmitError(error);
+  std::_Exit(1);
+}
+
 inline void WorkerCheck(bool condition, std::string_view error) {
   if (!condition) {
-    WorkerEmitError(error);
-    std::_Exit(1);
+    WorkerFail(error);
   }
 }
 const char* absl_nullable GetWorkerFlagsEnv() {
@@ -315,8 +319,10 @@ BlobSequence* GetInputsBlobSequence() {
     }
     const char* input_path =
         GetWorkerFlags().GetStringFlag(kWorkerInputsBlobSequencePathFlagHeader);
-    WorkerCheck(input_path != nullptr, "inputs blob sequence is missing");
-    return new SharedMemoryBlobSequence(input_path, shmem_size);
+    if (input_path == nullptr) {
+      WorkerFail("inputs blob sequence is missing");
+    }
+    return OpenSharedMemoryBlobSequence(input_path, shmem_size).release();
   }();
   return result;
 }
@@ -329,8 +335,10 @@ BlobSequence* GetOutputsBlobSequence() {
     }
     const char* output_path = GetWorkerFlags().GetStringFlag(
         kWorkerOutputsBlobSequencePathFlagHeader);
-    WorkerCheck(output_path != nullptr, "outputs blob sequence is missing");
-    return new SharedMemoryBlobSequence(output_path, shmem_size);
+    if (output_path == nullptr) {
+      WorkerFail("outputs blob sequence is missing");
+    }
+    return OpenSharedMemoryBlobSequence(output_path, shmem_size).release();
   }();
   return result;
 }
@@ -400,8 +408,9 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void WorkerDoGetBinaryId(
   if (GetWorkerState().saved_binary_id.exchange(true)) return;
   const char* binary_id_output_path =
       GetWorkerFlags().GetStringFlag(kWorkerBinaryIdOutputFlagHeader);
-  WorkerCheck(binary_id_output_path != nullptr,
-              "binary ID output path is not set");
+  if (binary_id_output_path == nullptr) {
+    WorkerFail("binary ID output path is not set");
+  }
   std::vector<uint8_t> binary_id;
   const auto sink = GetBytesSinkTo(binary_id);
   manager.GetBinaryId(manager.ctx, &sink);
@@ -413,8 +422,9 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void WorkerDoGetBinaryId(
 void WorkerDoListCurrentTest(std::string_view test_name) {
   const char* test_listing_output_path =
       GetWorkerFlags().GetStringFlag(kWorkerTestListingOutputFlagHeader);
-  WorkerCheck(test_listing_output_path != nullptr,
-              "binary ID output path is not set");
+  if (test_listing_output_path == nullptr) {
+    WorkerFail("test listing output path is not set");
+  }
   TrySetFileContents(test_listing_output_path,
                      /*append=*/true, test_name, "\n");
 }
@@ -1026,7 +1036,6 @@ __attribute__((constructor(200))) void WorkerInitEarly() {
 
 namespace {
 
-using ::fuzztest::internal::GetWorkerFlags;
 using ::fuzztest::internal::GetWorkerFlagsEnv;
 using ::fuzztest::internal::WorkerCheck;
 using ::fuzztest::internal::WorkerInitEarly;
