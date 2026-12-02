@@ -177,11 +177,16 @@ TEST(OnFailureTest, Output) {
 
 Elapsed time: 1.979us
 Total runs: 1
-Edges covered: 2
+)"
+#ifndef FUZZTEST_USE_CENTIPEDE
+                                       // The legacy engine reports more stats.
+                                       R"(Edges covered: 2
 Total edges: 3
 Corpus size: 4
 Max stack used: 5
-
+)"
+#endif
+                                       R"(
 =================================================================
 === BUG FOUND!
 
