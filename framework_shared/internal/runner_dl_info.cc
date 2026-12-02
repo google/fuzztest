@@ -43,13 +43,6 @@ namespace {
 
 constexpr bool kDlDebug = false;  // we may want to make it a runtime flag.
 
-bool StringEndsWithSuffix(const char* absl_nonnull string,
-                          const char* absl_nonnull suffix) {
-  const char* pos = std::strstr(string, suffix);
-  if (pos == nullptr) return false;
-  return pos == string + std::strlen(string) - std::strlen(suffix);
-}
-
 }  // namespace
 
 #ifdef __APPLE__
@@ -153,16 +146,12 @@ DlInfo GetDlInfoFromImage(
 
 }  // namespace
 
-DlInfo GetDlInfo(const char* absl_nullable dl_path_suffix) {
+DlInfo GetDlInfo() {
   if constexpr (kDlDebug) {
-    fprintf(stderr, "GetDlInfo for path suffix %s\n",
-            dl_path_suffix ? dl_path_suffix : "(null)");
+    fprintf(stderr, "GetDlInfo for main binary\n");
   }
-  return GetDlInfoFromImage(
-      [dl_path_suffix](const mach_header* unused_header, const char* name) {
-        return dl_path_suffix == nullptr ||
-               StringEndsWithSuffix(name, dl_path_suffix);
-      });
+  return GetDlInfoFromImage([](const mach_header* unused_header,
+                               const char* unused_name) { return true; });
 }
 
 DlInfo GetDlInfo(uintptr_t pc) {
@@ -190,15 +179,11 @@ namespace {
 
 // Struct to pass to dl_iterate_phdr's callback.
 struct DlCallbackParam {
-  // Full path to the instrumented library or nullptr for the main binary.
-  const char *dl_path_suffix;
   // PC to look for in a DL.
   uintptr_t pc;
   // DlInfo to set on success.
   DlInfo &result;
 };
-
-int g_some_global;  // Used in DlIteratePhdrCallback.
 
 // Returns the size of the DL represented by `info`.
 size_t DlSize(struct dl_phdr_info *absl_nonnull info) {
@@ -232,26 +217,13 @@ size_t DlSize(struct dl_phdr_info *absl_nonnull info) {
 }
 
 // See man dl_iterate_phdr.
-// `param_voidptr` is cast to a `DlCallbackParam *param`.
-// Looks for the dynamic library who's dlpi_name ends with
-// `param->dl_path_suffix` or for the main binary if `param->dl_path_suffix ==
-// nullptr`. The code assumes that the main binary is the first one to be
-// iterated on. If the desired library is found, sets result.start_address and
-// result.size, otherwise leaves result unchanged.
+// `param_voidptr` is cast to a `DlInfo *result`.
+// Populates `result` from the first iterated entry (the main binary) and stops
+// iteration.
 int DlIteratePhdrCallback(struct dl_phdr_info *absl_nonnull info, size_t size,
                           void *absl_nonnull param_voidptr) {
-  const DlCallbackParam *param = static_cast<DlCallbackParam *>(param_voidptr);
-  DlInfo &result = param->result;
+  DlInfo& result = *static_cast<DlInfo*>(param_voidptr);
   SANCOV_CHECK(!result.IsSet(), "result is already set");
-  // Skip uninteresting info.
-  if (param->dl_path_suffix != nullptr &&
-      !StringEndsWithSuffix(info->dlpi_name, param->dl_path_suffix)) {
-    return 0;  // 0 indicates we want to see the other entries.
-  }
-
-  const auto some_code_address =
-      reinterpret_cast<uintptr_t>(DlIteratePhdrCallback);
-  const auto some_global_address = reinterpret_cast<uintptr_t>(&g_some_global);
 
   result.start_address = info->dlpi_addr;
   result.size = DlSize(info);
@@ -263,28 +235,14 @@ int DlIteratePhdrCallback(struct dl_phdr_info *absl_nonnull info, size_t size,
   if constexpr (kDlDebug) {
     fprintf(stderr,
             "%s: name: %s addr: %" PRIx64 " size: %" PRIu64
-            " addr+size: %" PRIx64 " code: %" PRIx64 " global: %" PRIx64 "\n",
+            " addr+size: %" PRIx64 "\n",
             __func__, info->dlpi_name, info->dlpi_addr, result.size,
-            info->dlpi_addr + result.size, some_code_address,
-            some_global_address);
+            info->dlpi_addr + result.size);
   }
 
   SANCOV_CHECK(result.size != 0,
                "DlIteratePhdrCallback failed to compute result.size");
-  if (param->dl_path_suffix == nullptr) {
-    // When the main binary is coverage-instrumented, we currently only support
-    // statically linking this runner. Which means, that the runner itself
-    // is part of the main binary, and we can do additional checks, which we
-    // can't do if the runner is a separate library.
-    SANCOV_CHECK(
-        result.InBounds(some_code_address),
-        "DlIteratePhdrCallback: a sample code address is not in bounds "
-        "of main executable");
-    SANCOV_CHECK(result.InBounds(some_global_address),
-                 "DlIteratePhdrCallback: a sample global address is not in "
-                 "bounds of main executable");
-  }
-  return result.IsSet();  // return 1 if we found what we were looking for.
+  return result.IsSet();  // return 1 to stop iterating after the main binary.
 }
 
 // See man dl_iterate_phdr.
@@ -314,18 +272,17 @@ int DlIteratePhdrPCCallback(struct dl_phdr_info *absl_nonnull info,
 
 }  // namespace
 
-DlInfo GetDlInfo(const char *absl_nullable dl_path_suffix) {
+DlInfo GetDlInfo() {
   DlInfo result;
   result.Clear();
-  DlCallbackParam callback_param = {dl_path_suffix, /*pc=*/0, result};
-  dl_iterate_phdr(DlIteratePhdrCallback, &callback_param);
+  dl_iterate_phdr(DlIteratePhdrCallback, &result);
   return result;
 }
 
 DlInfo GetDlInfo(uintptr_t pc) {
   DlInfo result;
   result.Clear();
-  DlCallbackParam callback_param = {/*dl_path_suffix=*/nullptr, pc, result};
+  DlCallbackParam callback_param = {pc, result};
   dl_iterate_phdr(DlIteratePhdrPCCallback, &callback_param);
   return result;
 }

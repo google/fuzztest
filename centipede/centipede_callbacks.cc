@@ -358,10 +358,6 @@ std::string CentipedeCallbacks::ConstructRunnerFlags(
     if (env_.use_auto_dictionary) flags.emplace_back("use_auto_dictionary");
     if (env_.use_dataflow_features) flags.emplace_back("use_dataflow_features");
   }
-  if (!env_.runner_dl_path_suffix.empty()) {
-    flags.emplace_back(absl::StrCat(
-        "dl_path_suffix=", EscapeEngineFlag(env_.runner_dl_path_suffix)));
-  }
   if (!env_.pcs_file_path.empty())
     flags.emplace_back(
         absl::StrCat("pcs_file_path=", EscapeEngineFlag(env_.pcs_file_path)));
@@ -659,10 +655,6 @@ bool CentipedeCallbacks::GetSeedsViaExternalBinary(
                    EscapeEngineFlag(env_.test_name),
                    ":arg1=", EscapeEngineFlag(output_dir.string()),
                    ":min_seeds=", env_.min_seed_inputs, ":");
-  if (!env_.runner_dl_path_suffix.empty()) {
-    absl::StrAppend(&centipede_runner_flags, "dl_path_suffix=",
-                    EscapeEngineFlag(env_.runner_dl_path_suffix), ":");
-  }
   Command::Options cmd_options;
   cmd_options.env_diff = env_.env_diff_for_binaries;
   cmd_options.env_diff.push_back(std::move(centipede_runner_flags));
@@ -725,10 +717,6 @@ bool CentipedeCallbacks::GetSerializedTargetConfigViaExternalBinary(
   std::string centipede_runner_flags =
       absl::StrCat("CENTIPEDE_RUNNER_FLAGS=:dump_configuration:arg1=",
                    EscapeEngineFlag(config_file_path.string()), ":");
-  if (!env_.runner_dl_path_suffix.empty()) {
-    absl::StrAppend(&centipede_runner_flags, "dl_path_suffix=",
-                    EscapeEngineFlag(env_.runner_dl_path_suffix), ":");
-  }
   Command::Options cmd_options;
   cmd_options.env_diff = env_.env_diff_for_binaries;
   cmd_options.env_diff.push_back(std::move(centipede_runner_flags));

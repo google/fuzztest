@@ -176,6 +176,25 @@ DsoTable SanCovObjectArray::CreateDsoTable() const {
   return result;
 }
 
+DlInfo SanCovObjectArray::ResolveMainObjectDlInfo(
+    const DlInfo& main_executable) const {
+  if (main_executable.IsSet()) {
+    for (size_t i = 0; i < size(); ++i) {
+      const SanCovObject& object = objects_[i];
+      if (object.dl_info.IsSet() &&
+          object.dl_info.start_address == main_executable.start_address &&
+          object.dl_info.size == main_executable.size) {
+        return object.dl_info;
+      }
+    }
+  }
+  for (size_t i = 0; i < size(); ++i) {
+    const SanCovObject& object = objects_[i];
+    if (object.dl_info.IsSet()) return object.dl_info;
+  }
+  return main_executable;
+}
+
 void SanCovObjectArray::ClearInlineCounters() {
   for (size_t i = 0; i < size(); ++i) {
     const auto &object = objects_[i];

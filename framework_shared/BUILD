@@ -88,10 +88,9 @@ cc_library(
     ],
     copts = SANCOV_RUNTIME_COPTS,
     linkopts = SANCOV_RUNTIME_LINKOPTS,
-    # Must be linked statically into the main executable: runner_dl_info checks
-    # that sancov_runtime's code/globals reside within the main executable, and
-    # the strong function interceptors must override weak aliases in statically
-    # linked sanitizer runtimes.
+    # Must be linked statically into the target binary so the strong function
+    # interceptors override weak aliases in statically linked sanitizer
+    # runtimes.
     linkstatic = True,
     deps = SANCOV_RUNTIME_DEPS,
     alwayslink = True,

@@ -243,9 +243,7 @@ static void MaybePopulateReversePcTable() {
 }
 
 // Dumps the pc table to `output_path`.
-// Requires that state.main_object is already computed.
 static void DumpPcTable(const char *absl_nonnull output_path) {
-  SANCOV_CHECK(sancov_state->main_object.IsSet(), "main_object is not set");
   FILE *output_file = fopen(output_path, "w");
   SANCOV_CHECK(output_file != nullptr, "can't open output file");
   std::vector<PCInfo> pcs = sancov_state->sancov_objects.CreatePCTable();
@@ -259,9 +257,7 @@ static void DumpPcTable(const char *absl_nonnull output_path) {
 }
 
 // Dumps the control-flow table to `output_path`.
-// Requires that state.main_object is already computed.
 static void DumpCfTable(const char *absl_nonnull output_path) {
-  SANCOV_CHECK(sancov_state->main_object.IsSet(), "main_object is not set");
   FILE *output_file = fopen(output_path, "w");
   SANCOV_CHECK(output_file != nullptr, "can't open output file");
   std::vector<uintptr_t> data = sancov_state->sancov_objects.CreateCfTable();
@@ -290,8 +286,7 @@ static void DumpDsoTable(const char *absl_nonnull output_path) {
 SancovState::SancovState(const char* absl_nullable sancov_flags)
     : flag_helper(sancov_flags) {
   tls.OnThreadStart();
-  // Compute main_object.
-  main_object = GetDlInfo(flag_helper.GetStringFlag("dl_path_suffix="));
+  main_object = sancov_objects.ResolveMainObjectDlInfo(GetDlInfo());
   if (!main_object.IsSet()) {
     fprintf(
         stderr,
