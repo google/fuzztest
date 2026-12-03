@@ -21,6 +21,10 @@
 //! One adapter is alive at a time in a process: `ConstructAdapter` reports an error instead of
 //! constructing a second one.
 //!
+//! The inputs of an adapter live in a [`safer_cffi::OpaqueTracker`]. The engine gets a
+//! generational handle for each of them, and a handle that refers to no live input is reported
+//! to the engine instead of being used.
+//!
 //! # Engine contract
 //!
 //! The callbacks are `unsafe` to call, because they rely on how the engine calls them.
@@ -37,10 +41,6 @@
 //!    adapter callback receives the `ctx` of the `FuzzTestAdapter` that holds it, after
 //!    `ConstructAdapter` filled that table in. Once the engine has called `FreeCtx`, it calls
 //!    nothing else with that `ctx`.
-//! 4. An input handle that the engine passes was emitted through an input sink by the adapter that
-//!    receives it, and the engine has not passed it to `FreeInput` yet. The engine passes every
-//!    emitted handle to `FreeInput` at most once, before it calls `FreeCtx`, and does not use it
-//!    after `FreeInput` or `FreeCtx`.
 
 use crate::diagnostics;
 use crate::diagnostics::DiagnosticSink;
@@ -61,6 +61,12 @@ use crate::engine_ffi::FuzzTestInputHandle;
 use crate::engine_ffi::FuzzTestInputSink;
 use crate::Adapter;
 use crate::AdapterManager;
+use safer_cffi::Handle;
+use safer_cffi::OpaqueTracker;
+// Newer `safer_cffi` (0.3.0) provides these as inherent methods on `OpaqueTracker` and
+// deprecates `Tracker`, while `Cargo.toml` still pins 0.2.0 where the trait is required.
+#[allow(unused_imports, deprecated)]
+use safer_cffi::Tracker;
 use std::ffi::c_int;
 use std::mem::MaybeUninit;
 use std::ptr;
@@ -68,9 +74,31 @@ use std::ptr;
 /// What the `ctx` of a `FuzzTestAdapter` points to.
 struct AdapterState<A: Adapter> {
     adapter: A,
+    /// The inputs that the adapter emitted and that the engine has not freed yet.
+    ///
+    /// The tracker lends an input to one borrower at a time. Each callback borrows at most one
+    /// input, and rules 1 and 2 imply that no other callback runs meanwhile; if the engine
+    /// broke them, the tracker would return an error.
+    ///
+    /// A callback that takes two handles must compare them before it borrows both: the engine
+    /// may pass the same input twice, as `engine_abi.h` allows for the `origin` and `other` of
+    /// `CrossOver`, and a second borrow of the same input fails.
+    inputs: OpaqueTracker<A::Input>,
     // Safety invariant: a copy of the diagnostic sink that `construct_adapter` received when
     // it created this state.
     diagnostics: DiagnosticSink,
+}
+
+/// Converts a handle that crosses the ABI as an integer into a handle of the tracker.
+fn tracker_handle<T>(handle: FuzzTestInputHandle) -> Handle<T> {
+    // `Handle` converts from a pointer only. This one is the integer in another type: it has no
+    // provenance and nothing dereferences it.
+    Handle::from(ptr::without_provenance_mut::<T>(handle.0))
+}
+
+/// Converts a handle of the tracker into the integer that crosses the ABI.
+fn abi_handle<T>(handle: Handle<T>) -> FuzzTestInputHandle {
+    FuzzTestInputHandle(handle.into_opaque_ptr().addr())
 }
 
 impl<A: Adapter> AdapterState<A> {
@@ -100,7 +128,12 @@ impl<A: Adapter> AdapterState<A> {
         // this function's contract that does not happen before `f` returns, and the witness
         // does not outlive `f`.
         let errors = unsafe { state.diagnostics.assume_live() };
-        f(&Live { adapter: &state.adapter, diagnostics: &state.diagnostics, errors });
+        f(&Live {
+            adapter: &state.adapter,
+            inputs: &state.inputs,
+            diagnostics: &state.diagnostics,
+            errors,
+        });
     }
 }
 
@@ -108,6 +141,8 @@ impl<A: Adapter> AdapterState<A> {
 /// free it while this value exists. Only `AdapterState::with_live` creates one.
 struct Live<'call, A: Adapter> {
     adapter: &'call A,
+    /// The inputs of the adapter, see `AdapterState::inputs`.
+    inputs: &'call OpaqueTracker<A::Input>,
     /// The diagnostic sink of the adapter, for `diagnostics::execute_scope`.
     diagnostics: &'call DiagnosticSink,
     /// The witness that errors can be reported to that sink.
@@ -120,44 +155,44 @@ impl<A: Adapter> Live<'_, A> {
         self.errors.emit_error(message);
     }
 
+    /// Runs `f` with the input that `handle` refers to.
+    ///
+    /// Reports an error to the engine and returns `None` if `handle` refers to no input.
+    fn with_input<R>(
+        &self,
+        callback: &str,
+        handle: FuzzTestInputHandle,
+        f: impl FnOnce(&A::Input) -> R,
+    ) -> Option<R> {
+        match self.inputs.borrow_mut(tracker_handle::<A::Input>(handle)) {
+            // The tracker gets the input back when `input` is dropped, after `f` returns.
+            Ok(input) => Some(f(&input)),
+            Err(e) => {
+                self.emit_error(&format!("{callback}: invalid input handle: {e}"));
+                None
+            }
+        }
+    }
+
     /// Hands `input` over to the engine through `sink`, or reports why the adapter has none.
-    ///
-    /// # Safety-usable invariant
-    ///
-    /// Any non-zero handle emitted to `sink` is `Box::into_raw(Box<A::Input>).expose_provenance()`
-    /// allocated on the current thread.
     fn emit_input(
         &self,
         failure: &str,
         input: Result<A::Input, A::Error>,
         sink: &FuzzTestInputSink,
     ) {
-        match input {
-            Ok(input) => {
-                // The handle is the address of the input. The engine owns the input from here
-                // on, and `free_input` takes it back.
-                let input = Box::into_raw(Box::new(input));
-                sink.emit(FuzzTestInputHandle(input.expose_provenance()));
+        let input = match input {
+            Ok(input) => input,
+            Err(e) => {
+                self.emit_error(&format!("{failure}: {e:?}"));
+                return;
             }
-            Err(e) => self.emit_error(&format!("{failure}: {e:?}")),
+        };
+        match self.inputs.register(Box::new(input)) {
+            Ok(handle) => sink.emit(abi_handle(handle)),
+            // The tracker is full.
+            Err(e) => self.emit_error(&format!("{failure}: {e}")),
         }
-    }
-
-    /// Returns the input that `handle` refers to, for as long as this adapter is lent.
-    ///
-    /// # Safety
-    ///
-    /// `handle` must have been emitted by `emit_input` for an adapter of type `A`. `free_input`
-    /// must not have been called with it, and must not be called with it while the returned
-    /// reference exists. The caller must be on the thread that emitted it: an input need not be
-    /// `Send` or `Sync`.
-    unsafe fn input(&self, handle: FuzzTestInputHandle) -> &A::Input {
-        // SAFETY: by this function's contract `handle` is the address of the `Box<A::Input>`
-        // that `emit_input` leaked, so it is aligned, it is not null, and it points to an
-        // initialized input. Only `free_input` accesses that input other than through a shared
-        // reference, and it does not run while the returned reference exists. The input stays
-        // on the thread that created it.
-        unsafe { &*ptr::with_exposed_provenance::<A::Input>(handle.0) }
     }
 }
 
@@ -293,7 +328,11 @@ unsafe extern "C" fn construct_adapter<M: AdapterManager>(
         }
         // `diagnostics` is the copy of the sink of this call, as the invariant of the field
         // requires.
-        let state = Box::new(AdapterState { adapter: manager.construct_adapter(), diagnostics });
+        let state = Box::new(AdapterState {
+            adapter: manager.construct_adapter(),
+            inputs: OpaqueTracker::new(),
+            diagnostics,
+        });
         // TODO(b/587358247): Implement missing callbacks on `RustFuzzTestAdapter`.
         adapter_out.write(FuzzTestAdapter {
             // The engine owns the state from here on, and `free_ctx` takes it back.
@@ -374,12 +413,12 @@ unsafe extern "C" fn mutate<A: Adapter>(
         return;
     };
     let body = |state: &Live<'_, A>| {
-        // SAFETY: only `construct_adapter` installs `mutate`, together with the callbacks that
-        // emit the inputs of the same adapter type `A`. By rule 4 this adapter emitted `origin`
-        // and the engine has not freed it. By rule 1 it does not call `free_input` before
-        // `mutate` returns, and this is the thread that emitted the input.
-        let origin = unsafe { state.input(origin) };
-        state.emit_input("Failed to mutate", state.adapter.mutate(origin, shrink != 0), sink);
+        let mutant =
+            state.with_input("Mutate", origin, |origin| state.adapter.mutate(origin, shrink != 0));
+        let Some(mutant) = mutant else {
+            return;
+        };
+        state.emit_input("Failed to mutate", mutant, sink);
     };
     // SAFETY: see `set_up_coverage_domains`.
     unsafe { AdapterState::<A>::with_live(ctx, body) };
@@ -402,13 +441,15 @@ unsafe extern "C" fn execute<A: Adapter>(
         return;
     };
     let body = |state: &Live<'_, A>| {
-        // SAFETY: see `mutate`.
-        let input = unsafe { state.input(input) };
-        let run = |cx: &ExecuteContext<'_>| state.adapter.execute(cx, input, sink);
-        // SAFETY: by the invariant of the field, `state.diagnostics` is a copy of the diagnostic
-        // sink that `construct_adapter` received for this adapter. By the contract of `execute`
-        // that sink accepts findings until `execute` returns.
-        unsafe { diagnostics::execute_scope(state.diagnostics, run) };
+        // The input stays borrowed from the tracker while the adapter executes it and emits
+        // feedback. By rule 2 the sinks do not call back, so nothing asks for it meanwhile.
+        state.with_input("Execute", input, |input| {
+            let run = |cx: &ExecuteContext<'_>| state.adapter.execute(cx, input, sink);
+            // SAFETY: by the invariant of the field, `state.diagnostics` is a copy of the
+            // diagnostic sink that `construct_adapter` received for this adapter. By the
+            // contract of `execute` that sink accepts findings until `execute` returns.
+            unsafe { diagnostics::execute_scope(state.diagnostics, run) };
+        });
     };
     // SAFETY: see `set_up_coverage_domains`.
     unsafe { AdapterState::<A>::with_live(ctx, body) };
@@ -428,11 +469,14 @@ unsafe extern "C" fn serialize_input_content<A: Adapter>(
         return;
     };
     let body = |state: &Live<'_, A>| {
-        // SAFETY: see `mutate`.
-        let input = unsafe { state.input(input) };
-        match state.adapter.serialize_input(input) {
-            Ok(content) => sink.emit(&content),
-            Err(e) => state.emit_error(&format!("Failed to serialize input: {e:?}")),
+        let content = state.with_input("SerializeInputContent", input, |input| {
+            state.adapter.serialize_input(input)
+        });
+        match content {
+            Some(Ok(content)) => sink.emit(&content),
+            Some(Err(e)) => state.emit_error(&format!("Failed to serialize input: {e:?}")),
+            // `with_input` reported the handle.
+            None => {}
         }
     };
     // SAFETY: see `set_up_coverage_domains`.
@@ -466,19 +510,19 @@ unsafe extern "C" fn deserialize_input_content<A: Adapter>(
 ///
 /// See the [engine contract](self#engine-contract).
 unsafe extern "C" fn free_input<A: Adapter>(
-    _ctx: *mut FuzzTestAdapterCtx,
+    ctx: *mut FuzzTestAdapterCtx,
     input: FuzzTestInputHandle,
 ) {
-    // `emit_input` never hands out 0.
-    if input.0 == 0 {
-        return;
-    }
-    // SAFETY: only `construct_adapter` installs this function, together with the callbacks that
-    // emit the inputs of the same adapter type `A`. By rule 4 `input` is the address of a
-    // `Box<A::Input>` that `emit_input` leaked, and `FreeInput` is called at most once per handle,
-    // so the box is taken back at most once (any handle not freed before `FreeCtx` is safely
-    // leaked). By rule 1 no callback is using the input, and this is the thread that emitted it.
-    drop(unsafe { Box::from_raw(ptr::with_exposed_provenance_mut::<A::Input>(input.0)) });
+    let body = |state: &Live<'_, A>| {
+        match state.inputs.reclaim(tracker_handle::<A::Input>(input)) {
+            // Dropped here, outside of the tracker: the destructor of an input is code of the
+            // adapter.
+            Ok(freed) => drop(freed),
+            Err(e) => state.emit_error(&format!("FreeInput: invalid input handle: {e}")),
+        }
+    };
+    // SAFETY: see `set_up_coverage_domains`.
+    unsafe { AdapterState::<A>::with_live(ctx, body) };
 }
 
 /// `FuzzTestAdapter::FreeCtx`.
@@ -1036,6 +1080,17 @@ mod tests {
         Ok(())
     }
 
+    fn expect_invalid_handle_error(received: Received, callback: &str) {
+        expect_that!(received.errors, len(eq(1)));
+        if let Some(error) = received.errors.first() {
+            expect_true!(
+                error.starts_with(&format!("{callback}: invalid input handle:")),
+                "unexpected error message: {error}"
+            );
+        }
+        expect_eq!(Received { errors: Vec::new(), ..received }, Received::default());
+    }
+
     #[gtest]
     fn random_seed_input_error_is_reported() {
         let engine = FakeEngine::start();
@@ -1047,6 +1102,38 @@ mod tests {
             result,
             received_error("Failed to initialize random seed: \"Intentional seed failure\"")
         );
+    }
+
+    #[gtest]
+    fn a_freed_input_is_reported_instead_of_used() -> Result<()> {
+        let engine = FakeEngine::start();
+        let input = only_input(&engine.random_seed_input())?;
+
+        expect_eq!(engine.free_input(input), Received::default());
+        // Reuse the freed slot so the test verifies generational rejection, not just an empty slot.
+        let replacement = only_input(&engine.deserialize(b"replacement"))?;
+
+        expect_invalid_handle_error(engine.mutate(input, false), "Mutate");
+        expect_invalid_handle_error(engine.execute(input), "Execute");
+        expect_invalid_handle_error(engine.serialize(input), "SerializeInputContent");
+        expect_invalid_handle_error(engine.free_input(input), "FreeInput");
+        expect_eq!(engine.serialize(replacement), received_bytes(b"replacement"));
+        Ok(())
+    }
+
+    #[gtest]
+    fn a_handle_that_was_never_issued_is_reported_instead_of_used() -> Result<()> {
+        let engine = FakeEngine::start();
+        // An input is alive, so that the tracker is not empty.
+        let _seed = only_input(&engine.random_seed_input())?;
+
+        for made_up in [FuzzTestInputHandle(0), FuzzTestInputHandle(usize::MAX)] {
+            expect_invalid_handle_error(engine.mutate(made_up, false), "Mutate");
+            expect_invalid_handle_error(engine.execute(made_up), "Execute");
+            expect_invalid_handle_error(engine.serialize(made_up), "SerializeInputContent");
+            expect_invalid_handle_error(engine.free_input(made_up), "FreeInput");
+        }
+        Ok(())
     }
 
     #[gtest]

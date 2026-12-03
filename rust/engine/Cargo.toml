@@ -22,6 +22,7 @@ build = "build.rs"
 testing = []
 
 [dependencies]
+safer_cffi.workspace = true
 spin.workspace = true
 
 [dev-dependencies]
