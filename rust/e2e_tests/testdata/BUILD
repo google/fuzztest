@@ -117,3 +117,21 @@ rust_test(
         "@crate_index//:rand",  # v0_10
     ],
 )
+
+rust_test(
+    name = "fuzz_tests_with_plain_tests",
+    srcs = ["fuzz_tests_with_plain_tests.rs"],
+    edition = "2024",
+    tags = [
+        "manual",
+        "notap",
+    ],
+    deps = [
+        "@com_google_fuzztest//rust:fuzztest",
+        "@crate_index//:anyhow",  # v1
+        "@crate_index//:googletest",
+        "@crate_index//:inventory",  # v0_3
+        "@crate_index//:postcard",  # v1
+        "@crate_index//:rand",  # v0_10
+    ],
+)

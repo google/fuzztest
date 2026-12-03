@@ -107,6 +107,62 @@ fn test_ignored_fuzztest_runs_with_ignored_flag(fixture: &EnvVars) {
 }
 
 #[gtest]
+fn test_single_fuzztest_filter_isolates_target_in_gtest(fixture: &EnvVars) {
+    let target_binary_path = fixture.binary_path("fuzz_tests_with_plain_tests");
+
+    let output = Command::new(&target_binary_path)
+        .arg("__fuzztest_mod__bool_fuzz_test::bool_fuzz_test")
+        .env(
+            "TESTBRIDGE_TEST_ONLY",
+            "fuzz_tests_with_plain_tests::__fuzztest_mod__bool_fuzz_test::bool_fuzz_test",
+        )
+        .env("RUST_TEST_NOCAPTURE", "1")
+        .output()
+        .expect("Failed to execute test binary");
+
+    expect_true!(output.status.success(), "Single-target filter run failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    expect_that!(
+        stdout,
+        matchers::contains_substring("root::bool_fuzz_test property function ran...")
+    );
+    expect_that!(
+        stdout,
+        not(matchers::contains_substring("sub::bool_fuzz_test property function ran..."))
+    );
+    expect_that!(stdout, not(matchers::contains_substring("regular_gtest ran...")));
+    expect_that!(stdout, not(matchers::contains_substring("plain_test ran...")));
+}
+
+#[gtest]
+fn test_single_fuzztest_filter_isolates_nested_target_in_gtest(fixture: &EnvVars) {
+    let target_binary_path = fixture.binary_path("fuzz_tests_with_plain_tests");
+
+    let output = Command::new(&target_binary_path)
+        .arg("sub::__fuzztest_mod__bool_fuzz_test::bool_fuzz_test")
+        .env(
+            "TESTBRIDGE_TEST_ONLY",
+            "fuzz_tests_with_plain_tests::sub::__fuzztest_mod__bool_fuzz_test::bool_fuzz_test",
+        )
+        .env("RUST_TEST_NOCAPTURE", "1")
+        .output()
+        .expect("Failed to execute test binary");
+
+    expect_true!(output.status.success(), "Single-target nested filter run failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    expect_that!(
+        stdout,
+        matchers::contains_substring("sub::bool_fuzz_test property function ran...")
+    );
+    expect_that!(
+        stdout,
+        not(matchers::contains_substring("root::bool_fuzz_test property function ran..."))
+    );
+    expect_that!(stdout, not(matchers::contains_substring("regular_gtest ran...")));
+    expect_that!(stdout, not(matchers::contains_substring("plain_test ran...")));
+}
+
+#[gtest]
 fn test_panicking_fuzztest_prints_finding_report_in_smoke_test(fixture: &EnvVars) {
     let target_binary_path = fixture.binary_path("fuzztest_main");
 
