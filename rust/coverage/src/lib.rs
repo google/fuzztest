@@ -25,5 +25,6 @@
 mod coverage;
 
 pub use coverage::{
-    emit_coverage_features, post_process_coverage, prepare_coverage, set_up_coverage_domains,
+    ClearScope, ExecutionGuard, begin_execution, emit_coverage_features, prepare_coverage,
+    set_up_coverage_domains,
 };
