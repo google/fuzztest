@@ -76,11 +76,38 @@ void SanCovRuntimeSetCurrentThreadIgnored(bool ignored);
 // `full_clear==true` will clear all accumulated coverage data.
 //
 // REQUIRES: Must not be called concurrently from multiple threads, nor
-// concurrently with `SanCovRuntimeGetCoverage`,
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeGetCoverage`,
 // `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
 // (accesses unsynchronized process-wide coverage state: counters, bitsets,
 // and TLS).
 void SanCovRuntimeClearCoverage(bool full_clear);
+
+// Clears coverage data accumulated so far (always clearing thread-local data,
+// and all accumulated coverage data if `full_clear` is true) and enables SanCov
+// feedback tracing on the current thread.
+//
+// REQUIRES: Must not be called concurrently from multiple threads, nor
+// concurrently with `SanCovRuntimeClearCoverage`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeGetCoverage`,
+// `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
+// (accesses unsynchronized process-wide coverage state: counters, bitsets,
+// and TLS).
+void SanCovRuntimeBeginExecution(bool full_clear);
+
+// Disables SanCov feedback tracing on the current thread and post-processes
+// all coverage data, saving it internally for later emission or retrieval.
+//
+// If `reject_input` is true, no coverage is saved (collected counters and
+// bitsets are still cleared).
+//
+// REQUIRES: Must not be called concurrently from multiple threads, nor
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeClearCoverage`, `SanCovRuntimeGetCoverage`,
+// `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
+// (accesses unsynchronized process-wide coverage state: `g_features` and
+// counters).
+void SanCovRuntimeEndExecution(bool reject_input);
 
 // Post-processes all coverage data, putting it all into an array of features,
 // and returning a ptr and the length of this array.
@@ -93,7 +120,8 @@ void SanCovRuntimeClearCoverage(bool full_clear);
 // If `reject_input==true`, then it will simply empty the feature array.
 //
 // REQUIRES: Must not be called concurrently from multiple threads, nor
-// concurrently with `SanCovRuntimeClearCoverage`,
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
 // `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
 // (accesses unsynchronized process-wide coverage state: `g_features` and
 // counters).
@@ -119,9 +147,10 @@ void SanCovRuntimeConvertToEngineFeatures(uint64_t* features,
                                           size_t num_features);
 
 // Returns the serialized CMP metadata gathered by the most recent
-// `SanCovRuntimePostProcessCoverage` call, as packed entries of the form
-// `[size: uint8_t][value0: size bytes][value1: size bytes]...`. The returned
-// view remains valid until the next `SanCovRuntimePostProcessCoverage` call.
+// `SanCovRuntimePostProcessCoverage` or `SanCovRuntimeEndExecution` call, as
+// packed entries of the form `[size: uint8_t][value0: size bytes][value1: size
+// bytes]...`. The returned view remains valid until the next
+// `SanCovRuntimePostProcessCoverage` or `SanCovRuntimeEndExecution` call.
 FuzzTestBytesView SanCovRuntimeGetCmpData(void);
 
 // Registers the SanCov coverage domains. Returns next available domain ID.
@@ -140,19 +169,21 @@ size_t SanCovRuntimeSetUpCoverageDomains(
 // If `reject_input==true`, no coverage would be saved.
 //
 // REQUIRES: Must not be called concurrently from multiple threads, nor
-// concurrently with `SanCovRuntimeClearCoverage`,
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
 // `SanCovRuntimeGetCoverage`, or `SanCovRuntimeEmitFeatures` (accesses
 // unsynchronized process-wide coverage state: `g_features` and counters).
 void SanCovRuntimePostProcessCoverage(bool reject_input);
 
 // Emits post-processed SanCov coverage features into the engine `sink`.
 //
-// Should be called at most once after `SanCovRuntimePostProcessCoverage` -
-// later calls will emit empty coverage.
+// Should be called at most once after `SanCovRuntimePostProcessCoverage` or
+// `SanCovRuntimeEndExecution` - later calls will emit empty coverage.
 //
 // REQUIRES: `sink` and `sink->EmitCoverageFeatures` are non-null.
 // REQUIRES: Must not be called concurrently from multiple threads, nor
-// concurrently with `SanCovRuntimeClearCoverage`,
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
 // `SanCovRuntimeGetCoverage`, or `SanCovRuntimePostProcessCoverage`, nor
 // reentrantly on the calling thread from within `sink->EmitCoverageFeatures`
 // (which would mutate unsynchronized `g_features` and invalidate the view
