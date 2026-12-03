@@ -84,6 +84,16 @@ void SanCovRuntimeClearCoverage(bool full_clear) {
   fuzztest::internal::PrepareSancov(full_clear);
 }
 
+void SanCovRuntimeBeginExecution(bool full_clear) {
+  SanCovRuntimeClearCoverage(full_clear);
+  SanCovRuntimeSetCurrentThreadTraced(/*traced=*/true);
+}
+
+void SanCovRuntimeEndExecution(bool reject_input) {
+  SanCovRuntimeSetCurrentThreadTraced(/*traced=*/false);
+  SanCovRuntimePostProcessCoverage(reject_input);
+}
+
 struct SanCovRuntimeRawFeatureParts SanCovRuntimeGetRawFeatures(void) {
   return {fuzztest::internal::sancov_state->g_features.data(),
           fuzztest::internal::sancov_state->g_features.size()};

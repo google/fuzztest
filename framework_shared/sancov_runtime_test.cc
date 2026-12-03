@@ -72,6 +72,21 @@ void StackLimitCallback2(size_t /*stack_usage*/, bool is_current_stack) {
   }
 }
 
+std::atomic<int> g_post_process_traced_check_calls{0};
+std::atomic<bool> g_traced_during_post_process{false};
+
+void RecordTracedDuringPostProcess(size_t /*stack_usage*/,
+                                   bool is_current_stack) {
+  if (!is_current_stack) {
+    g_post_process_traced_check_calls.fetch_add(1, std::memory_order_relaxed);
+    const bool was_traced = SanCovRuntimeSetCurrentThreadTraced(false);
+    if (was_traced) {
+      g_traced_during_post_process.store(true, std::memory_order_relaxed);
+      SanCovRuntimeSetCurrentThreadTraced(true);
+    }
+  }
+}
+
 __attribute__((noinline)) void TriggerStackDepthCallback(int depth) {
   volatile uint8_t frame_padding[256];
   frame_padding[0] = static_cast<uint8_t>(depth);
@@ -249,6 +264,86 @@ TEST(SanCovRuntimeTest, GetRawFeaturesAndGetCmpDataReflectPostProcess) {
 
   // Rejecting the input clears both raw features and CMP metadata.
   SanCovRuntimePostProcessCoverage(/*reject_input=*/true);
+  EXPECT_EQ(SanCovRuntimeGetRawFeatures().num_features, 0);
+  EXPECT_EQ(SanCovRuntimeGetCmpData().size, 0);
+}
+
+TEST(SanCovRuntimeTest, BeginAndEndExecutionManageTracingAndCoverage) {
+  ClearStackLimitCallbackOnExit clear_stack_limit_callback;
+  const bool old_traced = SanCovRuntimeSetCurrentThreadTraced(true);
+  RestoreTracedOnExit restore_traced(old_traced);
+
+  // Dirty both global CMP feature bitsets and TLS CMP traces prior to
+  // BeginExecution, then verify `full_clear=true` clears both.
+  SanCovRuntimeClearCoverage(/*full_clear=*/true);
+  __sanitizer_cov_trace_const_cmp2(0xaaaa, 0xbbbb);
+  SanCovRuntimeSetCurrentThreadTraced(false);
+
+  SanCovRuntimeBeginExecution(/*full_clear=*/true);
+  EXPECT_TRUE(SanCovRuntimeSetCurrentThreadTraced(true));
+  SanCovRuntimeEndExecution(/*reject_input=*/false);
+  EXPECT_FALSE(SanCovRuntimeSetCurrentThreadTraced(false));
+  EXPECT_EQ(SanCovRuntimeGetRawFeatures().num_features, 0);
+  EXPECT_EQ(SanCovRuntimeGetCmpData().size, 0);
+
+  // With `full_clear=false`, TLS CMP traces are cleared while pre-dirtied
+  // global feature bitsets are preserved.
+  SanCovRuntimeSetCurrentThreadTraced(true);
+  __sanitizer_cov_trace_const_cmp2(0xaaaa, 0xbbbb);
+  SanCovRuntimeSetCurrentThreadTraced(false);
+
+  SanCovRuntimeBeginExecution(/*full_clear=*/false);
+  SanCovRuntimeEndExecution(/*reject_input=*/false);
+  EXPECT_FALSE(SanCovRuntimeSetCurrentThreadTraced(false));
+  EXPECT_GT(SanCovRuntimeGetRawFeatures().num_features, 0);
+  EXPECT_EQ(SanCovRuntimeGetCmpData().size, 0);
+
+  // Callbacks executed between BeginExecution and EndExecution are captured,
+  // and tracing is already disabled while EndExecution post-processes coverage.
+  SanCovRuntimeBeginExecution(/*full_clear=*/true);
+  const uint16_t lhs = 0x1234;
+  const uint16_t rhs = 0x5678;
+  __sanitizer_cov_trace_const_cmp2(lhs, rhs);
+  g_post_process_traced_check_calls.store(0, std::memory_order_relaxed);
+  g_traced_during_post_process.store(false, std::memory_order_relaxed);
+  SanCovRuntimeSetStackLimitCallback(RecordTracedDuringPostProcess);
+  SanCovRuntimeEndExecution(/*reject_input=*/false);
+  SanCovRuntimeSetStackLimitCallback(nullptr);
+
+  EXPECT_GT(g_post_process_traced_check_calls.load(std::memory_order_relaxed),
+            0);
+  EXPECT_FALSE(g_traced_during_post_process.load(std::memory_order_relaxed));
+  EXPECT_FALSE(SanCovRuntimeSetCurrentThreadTraced(false));
+  EXPECT_GT(SanCovRuntimeGetRawFeatures().num_features, 0);
+  const FuzzTestBytesView cmp_data = SanCovRuntimeGetCmpData();
+  ASSERT_EQ(cmp_data.size, 1 + 2 * sizeof(uint16_t));
+  EXPECT_EQ(cmp_data.data[0], sizeof(uint16_t));
+  uint16_t decoded_lhs = 0;
+  uint16_t decoded_rhs = 0;
+  std::memcpy(&decoded_lhs, cmp_data.data + 1, sizeof(uint16_t));
+  std::memcpy(&decoded_rhs, cmp_data.data + 1 + sizeof(uint16_t),
+              sizeof(uint16_t));
+  EXPECT_EQ(decoded_lhs, lhs);
+  EXPECT_EQ(decoded_rhs, rhs);
+
+  // Callbacks after EndExecution must be suppressed while tracing stays off.
+  __sanitizer_cov_trace_const_cmp2(0x9999, 0x8888);
+  SanCovRuntimePostProcessCoverage(/*reject_input=*/false);
+  EXPECT_EQ(SanCovRuntimeGetRawFeatures().num_features, 0);
+  EXPECT_EQ(SanCovRuntimeGetCmpData().size, 0);
+
+  // Rejecting an execution disables tracing and discards collected coverage.
+  SanCovRuntimeBeginExecution(/*full_clear=*/false);
+  __sanitizer_cov_trace_const_cmp2(0x2222, 0x3333);
+  SanCovRuntimeEndExecution(/*reject_input=*/true);
+  EXPECT_FALSE(SanCovRuntimeSetCurrentThreadTraced(false));
+  EXPECT_EQ(SanCovRuntimeGetRawFeatures().num_features, 0);
+  EXPECT_EQ(SanCovRuntimeGetCmpData().size, 0);
+
+  // Rejecting an input must still clear collected bitsets so they do not leak
+  // into a subsequent `full_clear=false` execution.
+  SanCovRuntimeBeginExecution(/*full_clear=*/false);
+  SanCovRuntimeEndExecution(/*reject_input=*/false);
   EXPECT_EQ(SanCovRuntimeGetRawFeatures().num_features, 0);
   EXPECT_EQ(SanCovRuntimeGetCmpData().size, 0);
 }
