@@ -373,6 +373,7 @@ cc_test(
     deps = [
         "@abseil-cpp//absl/random",
         "@abseil-cpp//absl/random:bit_gen_ref",
+        "@abseil-cpp//absl/random:distributions",
         "@com_google_fuzztest//fuzztest:fuzzing_bit_gen",
         "@googletest//:gtest_main",
     ],

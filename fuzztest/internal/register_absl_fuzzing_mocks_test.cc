@@ -17,6 +17,7 @@
 
 #include "gtest/gtest.h"
 #include "absl/random/bit_gen_ref.h"
+#include "absl/random/gaussian_distribution.h"
 #include "absl/random/random.h"
 #include "./fuzztest/fuzzing_bit_gen.h"
 
@@ -85,16 +86,22 @@ TEST(FuzzingBitGenTest, GaussianDistributionUsesMock) {
   FuzzingBitGen bitgen(kDataStream, kControlStream, kSeedValue);
   absl::BitGenRef ref(bitgen);
 
-  EXPECT_DOUBLE_EQ(absl::Gaussian<double>(ref, 10.0, 1.0), 10.215901634330736);
-  EXPECT_DOUBLE_EQ(absl::Gaussian<double>(ref, 10.0, 1.0),
-                   9.3160235046777462);                     // lcg
+  FuzzingBitGen expected_data_gen(kDataStream, {}, kSeedValue);
+  EXPECT_DOUBLE_EQ(
+      absl::Gaussian<double>(ref, 10.0, 1.0),
+      absl::gaussian_distribution<double>(10.0, 1.0)(expected_data_gen));
+  FuzzingBitGen expected_lcg_gen({}, {}, kSeedValue);
+  EXPECT_DOUBLE_EQ(
+      absl::Gaussian<double>(ref, 10.0, 1.0),
+      absl::gaussian_distribution<double>(10.0, 1.0)(expected_lcg_gen));  // lcg
   EXPECT_DOUBLE_EQ(absl::Gaussian<double>(ref, 10.0, 1.0),  // min
                    -std::numeric_limits<double>::max());
   EXPECT_DOUBLE_EQ(absl::Gaussian<double>(ref, 10.0, 1.0),  // max
                    std::numeric_limits<double>::max());
   EXPECT_DOUBLE_EQ(absl::Gaussian<double>(ref, 10.0, 1.0), 10.0);  // mean
-  EXPECT_DOUBLE_EQ(absl::Gaussian<double>(ref, 10.0, 1.0),         // alt
-                   3.2941176470588234);
+  EXPECT_DOUBLE_EQ(
+      absl::Gaussian<double>(ref, 10.0, 1.0),  // alt
+      absl::uniform_real_distribution<double>(0.0, 20.0)(expected_data_gen));
 }
 
 TEST(FuzzingBitGenTest, LogUniformDistributionUsesMock) {
