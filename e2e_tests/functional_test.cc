@@ -934,6 +934,48 @@ TEST_F(UnitTestModeTest, ReplayCorpusForDoesNotExtendUnitTestSmokeDuration) {
   EXPECT_THAT_LOG(std_out, HasSubstr("2 tests from 1 test suite ran."));
 }
 
+#ifdef FUZZTEST_USE_CENTIPEDE
+TEST_F(UnitTestModeTest, SingleProcessModePassesWithoutSpawningSubprocesses) {
+  auto [status, std_out, std_err] =
+      Run("MySuite.PassesWithPositiveInput", kDefaultTargetBinary,
+          /*env=*/{{"FUZZTEST_SINGLE_PROCESS", "1"}},
+          /*fuzzer_flags=*/{{"fuzz_for", "1s"}, {"jobs", "2"}});
+  EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+  EXPECT_THAT_LOG(std_err, HasSubstr("[.] Using in-process fuzzing execution"));
+  EXPECT_THAT_LOG(
+      std_err, HasSubstr("[!] In-process fuzzing runs one job: ignoring --"));
+  EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
+}
+
+TEST_F(UnitTestModeTest,
+       SingleProcessModeFailsWithBugFoundWithoutSpawningSubprocesses) {
+  auto [status, std_out, std_err] =
+      Run("MySuite.GoogleTestExpect", kDefaultTargetBinary,
+          /*env=*/{{"FUZZTEST_SINGLE_PROCESS", "1"}});
+  EXPECT_THAT(status, Ne(ExitCode(0)));
+  EXPECT_THAT_LOG(std_err, HasSubstr("[.] Using in-process fuzzing execution"));
+  EXPECT_THAT_LOG(std_err, HasSubstr("=== BUG FOUND!"));
+  EXPECT_THAT_LOG(
+      std_err, HasSubstr("Counterexample found for MySuite.GoogleTestExpect"));
+  EXPECT_THAT_LOG(std_out, HasSubstr("[  FAILED  ] MySuite.GoogleTestExpect"));
+  EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
+}
+
+TEST_F(UnitTestModeTest, SingleProcessModeHandlesSkippedTestAndContinues) {
+  auto [status, std_out, std_err] = Run(
+      "SkippedTestFixturePerTest.SkippedTest:MySuite.PassesWithPositiveInput",
+      kDefaultTargetBinary,
+      /*env=*/{{"FUZZTEST_SINGLE_PROCESS", "1"}},
+      /*fuzzer_flags=*/{{"fuzz_for", "1s"}});
+  EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+  EXPECT_THAT_LOG(std_err,
+                  HasSubstr("Skipping SkippedTestFixturePerTest.SkippedTest"));
+  EXPECT_THAT_LOG(std_out, AllOf(HasSubstr("[  PASSED  ] 1 test"),
+                                 HasSubstr("[  SKIPPED ] 1 test")));
+  EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
+}
+#endif  // FUZZTEST_USE_CENTIPEDE
+
 // Tests for the FuzzTest command line interface.
 class GenericCommandLineInterfaceTest : public ::testing::Test {
  protected:
@@ -1092,6 +1134,120 @@ TEST_F(FuzzingModeCommandLineInterfaceTest, LimitsFuzzingRunsWhenTimeoutIsSet) {
       {{"fuzz", "MySuite.PassesWithPositiveInput"}, {"fuzz_for", "1s"}});
   EXPECT_THAT_LOG(std_err, HasSubstr("Fuzzing timeout set to: 1s"));
 }
+
+#ifdef FUZZTEST_USE_CENTIPEDE
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       SingleProcessFuzzingPassesWithoutSpawningSubprocesses) {
+  auto [status, std_out, std_err] = RunWith(
+      {{"fuzz", "MySuite.PassesWithPositiveInput"}, {"fuzz_for", "1s"}},
+      {{"FUZZTEST_SINGLE_PROCESS", "1"}, {"FUZZTEST_SILENCE_TARGET", "1"}});
+  EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+  EXPECT_THAT_LOG(std_err, HasSubstr("[.] Using in-process fuzzing execution"));
+  EXPECT_THAT_LOG(std_err, HasSubstr("end-fuzz"));
+  EXPECT_THAT_LOG(std_out, HasSubstr("[       OK ]"));
+  EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       SingleProcessFuzzingIgnoresNonOneEnvValues) {
+  auto [status, std_out, std_err] =
+      RunWith({{"fuzz", "MySuite.PassesWithPositiveInput"}, {"fuzz_for", "1s"}},
+              {{"FUZZTEST_SINGLE_PROCESS", "false"}});
+  EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+  EXPECT_THAT_LOG(std_err,
+                  Not(HasSubstr("[.] Using in-process fuzzing execution")));
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       SingleProcessFuzzingWarnsWhenCentipedeCommandIsSet) {
+  auto [status, std_out, std_err] =
+      RunWith({{"fuzz", "MySuite.PassesWithPositiveInput"},
+               {"fuzz_for", "1s"},
+               {"internal_centipede_command", ShellEscape(CentipedePath())}},
+              {{"FUZZTEST_SINGLE_PROCESS", "1"}});
+  EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+  EXPECT_THAT_LOG(
+      std_err, HasSubstr("[!] Ignoring FUZZTEST_SINGLE_PROCESS=1 because --"));
+  EXPECT_THAT_LOG(std_err,
+                  Not(HasSubstr("[.] Using in-process fuzzing execution")));
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       SingleProcessFuzzingFindsBugWithoutSpawningSubprocesses) {
+#ifdef FUZZTEST_REPLAY
+  GTEST_SKIP() << "Skipping crash-finding test in replay mode.";
+#endif
+  auto [status, std_out, std_err] = RunWith(
+      {{"fuzz", "MySuite.CrashOnFailingTestInput"}, {"fuzz_for", "30s"}},
+      {{"FUZZTEST_SINGLE_PROCESS", "1"}});
+  EXPECT_THAT(status, Ne(ExitCode(0)));
+  EXPECT_THAT_LOG(std_err, HasSubstr("[.] Using in-process fuzzing execution"));
+  EXPECT_THAT_LOG(std_err, HasSubstr("ReportCrash"));
+  EXPECT_THAT_LOG(std_err,
+                  HasSubstr("INPUT FAILURE: external failure detected."));
+  EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       SingleProcessFuzzingContinuesAfterCrash) {
+#ifdef FUZZTEST_REPLAY
+  GTEST_SKIP() << "Skipping crash-finding test in replay mode.";
+#endif
+  TempDir reproducers_dir;
+  auto [status, std_out, std_err] = RunWith(
+      {{"fuzz", "MySuite.GoogleTestExpect"}, {"continue_after_crash", "true"}},
+      {{"FUZZTEST_SINGLE_PROCESS", "1"},
+       {"FUZZTEST_MAX_FUZZING_RUNS", "10"},
+       {"FUZZTEST_REPRODUCERS_OUT_DIR", reproducers_dir.path()}});
+  EXPECT_THAT(status, Ne(ExitCode(0)));
+  EXPECT_THAT_LOG(std_err, HasSubstr("[.] Using in-process fuzzing execution"));
+  EXPECT_THAT_LOG(std_err, HasSubstr("ReportCrash[2]"));
+  EXPECT_THAT_LOG(std_err, HasSubstr("end-fuzz"));
+  EXPECT_THAT_LOG(std_err, Not(HasSubstr("--exit_on_crash is enabled")));
+  EXPECT_THAT(ReadFileOrDirectory(reproducers_dir.path().c_str()),
+              Not(IsEmpty()));
+  EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       SingleProcessFuzzingMinimizesCorpusWithoutSpawningSubprocesses) {
+#ifdef FUZZTEST_REPLAY
+  GTEST_SKIP() << "Skipping corpus-minimization test in replay mode.";
+#endif
+  TempDir corpus_dir;
+  TempDir minimized_corpus_dir;
+  auto [producer_status, producer_std_out, producer_std_err] =
+      RunWith({{"fuzz", "MySuite.String"}, {"fuzz_for", "10s"}},
+              {{"FUZZTEST_SINGLE_PROCESS", "1"},
+               {"FUZZTEST_TESTSUITE_OUT_DIR", corpus_dir.path()}});
+  auto corpus_files = ReadFileOrDirectory(corpus_dir.path().c_str());
+  ASSERT_THAT(corpus_files, Not(IsEmpty())) << producer_std_err;
+  std::vector<std::string> corpus_data;
+  for (const FilePathAndData& corpus_file : corpus_files) {
+    corpus_data.push_back(corpus_file.data);
+  }
+
+  auto [minimizer_status, minimizer_std_out, minimizer_std_err] =
+      RunWith({{"fuzz", "MySuite.String"}},
+              {{"FUZZTEST_SINGLE_PROCESS", "1"},
+               {"FUZZTEST_MINIMIZE_TESTSUITE_DIR", corpus_dir.path()},
+               {"FUZZTEST_TESTSUITE_OUT_DIR", minimized_corpus_dir.path()}});
+  EXPECT_THAT(minimizer_status, Eq(ExitCode(0))) << minimizer_std_err;
+  EXPECT_THAT_LOG(minimizer_std_err,
+                  HasSubstr("[.] Using in-process fuzzing execution"));
+  EXPECT_EQ(CountTargetRuns(minimizer_std_err), 1) << minimizer_std_err;
+  auto minimized_corpus_files =
+      ReadFileOrDirectory(minimized_corpus_dir.path().c_str());
+  EXPECT_THAT(minimized_corpus_files,
+              AllOf(Not(IsEmpty()), SizeIs(Le(corpus_files.size()))))
+      << minimizer_std_err;
+  std::vector<std::string> minimized_corpus_data;
+  for (const FilePathAndData& minimized_corpus_file : minimized_corpus_files) {
+    minimized_corpus_data.push_back(minimized_corpus_file.data);
+  }
+  EXPECT_THAT(minimized_corpus_data, IsSubsetOf(corpus_data));
+}
+#endif  // FUZZTEST_USE_CENTIPEDE
 
 TEST_F(FuzzingModeCommandLineInterfaceTest,
        ReproducerIsDumpedWhenReproducersOutDirEnvVarIsSet) {

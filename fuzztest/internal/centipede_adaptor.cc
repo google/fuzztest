@@ -491,6 +491,20 @@ int RunCentipede(const Environment& env,
   return CentipedeMain(env, *factory, &global_stop_condition);
 }
 
+// Single-process fuzzing, opted into with FUZZTEST_SINGLE_PROCESS=1.
+//
+// The Centipede engine runs in the test process and executes the inputs in
+// this process (`InProcessCentipedeCallbacks`), instead of in runner
+// subprocesses that re-run the test binary. This is meant for tests whose code
+// under test runs in other processes (e.g. servers of an integration test,
+// whose coverage the test passes on with `CentipedeSetExecutionResult()`), and
+// whose environment must be set up only once. A crash of the test process
+// itself ends fuzzing (there is no runner to isolate it).
+bool IsSingleProcessFuzzingRequested() {
+  return absl::NullSafeStringView(std::getenv("FUZZTEST_SINGLE_PROCESS")) ==
+         "1";
+}
+
 }  // namespace
 
 bool IsCentipedeRunner() {
@@ -985,23 +999,37 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
   // considered a child process spawned by the Centipede binary as the runner,
   // and we should not run CentipedeMain in this process.
   const bool runner_mode = IsCentipedeRunner();
+  const bool replay_crash_in_single_process =
+      !configuration.corpus_database.empty() &&
+      configuration.crashing_input_to_reproduce.has_value() &&
+      configuration.replay_in_single_process;
+  const bool use_legacy_replay =
+      std::getenv("FUZZTEST_REPLAY") != nullptr ||
+      std::getenv("FUZZTEST_MINIMIZE_REPRODUCER") != nullptr;
+  const bool single_process_requested = IsSingleProcessFuzzingRequested();
+  if (!runner_mode && !replay_crash_in_single_process && !use_legacy_replay &&
+      single_process_requested && configuration.centipede_command.has_value()) {
+    absl::FPrintF(
+        GetStderr(),
+        "[!] Ignoring FUZZTEST_SINGLE_PROCESS=1 because --" FUZZTEST_FLAG_PREFIX
+        "internal_centipede_command is set.\n");
+  }
   // Whether to run the worker in the same process as the controller, instead
-  // of spawning subprocesses. Not used when updating the corpus database,
-  // since that replays the existing crashing inputs and needs the crash
-  // isolation of the out-of-process execution.
+  // of spawning subprocesses. Enabled via FUZZTEST_SINGLE_PROCESS=1 (when
+  // running the engine in this process), or by default in unit-test mode when
+  // crash isolation and multi-job execution are not needed.
   const bool use_in_process_worker =
-      !runner_mode && mode == RunMode::kUnitTest && configuration.jobs <= 1 &&
-      !configuration.centipede_command.has_value() &&
-      !configuration.continue_after_crash &&
-      !configuration.crashing_input_to_reproduce.has_value() &&
-      (configuration.corpus_database.empty() ||
-       !configuration.update_corpus_database);
+      !runner_mode && !configuration.centipede_command.has_value() &&
+      !replay_crash_in_single_process && !use_legacy_replay &&
+      (single_process_requested ||
+       (mode == RunMode::kUnitTest && configuration.jobs <= 1 &&
+        !configuration.continue_after_crash &&
+        !configuration.crashing_input_to_reproduce.has_value() &&
+        (configuration.corpus_database.empty() ||
+         !configuration.update_corpus_database)));
   const bool is_running_property_function_in_this_process =
-      runner_mode || use_in_process_worker ||
-      (configuration.crashing_input_to_reproduce.has_value() &&
-       configuration.replay_in_single_process) ||
-      std::getenv("FUZZTEST_REPLAY") ||
-      std::getenv("FUZZTEST_MINIMIZE_REPRODUCER");
+      runner_mode || use_in_process_worker || replay_crash_in_single_process ||
+      use_legacy_replay;
   if (!is_running_property_function_in_this_process &&
       runtime_.termination_requested()) {
     absl::FPrintF(GetStderr(),
@@ -1022,7 +1050,10 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
   };
   if (is_running_property_function_in_this_process) {
     // Only silence in the fuzzing mode to match the legacy behavior.
-    if (mode == RunMode::kFuzz && IsSilenceTargetEnabled()) {
+    // When running the worker in-process alongside the Centipede controller,
+    // keep stdout/stderr open so engine logs are not silenced.
+    if (mode == RunMode::kFuzz && !use_in_process_worker &&
+        IsSilenceTargetEnabled()) {
       SilenceTargetStdoutAndStderr();
     }
     // TODO(b/393582695): Consider whether we need some kind of reporting
@@ -1053,13 +1084,10 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
         << "No result is set for running fuzz test";
     return *result == EXIT_SUCCESS;
   }
-  if (!configuration.corpus_database.empty() &&
-      configuration.crashing_input_to_reproduce.has_value() &&
-      configuration.replay_in_single_process) {
+  if (replay_crash_in_single_process) {
     return ReplayCrashInSingleProcess(configuration);
   }
-  if (std::getenv("FUZZTEST_REPLAY") ||
-      std::getenv("FUZZTEST_MINIMIZE_REPRODUCER")) {
+  if (use_legacy_replay) {
     // Handle `FUZZTEST_REPLAY` and `FUZZTEST_MINIMIZE_REPRODUCER`, which
     // Centipede does not support. This is fine because it does not require
     // coverage instrumentation.
@@ -1085,6 +1113,21 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
       temp_dir.path() / "skipped_test_indicator";
   std::error_code ec;
   runtime_.SetShouldTerminateOnNonFatalFailure(false);
+  // In-process fuzzing runs one engine thread in this process, so it supports
+  // only a single job.
+  std::optional<Configuration> single_process_configuration;
+  if (use_in_process_worker && configuration.jobs > 1) {
+    absl::FPrintF(
+        GetStderr(),
+        "[!] In-process fuzzing runs one job: ignoring --" FUZZTEST_FLAG_PREFIX
+        "jobs=%zu.\n",
+        configuration.jobs);
+    single_process_configuration = configuration;
+    single_process_configuration->jobs = 1;
+  }
+  const Configuration& engine_configuration =
+      single_process_configuration.has_value() ? *single_process_configuration
+                                               : configuration;
 
   [&] {
     const auto env = [&] {
@@ -1095,12 +1138,38 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
         workdir_path = temp_dir.path() / "workdir";
       }
       auto env = CreateCentipedeEnvironmentFromConfiguration(
-          configuration, workdir_path, test_.full_name(), mode);
+          engine_configuration, workdir_path, test_.full_name(), mode);
       env.env_diff_for_binaries.push_back(
           absl::StrCat("FUZZTEST_SKIPPED_TEST_INDICATOR_FILE=",
                        skipped_test_indicator_file));
+      if (use_in_process_worker) {
+        // Inputs run in this thread (the property function must run in the main
+        // thread).
+        env.num_threads = 1;
+      }
       return env;
     }();
+    const auto run_centipede_in_process = [&](const Environment& run_env) {
+      absl::FPrintF(GetStderr(), "[.] Using in-process fuzzing execution.\n");
+      centipede_fixture_driver_->RunFuzzTest([&, this] {
+        CentipedeAdaptorRunnerCallbacks runner_callbacks(
+            &runtime_, &fuzzer_impl_, &engine_configuration);
+        // Forward the crash metadata only while Centipede is running in this
+        // process to receive it.
+        forward_crash_metadata_to_centipede.store(true,
+                                                  std::memory_order_relaxed);
+        absl::Cleanup stop_forwarding = [] {
+          forward_crash_metadata_to_centipede.store(false,
+                                                    std::memory_order_relaxed);
+        };
+        result = RunCentipede(run_env, configuration.centipede_command,
+                              &runner_callbacks);
+      });
+      if (runtime_.skipping_requested()) {
+        // The test setup requested skipping, so the engine did not run.
+        result = EXIT_SUCCESS;
+      }
+    };
 
     if (const char* minimize_dir_chars =
             std::getenv("FUZZTEST_MINIMIZE_TESTSUITE_DIR")) {
@@ -1123,7 +1192,12 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
       replay_env.corpus_dir = {"", minimize_dir};
       replay_env.load_shards_only = true;
       replay_env.report_crash_summary = false;
-      result = RunCentipede(replay_env, configuration.centipede_command);
+      if (is_running_property_function_in_this_process) {
+        run_centipede_in_process(replay_env);
+        if (runtime_.skipping_requested()) return;
+      } else {
+        result = RunCentipede(replay_env, configuration.centipede_command);
+      }
       if (std::filesystem::exists(skipped_test_indicator_file, ec)) {
         return;
       }
@@ -1168,26 +1242,8 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
       return;
     }
     if (is_running_property_function_in_this_process) {
-      absl::FPrintF(GetStderr(), "[.] Using in-process fuzzing execution.\n");
-      centipede_fixture_driver_->RunFuzzTest([&, this] {
-        CentipedeAdaptorRunnerCallbacks runner_callbacks(
-            &runtime_, &fuzzer_impl_, &configuration);
-        // Forward the crash metadata only while Centipede is running in this
-        // process to receive it.
-        forward_crash_metadata_to_centipede.store(true,
-                                                  std::memory_order_relaxed);
-        absl::Cleanup stop_forwarding = [] {
-          forward_crash_metadata_to_centipede.store(false,
-                                                    std::memory_order_relaxed);
-        };
-        result = RunCentipede(env, configuration.centipede_command,
-                              &runner_callbacks);
-      });
-      if (runtime_.skipping_requested()) {
-        // The test setup requested skipping, so the engine did not run.
-        result = EXIT_SUCCESS;
-        return;
-      }
+      run_centipede_in_process(env);
+      if (runtime_.skipping_requested()) return;
     } else {
       result = RunCentipede(env, configuration.centipede_command);
     }
