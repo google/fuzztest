@@ -1,5 +1,5 @@
 {
-  "checksum": "5ac81d675d27055dcd22b97969e045d58fec97bfbd2a60056cd7552fe4d6114b",
+  "checksum": "3d7fc626e3e16958564e033077e3342666e1770534196f90f878f1db5518ae63",
   "crates": {
     "aho-corasick 1.1.4": {
       "name": "aho-corasick",
@@ -397,12 +397,9 @@
           ],
           "selects": {}
         },
-        "deps": {
+        "extra_deps": {
           "common": [
-            {
-              "id": "anyhow 1.0.104",
-              "target": "build_script_build"
-            }
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -471,13 +468,15 @@
         "deps": {
           "common": [
             {
-              "id": "atomic-polyfill 1.0.3",
-              "target": "build_script_build"
-            },
-            {
               "id": "critical-section 1.2.0",
               "target": "critical_section"
             }
+          ],
+          "selects": {}
+        },
+        "extra_deps": {
+          "common": [
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -1460,10 +1459,6 @@
         "deps": {
           "common": [
             {
-              "id": "engine-ffi 0.1.0",
-              "target": "build_script_build"
-            },
-            {
               "id": "safer_cffi 0.2.0",
               "target": "safer_cffi"
             },
@@ -1471,6 +1466,12 @@
               "id": "spin 0.10.1",
               "target": "spin"
             }
+          ],
+          "selects": {}
+        },
+        "extra_deps": {
+          "common": [
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -1972,10 +1973,6 @@
               "target": "cfg_if"
             },
             {
-              "id": "getrandom 0.4.3",
-              "target": "build_script_build"
-            },
-            {
               "id": "rand_core 0.10.1",
               "target": "rand_core"
             }
@@ -2036,6 +2033,12 @@
               }
             ]
           }
+        },
+        "extra_deps": {
+          "common": [
+            ":build_script_build"
+          ],
+          "selects": {}
         },
         "edition": "2024",
         "version": "0.4.3"
@@ -2359,10 +2362,6 @@
               "target": "hash32"
             },
             {
-              "id": "heapless 0.7.17",
-              "target": "build_script_build"
-            },
-            {
               "id": "serde 1.0.229",
               "target": "serde"
             },
@@ -2397,6 +2396,12 @@
               }
             ]
           }
+        },
+        "extra_deps": {
+          "common": [
+            ":build_script_build"
+          ],
+          "selects": {}
         },
         "edition": "2018",
         "version": "0.7.17"
@@ -2747,12 +2752,9 @@
           ],
           "selects": {}
         },
-        "deps": {
+        "extra_deps": {
           "common": [
-            {
-              "id": "libc 0.2.189",
-              "target": "build_script_build"
-            }
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -3015,12 +3017,9 @@
           ],
           "selects": {}
         },
-        "deps": {
+        "extra_deps": {
           "common": [
-            {
-              "id": "num-traits 0.2.19",
-              "target": "build_script_build"
-            }
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -3311,13 +3310,15 @@
         "deps": {
           "common": [
             {
-              "id": "proc-macro2 1.0.107",
-              "target": "build_script_build"
-            },
-            {
               "id": "unicode-ident 1.0.24",
               "target": "unicode_ident"
             }
+          ],
+          "selects": {}
+        },
+        "extra_deps": {
+          "common": [
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -3395,11 +3396,13 @@
             {
               "id": "proc-macro2 1.0.107",
               "target": "proc_macro2"
-            },
-            {
-              "id": "quote 1.0.47",
-              "target": "build_script_build"
             }
+          ],
+          "selects": {}
+        },
+        "extra_deps": {
+          "common": [
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -3892,10 +3895,6 @@
             {
               "id": "bitflags 2.13.1",
               "target": "bitflags"
-            },
-            {
-              "id": "rustix 1.1.4",
-              "target": "build_script_build"
             }
           ],
           "selects": {
@@ -3956,6 +3955,12 @@
               }
             ]
           }
+        },
+        "extra_deps": {
+          "common": [
+            ":build_script_build"
+          ],
+          "selects": {}
         },
         "edition": "2021",
         "version": "1.1.4"
@@ -4019,12 +4024,9 @@
         "compile_data_glob": [
           "**"
         ],
-        "deps": {
+        "extra_deps": {
           "common": [
-            {
-              "id": "rustversion 1.0.23",
-              "target": "build_script_build"
-            }
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -4240,13 +4242,15 @@
         "deps": {
           "common": [
             {
-              "id": "serde 1.0.229",
-              "target": "build_script_build"
-            },
-            {
               "id": "serde_core 1.0.229",
               "target": "serde_core"
             }
+          ],
+          "selects": {}
+        },
+        "extra_deps": {
+          "common": [
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -4329,12 +4333,9 @@
           ],
           "selects": {}
         },
-        "deps": {
+        "extra_deps": {
           "common": [
-            {
-              "id": "serde_core 1.0.229",
-              "target": "build_script_build"
-            }
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -4495,10 +4496,6 @@
               "target": "serde_core"
             },
             {
-              "id": "serde_json 1.0.151",
-              "target": "build_script_build"
-            },
-            {
               "id": "zmij 1.0.23",
               "target": "zmij"
             }
@@ -4511,6 +4508,12 @@
               }
             ]
           }
+        },
+        "extra_deps": {
+          "common": [
+            ":build_script_build"
+          ],
+          "selects": {}
         },
         "edition": "2021",
         "version": "1.0.151"
@@ -4968,12 +4971,9 @@
         "compile_data_glob": [
           "**"
         ],
-        "deps": {
+        "extra_deps": {
           "common": [
-            {
-              "id": "target-triple 1.0.1",
-              "target": "build_script_build"
-            }
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -5197,12 +5197,9 @@
         "compile_data_glob": [
           "**"
         ],
-        "deps": {
+        "extra_deps": {
           "common": [
-            {
-              "id": "thiserror 2.0.19",
-              "target": "build_script_build"
-            }
+            ":build_script_build"
           ],
           "selects": {}
         },
@@ -6007,12 +6004,9 @@
         "compile_data_glob": [
           "**"
         ],
-        "deps": {
+        "extra_deps": {
           "common": [
-            {
-              "id": "zmij 1.0.23",
-              "target": "build_script_build"
-            }
+            ":build_script_build"
           ],
           "selects": {}
         },

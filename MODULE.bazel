@@ -33,7 +33,7 @@ bazel_dep(
 )
 bazel_dep(
     name = "rules_rust",
-    version = "0.71.3",
+    version = "0.73.0",
 )
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
