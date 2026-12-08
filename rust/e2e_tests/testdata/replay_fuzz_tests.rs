@@ -42,3 +42,11 @@ fn untargeted_test_1(_a: i32) {
 fn untargeted_test_2(_a: i32) {
     println!("UNTARGETED_TEST_2_EXECUTED");
 }
+
+#[fuzztest(a = Arbitrary::<bool>::default())]
+fn fixable_bug_fuzz_test(a: bool) {
+    println!("FIXABLE_BUG_EXECUTED: {a}");
+    if a && std::env::var_os("SIMULATE_BUG").is_some() {
+        panic!("Simulated bug triggered!");
+    }
+}

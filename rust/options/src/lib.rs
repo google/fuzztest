@@ -105,6 +105,10 @@ pub struct FuzzTestOptions {
     pub replay_id: Option<String>,
 
     /// Replay all crashing inputs from the corpus database.
+    ///
+    /// Replays every crashing input stored in `corpus_db` so all reproducing findings are logged,
+    /// then fails the test (exiting with a non-zero status) if any finding reproduces or a replay
+    /// fails to run.
     #[arg(env = "FUZZTEST_REPLAY_FINDINGS", long, requires = "corpus_db")]
     pub replay_findings: bool,
 
@@ -135,7 +139,8 @@ pub struct FuzzTestOptions {
     /// Note that this does not affect crash replaying:
     /// - Replaying a single crash (`--replay-id`) always stops immediately when a crash occurs.
     /// - Replaying all crashes (`--replay-findings`) always continues replaying all remaining
-    ///   crashing inputs regardless of this flag.
+    ///   crashing inputs, then fails the test (exiting with a non-zero status) if any finding
+    ///   reproduces or a replay fails to run, regardless of this flag.
     #[arg(env = "FUZZTEST_CONTINUE_AFTER_CRASH", long)]
     pub continue_after_crash: bool,
 

@@ -119,10 +119,12 @@ fn replay_all_reproduces_all_failures(fixture: &EnvVars) {
         .status()
         .expect("Failed to spawn binary");
 
-    // 2. Replay all findings using FUZZTEST_REPLAY_FINDINGS=true.
+    // 2. Replay all findings using FUZZTEST_REPLAY_FINDINGS=true; all crashes must be replayed
+    // and the test must exit non-zero when any finding reproduces.
     let process = Command::new(&target_binary_path)
         .arg(test_name)
         .arg("--exact")
+        .arg("--nocapture")
         .env("FUZZTEST_REPLAY_FINDINGS", "true")
         .env("FUZZTEST_CORPUS_DB", &db_dir)
         .stdout(Stdio::piped())
@@ -133,7 +135,74 @@ fn replay_all_reproduces_all_failures(fixture: &EnvVars) {
     let output = process.wait_with_output().expect("Should terminate");
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    expect_that!(output.status.success(), eq(true));
+    expect_false!(output.status.success());
     expect_that!(stderr, matchers::contains_substring("Bug 1 found!"));
     expect_that!(stderr, matchers::contains_substring("Bug 2 found!"));
+    expect_that!(
+        stderr,
+        matchers::contains_substring("FuzzTest replay findings completed with failure")
+    );
+}
+
+#[gtest]
+fn replay_all_succeeds_when_crash_is_fixed(fixture: &EnvVars) {
+    let test_name = "__fuzztest_mod__fixable_bug_fuzz_test::fixable_bug_fuzz_test";
+    let target_binary_path = fixture.binary_path("replay_fuzz_tests_bin");
+
+    let db_dir =
+        fixture.tmp_dir_path.join("replay_all_succeeds_when_crash_is_fixed").join("corpus_db");
+    fs::create_dir_all(&db_dir).expect("Failed to create db directory");
+
+    let workdir_root_dir =
+        fixture.tmp_dir_path.join("replay_all_succeeds_when_crash_is_fixed").join("workdir_root");
+    fs::create_dir_all(&workdir_root_dir).expect("Failed to create workdir_root directory");
+
+    // 1. Fuzz with SIMULATE_BUG=1 so the crashing input (`true`) is recorded in the corpus db.
+    let fuzz_status = Command::new(&target_binary_path)
+        .arg(test_name)
+        .arg("--exact")
+        .env("SIMULATE_BUG", "1")
+        .env("FUZZTEST_FUZZ_FOR", "5s")
+        .env("FUZZTEST_CONTINUE_AFTER_CRASH", "true")
+        .env("FUZZTEST_CORPUS_DB", &db_dir)
+        .env("FUZZTEST_WORKDIR_ROOT", &workdir_root_dir)
+        .status()
+        .expect("Failed to execute target binary in fuzzing mode");
+    expect_true!(fuzz_status.success());
+
+    // 2. Replay all findings while SIMULATE_BUG=1 is still set: the crash must reproduce and fail.
+    let failing_replay = Command::new(&target_binary_path)
+        .arg(test_name)
+        .arg("--exact")
+        .arg("--nocapture")
+        .env("SIMULATE_BUG", "1")
+        .env("FUZZTEST_REPLAY_FINDINGS", "true")
+        .env("FUZZTEST_CORPUS_DB", &db_dir)
+        .output()
+        .expect("Failed to execute target binary in failing replay_findings mode");
+
+    let failing_stderr = String::from_utf8_lossy(&failing_replay.stderr);
+    expect_false!(failing_replay.status.success());
+    expect_that!(failing_stderr, matchers::contains_substring("Simulated bug triggered!"));
+    expect_that!(
+        failing_stderr,
+        matchers::contains_substring("FuzzTest replay findings completed with failure")
+    );
+
+    // 3. Replay all findings without SIMULATE_BUG ("after fixing the bug"): the stored crashing
+    // input (`true`) must execute the property function and succeed.
+    let fixed_replay = Command::new(&target_binary_path)
+        .arg(test_name)
+        .arg("--exact")
+        .arg("--nocapture")
+        .env_remove("SIMULATE_BUG")
+        .env("FUZZTEST_REPLAY_FINDINGS", "true")
+        .env("FUZZTEST_PRINT_SUBPROCESS_LOG", "true")
+        .env("FUZZTEST_CORPUS_DB", &db_dir)
+        .output()
+        .expect("Failed to execute target binary in fixed replay_findings mode");
+
+    let fixed_stderr = String::from_utf8_lossy(&fixed_replay.stderr);
+    expect_true!(fixed_replay.status.success());
+    expect_that!(fixed_stderr, matchers::contains_substring("LOG: FIXABLE_BUG_EXECUTED: true"));
 }

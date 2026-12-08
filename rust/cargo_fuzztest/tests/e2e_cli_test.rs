@@ -273,9 +273,13 @@ fn test_cargo_fuzztest_e2e_replay_all_crashes() {
 
     let stderr_str = String::from_utf8_lossy(&output.stderr);
     let stdout_str = String::from_utf8_lossy(&output.stdout);
-    expect_true!(output.status.success());
+    expect_false!(output.status.success());
     expect_true!(
         stderr_str.contains("Crashing bug found!") || stdout_str.contains("Crashing bug found!")
+    );
+    expect_true!(
+        stderr_str.contains("FuzzTest replay findings completed with failure")
+            || stdout_str.contains("FuzzTest replay findings completed with failure")
     );
 }
 
