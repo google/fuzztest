@@ -24,7 +24,6 @@
 #include "./centipede/mutation_data.h"
 #include "./centipede/shared_memory_blob_sequence.h"
 #include "./common/defs.h"
-#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 
@@ -37,6 +36,14 @@ enum class PersistentModeRequest : char {
 // Sends a request (via `blobseq`) to execute `inputs`.
 // Returns the number of sent inputs, which would normally be inputs.size().
 size_t RequestExecution(absl::Span<const ByteSpan> inputs,
+                        BlobSequence& blobseq);
+
+// Same as above, but also attaches optional serialized input metadata to each
+// input (when `metadata` is non-empty, its size must equal `inputs.size()`, and
+// non-empty entries are written as `kTagExecutionMetadata` before their
+// corresponding input).
+size_t RequestExecution(absl::Span<const ByteSpan> inputs,
+                        absl::Span<const ByteSpan> metadata,
                         BlobSequence& blobseq);
 
 // Sends a request (via `blobseq`) to compute `num_mutants` mutants of `inputs`.
@@ -59,9 +66,10 @@ bool IsNumInputs(Blob blob, size_t &num_inputs);
 // iff the blob indicates the number of mutants.
 bool IsNumMutants(Blob blob, size_t &num_mutants);
 
-// Returns true and read blob into `metadata` iff the blob indicates an
-// execution metadata.
-bool IsExecutionMetadata(Blob blob, ExecutionMetadata &metadata);
+// Returns true and sets `metadata` to a view over `blob`'s payload iff the blob
+// indicates an execution metadata. The view remains valid as long as the
+// underlying `BlobSequence` buffer is not overwritten or destroyed.
+bool IsExecutionMetadata(Blob blob, ByteSpan& metadata);
 
 // Returns true iff `blob` indicates a data input.
 bool IsDataInput(Blob blob);

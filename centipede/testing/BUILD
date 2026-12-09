@@ -70,6 +70,28 @@ centipede_fuzz_target(
     fuzz_target = "_fuzz_target_with_config",
 )
 
+# Fuzz target that uses the C++ RunnerCallbacks API to echo custom metadata.
+cc_binary(
+    name = "_fuzz_target_with_custom_metadata",
+    srcs = ["fuzz_target_with_custom_metadata.cc"],
+    # Cannot be built directly - build :fuzz_target_with_custom_metadata instead.
+    tags = [
+        "local",
+        "manual",
+        "notap",
+    ],
+    deps = [
+        "@abseil-cpp//absl/base:nullability",
+        "@com_google_fuzztest//centipede:centipede_runner_no_main",
+        "@com_google_fuzztest//common:defs",
+    ],
+)
+
+centipede_fuzz_target(
+    name = "fuzz_target_with_custom_metadata",
+    fuzz_target = "_fuzz_target_with_custom_metadata",
+)
+
 # Fuzz target that uses the C++ RunnerCallbacks API to mutate inputs.
 cc_binary(
     name = "_fuzz_target_with_custom_mutator",

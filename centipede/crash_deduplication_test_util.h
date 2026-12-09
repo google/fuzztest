@@ -42,7 +42,9 @@ class FakeCentipedeCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_),
         crashing_inputs_(std::move(crashing_inputs)) {}
 
+  using CentipedeCallbacks::Execute;
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override;
 
  private:

@@ -30,8 +30,11 @@
 namespace fuzztest::internal {
 
 // Populates comparison entries in `metadata` to `cmp_tables`.
-void PopulateCmpEntries(const ExecutionMetadata& metadata,
-                        TablesOfRecentCompares& cmp_tables);
+void PopulateCmpEntries(ByteSpan metadata, TablesOfRecentCompares& cmp_tables);
+inline void PopulateCmpEntries(const ExecutionMetadata& metadata,
+                               TablesOfRecentCompares& cmp_tables) {
+  PopulateCmpEntries(metadata.raw_bytes, cmp_tables);
+}
 
 // Mutator based on the FuzzTest std::vector domain.  It always
 // generates non-empty results, with a default limit on the mutant

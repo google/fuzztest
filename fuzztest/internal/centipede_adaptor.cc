@@ -51,6 +51,7 @@
 #include "absl/base/no_destructor.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/memory/memory.h"
 #include "absl/random/distributions.h"
@@ -553,11 +554,28 @@ class CentipedeAdaptorRunnerCallbacks
       : runtime_(*runtime),
         fuzzer_impl_(*fuzzer_impl),
         configuration_(*configuration),
-        prng_(GetRandomSeed()) {}
+        prng_(GetRandomSeed()) {
+    if (configuration_.diff_mode != DiffMode::kNone &&
+        configuration_.only_replay &&
+        !configuration_.crashing_input_to_reproduce.has_value()) {
+      runtime_.EnableDiffMode(configuration_.diff_mode);
+    }
+  }
 
   bool Execute(void* input) override {
     const auto* input_object =
         reinterpret_cast<const FuzzTestFuzzerImpl::Input*>(input);
+    // Always consume the pending diff expectations and clear any previously
+    // recorded metadata, even if the input is not executed below, so that state
+    // never leaks into another input.
+    std::optional<std::string> expectations;
+    if (pending_expectations_input_ == input) {
+      expectations = std::move(pending_expectations_);
+    }
+    pending_expectations_.reset();
+    pending_expectations_input_ = nullptr;
+    recorded_metadata_.clear();
+    recorded_metadata_input_ = nullptr;
 
     // Disable tracing until running the property function in
     // `CentipedeFxitureDriver::RunFuzzTestIteration()`
@@ -571,6 +589,29 @@ class CentipedeAdaptorRunnerCallbacks
                     "[.] Termination requested - not executing input.\n");
       return false;
     }
+    if (runtime_.diff_active()) {
+      const bool unparsable = unparsable_inputs_.contains(input);
+      // The runtime reports, at the end of the input, an input without a
+      // baseline that completes, and an unparsable input with a baseline.
+      runtime_.BeginDiffInput(std::move(expectations), unparsable);
+      if (unparsable) {
+        // Do not execute the random substitute in diff mode: a crash,
+        // EXPECT_* failure, or GTEST_SKIP() on the substitute would mask an
+        // unparsable-input-with-baseline error (or log spurious crashes during
+        // --fuzztest_record).
+        runtime_.ResetCrashType();
+        runtime_.SetExternalFailureDetected(false);
+        runtime_.SetSkippingRequested(false);
+        const bool reporter_enabled_before_input = runtime_.reporter_enabled();
+        runtime_.CheckDiffRecordsAtInputEnd();
+        if (reporter_enabled_before_input && !runtime_.reporter_enabled()) {
+          runtime_.EnableReporter(&fuzzer_impl_.stats_,
+                                  [] { return absl::Now(); });
+        }
+        (void)runtime_.TakeRecordedDiffContainer();
+        return true;
+      }
+    }
     // We should avoid doing anything other than executing the input here so
     // that we don't affect the execution time.
     fuzzer_impl_.RunOneInput(*input_object);
@@ -578,6 +619,14 @@ class CentipedeAdaptorRunnerCallbacks
       // This would take effect only if no previous description is set.
       CentipedeSetFailureDescription(
           "INPUT FAILURE: external failure detected.");
+    }
+    if (runtime_.diff_active()) {
+      if (const std::optional<std::string> container =
+              runtime_.TakeRecordedDiffContainer();
+          container.has_value()) {
+        recorded_metadata_input_ = input;
+        recorded_metadata_.assign(container->begin(), container->end());
+      }
     }
     return true;
   }
@@ -620,11 +669,44 @@ class CentipedeAdaptorRunnerCallbacks
       return reinterpret_cast<void*>(
           new FuzzTestFuzzerImpl::Input{*std::move(parse_result)});
     }
-    return reinterpret_cast<void*>(
+    void* substitute = reinterpret_cast<void*>(
         new FuzzTestFuzzerImpl::Input{fuzzer_impl_.params_domain_.Init(prng_)});
+    // In the diff mode, the random substitute must not be recorded or
+    // compared, so remember that the input was unparsable.
+    if (runtime_.diff_active()) unparsable_inputs_.insert(substitute);
+    return substitute;
+  }
+
+  // Incremental differential fuzzing: the baseline of an input is exchanged
+  // with the engine as custom input metadata. The engine persists what
+  // `GetCustomMetadata` returns and passes it back via `SetCustomMetadata`
+  // before a later execution of the same input.
+  void SetCustomMetadata(void* input, ByteSpan metadata) override {
+    if (!runtime_.diff_active()) return;
+    pending_expectations_input_ = input;
+    if (metadata.empty()) {
+      pending_expectations_.emplace();
+    } else {
+      pending_expectations_.emplace(
+          reinterpret_cast<const char*>(metadata.data()), metadata.size());
+    }
+  }
+
+  ByteArray GetCustomMetadata(void* input) override {
+    if (recorded_metadata_input_ != input) return {};
+    return recorded_metadata_;
   }
 
   void FreeInput(void* input) override {
+    unparsable_inputs_.erase(input);
+    if (pending_expectations_input_ == input) {
+      pending_expectations_.reset();
+      pending_expectations_input_ = nullptr;
+    }
+    if (recorded_metadata_input_ == input) {
+      recorded_metadata_.clear();
+      recorded_metadata_input_ = nullptr;
+    }
     auto it = cmp_tables_.find(input);
     if (it != cmp_tables_.end()) {
       delete it->second;
@@ -648,7 +730,10 @@ class CentipedeAdaptorRunnerCallbacks
     return mutant;
   }
 
-  ~CentipedeAdaptorRunnerCallbacks() override { runtime_.UnsetCurrentArgs(); }
+  ~CentipedeAdaptorRunnerCallbacks() override {
+    runtime_.UnsetCurrentArgs();
+    runtime_.DisableDiffMode();
+  }
 
  private:
   Runtime& runtime_;
@@ -657,6 +742,14 @@ class CentipedeAdaptorRunnerCallbacks
   absl::BitGen prng_;
   absl::flat_hash_map<void*, fuzztest::internal::TablesOfRecentCompares*>
       cmp_tables_;
+  // Incremental differential fuzzing: inputs that could not be parsed by the
+  // current domains, the expectations set for the next input to execute, and
+  // the custom metadata recorded by the most recent `Execute` call.
+  absl::flat_hash_set<void*> unparsable_inputs_;
+  void* pending_expectations_input_ = nullptr;
+  std::optional<std::string> pending_expectations_;
+  void* recorded_metadata_input_ = nullptr;
+  ByteArray recorded_metadata_;
 };
 
 namespace {
@@ -1134,7 +1227,8 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
       std::string workdir_path;
       if (configuration.corpus_database.empty() ||
           (!configuration.update_corpus_database &&
-           configuration.workdir_root.empty())) {
+           configuration.workdir_root.empty()) ||
+          configuration.diff_mode == DiffMode::kValidate) {
         workdir_path = temp_dir.path() / "workdir";
       }
       auto env = CreateCentipedeEnvironmentFromConfiguration(
@@ -1250,7 +1344,8 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
     if (std::filesystem::exists(skipped_test_indicator_file, ec)) {
       return;
     }
-    if (!env.workdir.empty()) {
+    if (!env.workdir.empty() &&
+        configuration.diff_mode != DiffMode::kValidate) {
       if (runtime_.termination_requested()) {
         absl::FPrintF(
             GetStderr(),
@@ -1291,6 +1386,7 @@ class CentipedeCallbacksForRunnerFlagsExtraction
 
   bool Execute(std::string_view binary,
                absl::Span<const fuzztest::internal::ByteSpan> inputs,
+               absl::Span<const fuzztest::internal::ByteSpan> metadata,
                fuzztest::internal::BatchResult& batch_result) override {
     return false;
   }

@@ -49,9 +49,10 @@ CentipedeDefaultCallbacks::CentipedeDefaultCallbacks(
 
 bool CentipedeDefaultCallbacks::Execute(std::string_view binary,
                                         absl::Span<const ByteSpan> inputs,
+                                        absl::Span<const ByteSpan> metadata,
                                         BatchResult& batch_result) {
-  return ExecuteCentipedeSancovBinaryWithShmem(binary, inputs, batch_result) ==
-         0;
+  return ExecuteCentipedeSancovBinaryWithShmem(binary, inputs, batch_result,
+                                               metadata) == 0;
 }
 
 size_t CentipedeDefaultCallbacks::GetSeeds(size_t num_seeds,

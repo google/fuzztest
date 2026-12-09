@@ -23,14 +23,13 @@
 #include <vector>
 
 #include "./common/defs.h"
-#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 
 // {data (required), metadata (optional)} reference pairs as mutation inputs.
 struct MutationInputRef {
   const ByteArray &data;
-  const ExecutionMetadata *metadata = nullptr;
+  const ByteArray* metadata = nullptr;
 };
 
 inline std::vector<ByteArray> CopyDataFromMutationInputRefs(

@@ -221,6 +221,8 @@ typedef struct FuzzTestAdapter {
                                  const FuzzTestBytesSink* sink);
 
   // [Optional] Updates the test `input` metadata from serialized `metadata`.
+  // May be called before `Mutate`/`CrossOver` for origin inputs, or before
+  // `Execute` with previously serialized metadata for `input`.
   void (*UpdateInputMetadata)(FuzzTestAdapterCtx* ctx,
                               const FuzzTestBytesView* metadata,
                               FuzzTestInputHandle input);

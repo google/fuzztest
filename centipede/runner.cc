@@ -386,6 +386,10 @@ void* RunnerCallbacks::Mutate(void* origin,
   return DeserializeInput({0});
 }
 
+void RunnerCallbacks::SetCustomMetadata(void* input, ByteSpan metadata) {}
+
+ByteArray RunnerCallbacks::GetCustomMetadata(void* input) { return {}; }
+
 void* RunnerCallbacks::CrossOver(void* origin,
                                  const ExecutionMetadata& origin_metadata,
                                  void* other,
@@ -439,7 +443,7 @@ std::unique_ptr<RunnerCallbacks> CreateLegacyRunnerCallbacks(
       test_one_input_cb, custom_mutator_cb, custom_crossover_cb);
 }
 
-static void RunOneInput(void* input, RunnerCallbacks& callbacks) {
+static bool RunOneInput(void* input, RunnerCallbacks& callbacks) {
   state->stats = {};
   size_t last_time_usec = 0;
   auto UsecSinceLast = [&last_time_usec]() {
@@ -461,6 +465,7 @@ static void RunOneInput(void* input, RunnerCallbacks& callbacks) {
   WaitWatchdogThreadIdle();
   state->stats.post_time_usec = UsecSinceLast();
   state->stats.peak_rss_mb = GetPeakRSSMb();
+  return target_return_value == 0;
 }
 
 static std::vector<uint8_t> ReadBytesFromFilePath(const char* input_path) {
@@ -554,8 +559,10 @@ static bool FinishSendingOutputsToEngine(BlobSequence& outputs_blobseq) {
     return false;
   }
 
+  static absl::NoDestructor<ExecutionMetadata> metadata_scratch;
   const FuzzTestBytesView cmp_data = SanCovRuntimeGetCmpData();
-  if (!BatchResult::WriteMetadata({cmp_data.data, cmp_data.size},
+  metadata_scratch->Set({cmp_data.data, cmp_data.size}, {});
+  if (!BatchResult::WriteMetadata(metadata_scratch->raw_bytes,
                                   outputs_blobseq)) {
     return false;
   }
@@ -829,9 +836,17 @@ void Execute(FuzzTestAdapterCtx* ctx, FuzzTestInputHandle handle,
   if (runner_ctx->need_full_cleanup) {
     runner_ctx->need_full_cleanup = false;
   }
+  const ByteSpan inbound_custom_data = input->metadata.GetCustomData();
+  if (!inbound_custom_data.empty()) {
+    runner_ctx->callbacks.SetCustomMetadata(input->content,
+                                            inbound_custom_data);
+  }
   const bool old_traced = SanCovRuntimeSetCurrentThreadTraced(/*traced=*/true);
-  RunOneInput(input->content, runner_ctx->callbacks);
+  const bool executed_ok = RunOneInput(input->content, runner_ctx->callbacks);
   SanCovRuntimeSetCurrentThreadTraced(old_traced);
+  const ByteArray custom_metadata =
+      executed_ok ? runner_ctx->callbacks.GetCustomMetadata(input->content)
+                  : ByteArray{};
   {
     LockGuard lock(state->execution_result_override_mu);
     bool has_overridden_execution_result = false;
@@ -850,18 +865,16 @@ void Execute(FuzzTestAdapterCtx* ctx, FuzzTestInputHandle handle,
           result.features().size(),
       };
       sink->EmitCoverageFeatures(sink->ctx, &features);
-      input->metadata = result.metadata();
+      input->metadata.raw_bytes = result.metadata();
+      if (!custom_metadata.empty()) {
+        input->metadata.SetCustomData(custom_metadata);
+      }
       return;
     }
   }
   SanCovRuntimeEmitFeatures(sink);
   const FuzzTestBytesView cmp_data = SanCovRuntimeGetCmpData();
-  if (cmp_data.size > 0) {
-    input->metadata.cmp_data.assign(cmp_data.data,
-                                    cmp_data.data + cmp_data.size);
-  } else {
-    input->metadata.cmp_data.clear();
-  }
+  input->metadata.Set({cmp_data.data, cmp_data.size}, custom_metadata);
 }
 
 void DeserializeInputContent(FuzzTestAdapterCtx* ctx,
@@ -879,7 +892,7 @@ void DeserializeInputContent(FuzzTestAdapterCtx* ctx,
 void UpdateInputMetadata(FuzzTestAdapterCtx* ctx, const FuzzTestBytesView* view,
                          FuzzTestInputHandle handle) {
   auto* input = reinterpret_cast<Input*>(handle);
-  input->metadata.cmp_data = {view->data, view->data + view->size};
+  input->metadata.raw_bytes.assign(view->data, view->data + view->size);
 }
 
 void SerializeInputContent(FuzzTestAdapterCtx* ctx, FuzzTestInputHandle handle,
@@ -898,11 +911,9 @@ void SerializeInputContent(FuzzTestAdapterCtx* ctx, FuzzTestInputHandle handle,
 void SerializeInputMetadata(FuzzTestAdapterCtx* ctx, FuzzTestInputHandle handle,
                             const FuzzTestBytesSink* sink) {
   auto* input = reinterpret_cast<Input*>(handle);
-  const auto input_bytes = FuzzTestBytesView{
-      reinterpret_cast<const uint8_t*>(input->metadata.cmp_data.data()),
-      input->metadata.cmp_data.size(),
-  };
-  sink->Emit(sink->ctx, &input_bytes);
+  const auto metadata_bytes = FuzzTestBytesView{
+      input->metadata.raw_bytes.data(), input->metadata.raw_bytes.size()};
+  sink->Emit(sink->ctx, &metadata_bytes);
 }
 
 void FreeInput(FuzzTestAdapterCtx* ctx, FuzzTestInputHandle handle) {

@@ -406,7 +406,6 @@ cc_library(
         ":feature",
         ":mutation_data",
         "@com_google_fuzztest//common:defs",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
         ":shared_memory_blob_sequence",
     ],
 )
@@ -422,7 +421,6 @@ cc_library(
         ":mutation_data",
         "@abseil-cpp//absl/types:span",
         "@com_google_fuzztest//common:defs",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
         ":shared_memory_blob_sequence",
     ],
 )
@@ -435,7 +433,6 @@ cc_library(
         # This target must have a minimal set of dependencies since it is
         # used in centipede_runner.
         "@com_google_fuzztest//common:defs",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
     ],
 )
 
@@ -543,7 +540,6 @@ cc_library(
         "@com_google_fuzztest//common:logging",
         "@com_google_fuzztest//common:remote_file",
         "@com_google_fuzztest//common:status_macros",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
     ],
 )
 
@@ -627,6 +623,8 @@ cc_library(
         ":feature",
         ":rusage_profiler",
         ":util",
+        ":workdir",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/time",
         "@abseil-cpp//absl/types:span",
@@ -702,6 +700,7 @@ cc_library(
         ":workdir",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:nullability",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/strings",
@@ -728,6 +727,7 @@ cc_library(
         ":centipede_callbacks",
         ":centipede_lib",
         ":command",
+        ":corpus_io",
         ":coverage",
         ":crash_deduplication",
         ":crash_summary",
@@ -885,6 +885,7 @@ cc_library(
     hdrs = ["crash_deduplication.h"],
     deps = [
         ":centipede_callbacks",
+        ":corpus_io",
         ":crash_summary",
         ":environment",
         ":runner_result",
@@ -1063,7 +1064,6 @@ cc_library(
         "@abseil-cpp//absl/base:no_destructor",
         "@abseil-cpp//absl/base:nullability",
         "@com_google_fuzztest//common:defs",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
     ],
 )
 
@@ -1327,7 +1327,6 @@ cc_test(
         "@com_google_fuzztest//common:defs",
         "@com_google_fuzztest//common:hash",
         "@com_google_fuzztest//common:temp_dir",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
         "@googletest//:gtest_main",
     ],
 )
@@ -1576,6 +1575,17 @@ cc_test(
 )
 
 cc_test(
+    name = "runner_request_test",
+    srcs = ["runner_request_test.cc"],
+    deps = [
+        ":runner_request",
+        ":shared_memory_blob_sequence",
+        "@com_google_fuzztest//common:defs",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "runner_result_test",
     srcs = ["runner_result_test.cc"],
     deps = [
@@ -1673,6 +1683,7 @@ cc_test(
         "@abseil-cpp//absl/types:span",
         "@com_google_fuzztest//common:blob_file",
         "@com_google_fuzztest//common:defs",
+        "@com_google_fuzztest//common:hash",
         "@com_google_fuzztest//common:logging",
         "@com_google_fuzztest//common:test_util",
         "@googletest//:gtest_main",
@@ -1919,8 +1930,10 @@ cc_test(
         "@abseil-cpp//absl/time:clock_interface",
         "@abseil-cpp//absl/time:simulated_clock",
         "@abseil-cpp//absl/types:span",
+        "@com_google_fuzztest//common:blob_file",
         "@com_google_fuzztest//common:defs",
         "@com_google_fuzztest//common:hash",
+        "@com_google_fuzztest//common:logging",
         "@com_google_fuzztest//common:temp_dir",
         "@googletest//:gtest_main",
     ],
@@ -1950,6 +1963,7 @@ cc_test(
         "@com_google_fuzztest//centipede/testing:async_failing_target",
         "@com_google_fuzztest//centipede/testing:expensive_startup_fuzz_target",
         "@com_google_fuzztest//centipede/testing:fuzz_target_with_config",
+        "@com_google_fuzztest//centipede/testing:fuzz_target_with_custom_metadata",
         "@com_google_fuzztest//centipede/testing:fuzz_target_with_custom_mutator",
         "@com_google_fuzztest//centipede/testing:hanging_fuzz_target",
         "@com_google_fuzztest//centipede/testing:seeded_fuzz_target",
@@ -1962,6 +1976,7 @@ cc_test(
         ":centipede_callbacks",
         ":centipede_default_callbacks",
         ":centipede_interface",
+        ":corpus_io",
         ":environment",
         ":feature",
         ":mutation_data",
@@ -1969,14 +1984,17 @@ cc_test(
         ":stop",
         ":util",
         ":workdir",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/container:flat_hash_set",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/time",
         "@abseil-cpp//absl/types:span",
+        "@com_google_fuzztest//common:blob_file",
         "@com_google_fuzztest//common:defs",
         "@com_google_fuzztest//common:hash",
         "@com_google_fuzztest//common:logging",
         "@com_google_fuzztest//common:test_util",
+        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
         "@googletest//:gtest_main",
     ],
 )

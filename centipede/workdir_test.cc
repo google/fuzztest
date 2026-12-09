@@ -74,6 +74,14 @@ TEST(WorkDirTest, Api) {
   EXPECT_EQ(wd.CorpusFilePaths().AllShardsGlob(), "/dir/corpus.*");
   EXPECT_TRUE(wd.CorpusFilePaths().IsShard("/dir/corpus.000009"));
 
+  EXPECT_EQ(wd.InputMetadataFilePaths().MyShard(),
+            "/dir/input-metadata.000003");
+  EXPECT_EQ(wd.InputMetadataFilePaths().Shard(7), "/dir/input-metadata.000007");
+  EXPECT_EQ(wd.InputMetadataFilePaths().AllShardsGlob(),
+            "/dir/input-metadata.*");
+  EXPECT_TRUE(
+      wd.InputMetadataFilePaths().IsShard("/dir/input-metadata.000009"));
+
   EXPECT_EQ(wd.DistilledCorpusFilePaths().MyShard(),  //
             "/dir/distilled-bin.000003");
   EXPECT_EQ(wd.DistilledCorpusFilePaths().Shard(7),  //

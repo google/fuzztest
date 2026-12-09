@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -133,6 +134,30 @@ using CrashMetadataListenerRef = absl::FunctionRef<void(
 // Returns a non-zero identifier of the calling thread on Linux and macOS, or 0
 // on other platforms. Async-signal-safe.
 uintptr_t GetCurrentThreadIdForCrashHandling();
+
+// A single value recorded by `fuzztest::RecordOrDiff()`: the label (the key,
+// unique within an input) and the serialized value.
+struct DiffRecord {
+  std::string label;
+  std::string payload;
+
+  friend bool operator==(const DiffRecord& a, const DiffRecord& b) {
+    return a.label == b.label && a.payload == b.payload;
+  }
+};
+
+// Encodes `records` as a record container, which is the baseline of an input.
+// It is exchanged with the engine as the custom input metadata of the input,
+// and is opaque to the engine: `SerializeIRObject`
+// (binary) of `[uint64 1, [[label, payload], ...]]`, sorted by label so that
+// the encoding is deterministic. REQUIRES: labels are unique.
+std::string EncodeDiffRecordContainer(std::vector<DiffRecord> records);
+
+// Decodes a record container produced by `EncodeDiffRecordContainer`. Returns
+// the records sorted by label, or nullopt if `container` is malformed, has an
+// unsupported version, or has duplicate labels.
+std::optional<std::vector<DiffRecord>> DecodeDiffRecordContainer(
+    absl::string_view container);
 
 // This class encapsulates the runtime state that is global by necessity.
 // The state is accessed by calling `Runtime::instance()`, which handles the
@@ -303,6 +328,90 @@ class Runtime {
   // and aborts the process. Otherwise, does nothing.
   void HandleUnexpectedExit();
 
+  // Incremental differential fuzzing (`fuzztest::RecordOrDiff`).
+  //
+  // All state is in memory; the runtime never reads or writes baseline files.
+  // The baseline of an input is given to `BeginDiffInput` and returned by
+  // `TakeRecordedDiffContainer`; the caller exchanges it with the engine,
+  // which stores it as the custom input metadata of the input.
+  // The diff mode is enabled only by the Centipede runner callbacks during
+  // corpus replay. When it is not enabled, `RecordOrDiff` is a no-op.
+
+  // Enables the diff mode `mode` (which must not be `kNone`).
+  void EnableDiffMode(DiffMode mode);
+  // Disables the diff mode and clears the per-input diff state.
+  void DisableDiffMode();
+  bool diff_active() const { return diff_mode() != DiffMode::kNone; }
+  DiffMode diff_mode() const {
+    return diff_mode_.load(std::memory_order_relaxed);
+  }
+
+  // Starts the diff state of a new input. Must be called before running every
+  // input while the diff mode is active. `expected_container` is the baseline
+  // record container of the input (validate mode), or nullopt if there is no
+  // baseline. `unparsable` is true if the input could not be parsed by the
+  // current domains, in which case `RecordOrDiff` is a no-op for the input.
+  void BeginDiffInput(std::optional<std::string> expected_container,
+                      bool unparsable);
+
+  // The action `RecordOrDiff` should take for a single call site.
+  struct DiffCallDisposition {
+    enum class Kind {
+      // Nothing to do: input has not begun, is unparsable, or already reported
+      // a finding.
+      kSkip,
+      // `label` was already claimed during this input execution.
+      kDuplicateLabel,
+      // Record mode: serialize and pass to `AppendDiffRecord`.
+      kRecord,
+      // Validate mode without a decodable baseline for this input: no-op.
+      kValidateNoBaseline,
+      // Validate mode with a decodable baseline: compare against
+      // `expected_payload` (nullopt if `label` is not in the baseline).
+      kValidateWithBaseline,
+    };
+    Kind kind = Kind::kSkip;
+    std::optional<std::string> expected_payload;
+  };
+
+  // Call-site helpers used by `fuzztest::RecordOrDiff`.
+  // True iff the current input has not begun, is unparsable, or already
+  // reported a RecordOrDiff finding.
+  bool ShouldSkipDiffCall() const;
+  // Atomically checks per-input preconditions, claims `label`, and returns the
+  // disposition (and expected baseline payload, if applicable) for a single
+  // `RecordOrDiff` call.
+  DiffCallDisposition BeginDiffCall(const std::string& label);
+  // Record mode: stores the payload of `label` for the current input.
+  void AppendDiffRecord(std::string label, std::string payload);
+  // Validate mode: collects a mismatch of `label`, reported at the end of the
+  // input together with all other mismatches of the input.
+  void AddDiffMismatch(std::string label, std::string reason,
+                       std::string expected_text, std::string actual_text);
+  // Reports a RecordOrDiff usage error: prints `message` to stderr and reports
+  // the finding `crash_type`.
+  void ReportDiffUsageError(absl::string_view message, std::string crash_type);
+  // Reports a RecordOrDiff finding of `crash_type` through the crash report.
+  // `is_mismatch` selects the first line of the reproduction hint. When
+  // `crash_signature` is non-empty, sets it as the crash signature for
+  // deduplication. First-writer-wins across concurrent threads.
+  void ReportDiffFailure(std::string crash_type, bool is_mismatch,
+                         std::string crash_signature = "");
+
+  // Validate mode, at the end of an input: collects the baseline labels that
+  // were not produced (and an undecodable or missing container), and reports
+  // all collected mismatches of the input as one finding `RecordOrDiff
+  // mismatch`. A missing baseline is a mismatch because recording stores a
+  // baseline for every input that completes. Also reports an unparsable input
+  // that has a baseline.
+  void CheckDiffRecordsAtInputEnd();
+
+  // Returns the encoded record container of the current input in record mode
+  // and clears the per-input state. Returns nullopt if not in record mode,
+  // `BeginDiffInput` was not called, the input was unparsable, or the input
+  // failed or was skipped.
+  std::optional<std::string> TakeRecordedDiffContainer();
+
   class Watchdog;
   // Returns a watchdog that periodically checks the time and memory limits in a
   // separate thread. The watchdog handles the logic of starting and joining the
@@ -318,6 +427,10 @@ class Runtime {
   // Returns the file path of the reproducer.
   // Returns empty string if no reproducer file is dumped.
   std::string DumpReproducer() const;
+
+  void ResetDiffInputState() ABSL_EXCLUSIVE_LOCKS_REQUIRED(diff_spinlock_);
+  void FinishDiffFailureReport(std::string crash_type,
+                               std::string crash_signature, bool is_mismatch);
 
   // Some failures are not necessarily detected by signal handlers or by
   // sanitizers. For example, we could have test framework failures like
@@ -472,6 +585,40 @@ class Runtime {
   // In case of an assertion failure with a custom `FailureKey`, contains the
   // sanitized assertion failure key.
   CrashMetadataBuffer<256> assertion_failure_key_;
+
+  // Incremental differential fuzzing state.
+  enum class DiffReportKind { kNone, kMismatch, kError };
+  struct DiffMismatch {
+    std::string label;
+    std::string reason;
+    std::string expected_text;
+    std::string actual_text;
+  };
+  std::atomic<DiffMode> diff_mode_{DiffMode::kNone};
+  // Set while printing the report of a RecordOrDiff finding.
+  std::atomic<DiffReportKind> diff_failure_report_{DiffReportKind::kNone};
+  mutable Spinlock diff_spinlock_;
+  // Whether the input being validated has a baseline. Atomic since it is read
+  // when printing a crash report.
+  enum class DiffInputBaseline { kNotApplicable, kPresent, kMissing };
+  std::atomic<DiffInputBaseline> diff_input_baseline_ =
+      DiffInputBaseline::kNotApplicable;
+  // True between `BeginDiffInput` and `TakeRecordedDiffContainer`.
+  bool diff_input_begun_ ABSL_GUARDED_BY(diff_spinlock_) = false;
+  bool diff_input_unparsable_ ABSL_GUARDED_BY(diff_spinlock_) = false;
+  // Labels produced by the current input, with the recorded payloads (the
+  // payloads are only kept in record mode).
+  std::map<std::string, std::string> diff_actual_records_
+      ABSL_GUARDED_BY(diff_spinlock_);
+  // Expected label -> payload of the current input, if a decodable baseline
+  // was received.
+  std::optional<std::map<std::string, std::string>> diff_expected_records_
+      ABSL_GUARDED_BY(diff_spinlock_);
+  // Size of the received baseline container if it could not be decoded.
+  std::optional<size_t> diff_undecodable_container_size_
+      ABSL_GUARDED_BY(diff_spinlock_);
+  std::vector<DiffMismatch> diff_mismatches_ ABSL_GUARDED_BY(diff_spinlock_);
+  bool diff_failure_reported_ ABSL_GUARDED_BY(diff_spinlock_) = false;
 };
 
 struct ReproducerOutputLocation {

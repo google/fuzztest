@@ -476,8 +476,8 @@ InProcessCentipedeCallbacks::Mutate(absl::Span<const MutationInputRef> inputs,
     FUZZTEST_CHECK_EQ(emitted_inputs.size(), 1)
         << "DeserializeInputContent must emit exactly one input";
     if (adapter_.UpdateInputMetadata != nullptr && input.metadata != nullptr) {
-      const FuzzTestBytesView input_metadata{input.metadata->cmp_data.data(),
-                                             input.metadata->cmp_data.size()};
+      const FuzzTestBytesView input_metadata{input.metadata->data(),
+                                             input.metadata->size()};
       adapter_.UpdateInputMetadata(adapter_.ctx, &input_metadata,
                                    emitted_inputs[0]);
       if (CheckError()) {
@@ -536,10 +536,11 @@ InProcessCentipedeCallbacks::Mutate(absl::Span<const MutationInputRef> inputs,
 
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI bool InProcessCentipedeCallbacks::Execute(
     std::string_view binary, absl::Span<const ByteSpan> inputs,
-    BatchResult& batch_result) {
+    absl::Span<const ByteSpan> metadata, BatchResult& batch_result) {
   batch_result.ClearAndResize(inputs.size());
   batch_result.failure_description().clear();
   batch_result.failure_signature().clear();
+  FUZZTEST_CHECK(metadata.empty() || metadata.size() == inputs.size());
 
   if (CheckError()) {
     CopyErrorOrMoveFindingToBatchResult(batch_result);
@@ -578,6 +579,16 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI bool InProcessCentipedeCallbacks::Execute(
     FUZZTEST_CHECK_EQ(emitted_inputs.size(), 1)
         << "DeserializeInputContent must emit exactly one input";
     const FuzzTestInputHandle input = emitted_inputs[0];
+    if (adapter_.UpdateInputMetadata != nullptr && !metadata.empty() &&
+        !metadata[i].empty()) {
+      const FuzzTestBytesView input_metadata{metadata[i].data(),
+                                             metadata[i].size()};
+      adapter_.UpdateInputMetadata(adapter_.ctx, &input_metadata, input);
+      if (CheckError()) {
+        CopyErrorOrMoveFindingToBatchResult(batch_result);
+        return false;
+      }
+    }
 
     features.clear();
     FuzzTestFeedbackSink feedback_sink = {
@@ -609,8 +620,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI bool InProcessCentipedeCallbacks::Execute(
 
     ExecutionResult& exec_result = batch_result.results()[i];
     if (adapter_.SerializeInputMetadata != nullptr) {
-      const auto metadata_sink =
-          GetBytesSinkTo(exec_result.metadata().cmp_data);
+      const auto metadata_sink = GetBytesSinkTo(exec_result.metadata());
       adapter_.SerializeInputMetadata(adapter_.ctx, input, &metadata_sink);
     }
     // Frees `input`, the only emitted input.
