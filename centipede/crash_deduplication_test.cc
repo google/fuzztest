@@ -1836,5 +1836,133 @@ TEST_F(OrganizeCrashingInputsTest, ReplaysExistingCrashesOldestMTimeFirst) {
   EXPECT_THAT(callbacks.executed_inputs(), ElementsAre("inputB"));
 }
 
+TEST_F(OrganizeCrashingInputsTest,
+       TouchesFlakyCrashWhenSignatureChangesButActiveInputIsIdentical) {
+  LogCapture log_capture;
+  const auto input_path =
+      SetContentsAndGetPath(crashing_dir(), "bug-csig1-isig", "input");
+  std::filesystem::last_write_time(
+      input_path,
+      std::filesystem::file_time_type::clock::now() - std::chrono::hours(1));
+  const auto mtime_before = std::filesystem::last_write_time(input_path);
+
+  FakeCentipedeCallbacks callbacks(env(), /*crashing_inputs=*/{
+                                       {"input", {"csig2", "desc2"}},
+                                   });
+  NonOwningCallbacksFactory factory(callbacks);
+
+  absl::flat_hash_map<std::string, CrashDetails> new_crashes_by_signature;
+  const auto new_input_path =
+      SetContentsAndGetPath(new_crashes_dir(), "isig", "input");
+  new_crashes_by_signature["csig1"] = {"isig", "desc1", new_input_path};
+
+  ASSERT_TRUE(OrganizeCrashingInputs(regression_dir(), crashing_dir(), env(),
+                                     factory, new_crashes_by_signature,
+                                     crash_summary())
+                  .ok());
+  std::string crash_report;
+  crash_summary().Report(&crash_report);
+
+  EXPECT_THAT(ReadFiles(crashing_dir()),
+              UnorderedElementsAre(
+                  FieldsAre("bug-csig1-isig", "input"),
+                  FieldsAre(MatchesRegex("[a-f0-9]+-csig2-isig"), "input")));
+  EXPECT_THAT(ReadFiles(regression_dir()), IsEmpty());
+  EXPECT_THAT(ReadFiles(incubating_dir()), IsEmpty());
+  EXPECT_GT(std::filesystem::last_write_time(input_path), mtime_before);
+  EXPECT_THAT(crash_report,
+              AllOf(HasSubstr("Total crashes: 2"),
+                    HasSubstr("  Crash ID   : bug-csig1-isig\n"
+                              "  Category   : desc1\n"
+                              "  Signature  : csig1\n"
+                              "  Description: desc1"),
+                    ContainsRegex("  Crash ID   : [a-f0-9]+-csig2-isig\n"
+                                  "  Category   : desc2\n"
+                                  "  Signature  : csig2\n"
+                                  "  Description: desc2")));
+  EXPECT_THAT(
+      log_capture.FullLog(),
+      AllOf(HasSubstr("Action: Touch for existing crash"),
+            HasSubstr("Reason: Crash reproduced with a different signature "
+                      "('csig2' != 'csig1'), but active input for signature "
+                      "'csig1' is identical, indicating a flaky crash")));
+}
+
+class SequenceCrashCallbacks : public CentipedeCallbacks {
+ public:
+  SequenceCrashCallbacks(const Environment& env,
+                         std::vector<FakeCentipedeCallbacks::Crash> crashes)
+      : CentipedeCallbacks(env, internal_stop_condition_),
+        crashes_(std::move(crashes)) {}
+
+  bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               BatchResult& batch_result) override {
+    batch_result.ClearAndResize(inputs.size());
+    if (next_index_ < crashes_.size()) {
+      const auto& crash = crashes_[next_index_++];
+      batch_result.exit_code() = EXIT_FAILURE;
+      batch_result.failure_signature() = crash.signature;
+      batch_result.failure_description() = crash.description;
+      return false;
+    }
+    batch_result.num_outputs_read() = inputs.size();
+    return true;
+  }
+
+ private:
+  std::vector<FakeCentipedeCallbacks::Crash> crashes_;
+  size_t next_index_ = 0;
+  StopCondition internal_stop_condition_;
+};
+
+TEST_F(OrganizeCrashingInputsTest,
+       DoesNotDeleteFlakyCrashReproducedByAnotherCopyWithSameInput) {
+  const std::filesystem::path crash1 =
+      SetContentsAndGetPath(crashing_dir(), "bug1-csig1-isig", "input");
+  const std::filesystem::path crash2 =
+      SetContentsAndGetPath(crashing_dir(), "bug2-csig2-isig", "input");
+
+  const auto now = std::filesystem::file_time_type::clock::now();
+  std::filesystem::last_write_time(crash1, now - std::chrono::hours(2));
+  std::filesystem::last_write_time(crash2, now - std::chrono::hours(1));
+  const auto crash1_mtime_before = std::filesystem::last_write_time(crash1);
+  const auto crash2_mtime_before = std::filesystem::last_write_time(crash2);
+
+  // Replay order is oldest mtime first: crash1 reproduces csig2, while crash2
+  // flakes to csig3.
+  SequenceCrashCallbacks callbacks(env(), /*crashes=*/{
+                                       {"csig2", "desc2"},
+                                       {"csig3", "desc3"},
+                                   });
+  NonOwningCallbacksFactory factory(callbacks);
+
+  ASSERT_TRUE(OrganizeCrashingInputs(regression_dir(), crashing_dir(), env(),
+                                     factory, /*new_crashes_by_signature=*/{},
+                                     crash_summary())
+                  .ok());
+  std::string crash_report;
+  crash_summary().Report(&crash_report);
+
+  EXPECT_THAT(ReadFiles(crashing_dir()),
+              UnorderedElementsAre(
+                  FieldsAre("bug1-csig1-isig", "input"),
+                  FieldsAre("bug2-csig2-isig", "input"),
+                  FieldsAre(MatchesRegex("[a-f0-9]+-csig3-isig"), "input")));
+  EXPECT_THAT(ReadFiles(regression_dir()), IsEmpty());
+  EXPECT_THAT(ReadFiles(incubating_dir()), IsEmpty());
+  EXPECT_EQ(std::filesystem::last_write_time(crash1), crash1_mtime_before);
+  EXPECT_GT(std::filesystem::last_write_time(crash2), crash2_mtime_before);
+  EXPECT_THAT(crash_report,
+              AllOf(HasSubstr("Total crashes: 2"),
+                    HasSubstr("  Crash ID   : bug2-csig2-isig\n"
+                              "  Category   : desc2\n"
+                              "  Signature  : csig2\n"
+                              "  Description: desc2"),
+                    ContainsRegex("  Crash ID   : [a-f0-9]+-csig3-isig\n"
+                                  "  Category   : desc3\n"
+                                  "  Signature  : csig3\n"
+                                  "  Description: desc3")));
+}
+
 }  // namespace
 }  // namespace fuzztest::internal

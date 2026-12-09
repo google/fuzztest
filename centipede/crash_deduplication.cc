@@ -413,16 +413,24 @@ ExistingCrashAction ComputeExistingCrashAction(
   }
 
   // We have an input for this crash signature.
+  if (it->second.input_signature ==
+      existing.crash_report.details.input_signature) {
+    // The crashing input is the same which means that this input is flaky.
+    // Just touch it.
+    std::string reason =
+        sig_new.empty()
+            ? absl::StrCat(
+                  "Crash did not reproduce during replay, but active "
+                  "input for signature '",
+                  sig, "' is identical, indicating a flaky crash")
+            : absl::StrCat("Crash reproduced with a different signature ('",
+                           sig_new, "' != '", sig,
+                           "'), but active input for signature '", sig,
+                           "' is identical, indicating a flaky crash");
+    return {existing, ActionType::kTouch, it->second, std::move(reason)};
+  }
+
   if (sig_new.empty()) {
-    if (it->second.input_signature ==
-        existing.crash_report.details.input_signature) {
-      // The crashing input is the same which means that this input is flakey.
-      // Just touch it.
-      return {existing, ActionType::kTouch, it->second,
-              absl::StrCat("Crash did not reproduce during replay, but active "
-                           "input for signature '",
-                           sig, "' is identical, indicating a flaky crash")};
-    }
     // The old crash did not reproduce at all. Move it to incubating and
     // replace.
     return {existing, ActionType::kIncubateAndReplaceInput, it->second,
@@ -524,10 +532,8 @@ absl::Status TouchCrash(const ExistingCrash& existing,
       RemotePathTouchExistingFile(existing.crash_report.details.input_path));
 
   const std::string& description =
-      existing.crash_report.details.description.empty() &&
-              new_details.has_value()
-          ? new_details->description
-          : existing.crash_report.details.description;
+      new_details.has_value() ? new_details->description
+                              : existing.crash_report.details.description;
 
   crash_summary.AddCrash({
       /*id=*/std::filesystem::path(existing.crash_report.details.input_path)
