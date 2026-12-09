@@ -29,6 +29,10 @@
 extern "C" {
 #endif
 
+// DEPRECATED: only returned by deprecated raw-feature APIs
+// (`SanCovRuntimeGetCoverage` and `SanCovRuntimeGetRawFeatures`).
+// TODO(b/591357451): Remove once `SanCovRuntimeGetCoverage` and
+// `SanCovRuntimeGetRawFeatures` are removed.
 struct SanCovRuntimeRawFeatureParts {
   const uint64_t* features;
   size_t num_features;
@@ -76,11 +80,52 @@ void SanCovRuntimeSetCurrentThreadIgnored(bool ignored);
 // `full_clear==true` will clear all accumulated coverage data.
 //
 // REQUIRES: Must not be called concurrently from multiple threads, nor
-// concurrently with `SanCovRuntimeGetCoverage`,
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeGetCoverage`,
 // `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
 // (accesses unsynchronized process-wide coverage state: counters, bitsets,
 // and TLS).
 void SanCovRuntimeClearCoverage(bool full_clear);
+
+// Disables SanCov feedback tracing on the current thread while clearing
+// coverage data accumulated so far (always clearing thread-local data, and all
+// accumulated coverage data if `full_clear` is true), then enables SanCov
+// feedback tracing on the current thread.
+//
+// REQUIRES: Must be called on the same thread as the matching
+// `SanCovRuntimeEndExecution` call and any prior `SanCovRuntimeEndExecution`
+// call: tracing is toggled only on the calling thread, so a thread where
+// `SanCovRuntimeEndExecution` disabled tracing stays untraced until
+// `SanCovRuntimeBeginExecution` (or `SanCovRuntimeSetCurrentThreadTraced`) is
+// called on that same thread.
+// REQUIRES: Must not be called concurrently from multiple threads, nor
+// concurrently with `SanCovRuntimeClearCoverage`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeGetCoverage`,
+// `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
+// (accesses unsynchronized process-wide coverage state: counters, bitsets,
+// and TLS).
+void SanCovRuntimeBeginExecution(bool full_clear);
+
+// Disables SanCov feedback tracing on the current thread and post-processes
+// all coverage data, saving it internally for later emission or retrieval.
+//
+// If `reject_input` is true, no coverage is saved (collected counters and
+// bitsets are still cleared).
+//
+// REQUIRES: Must be called on the same thread as the matching
+// `SanCovRuntimeBeginExecution` call, and subsequent
+// `SanCovRuntimeBeginExecution` calls must run on that same thread: tracing is
+// disabled only on the calling thread and remains off until re-enabled on that
+// thread (so callers without thread affinity across executions, such as
+// RPC-driven remote coverage, should manage tracing explicitly or use
+// `SanCovRuntimeClearCoverage` and `SanCovRuntimePostProcessCoverage`).
+// REQUIRES: Must not be called concurrently from multiple threads, nor
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeClearCoverage`, `SanCovRuntimeGetCoverage`,
+// `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
+// (accesses unsynchronized process-wide coverage state: `g_features` and
+// counters).
+void SanCovRuntimeEndExecution(bool reject_input);
 
 // Post-processes all coverage data, putting it all into an array of features,
 // and returning a ptr and the length of this array.
@@ -93,14 +138,18 @@ void SanCovRuntimeClearCoverage(bool full_clear);
 // If `reject_input==true`, then it will simply empty the feature array.
 //
 // REQUIRES: Must not be called concurrently from multiple threads, nor
-// concurrently with `SanCovRuntimeClearCoverage`,
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
 // `SanCovRuntimePostProcessCoverage`, or `SanCovRuntimeEmitFeatures`
 // (accesses unsynchronized process-wide coverage state: `g_features` and
 // counters).
 //
-// DEPRECATED: the features here is in the raw Centipede layout instead of
+// DEPRECATED: the features here are in the raw Centipede layout instead of
 // the standard engine layout. Use `SanCovRuntimePostProcessCoverage` +
 // `SanCovRuntimeEmitFeatures` to work with the engine.
+// TODO(b/591357451): Migrate the remaining `rust/coverage` unit tests to
+// `SanCovRuntimeEmitFeatures` (with a `FuzzTestFeedbackSink`) and remove this
+// function.
 struct SanCovRuntimeRawFeatureParts SanCovRuntimeGetCoverage(bool reject_input);
 
 // Returns the post-processed features in the raw Centipede layout from the
@@ -109,19 +158,28 @@ struct SanCovRuntimeRawFeatureParts SanCovRuntimeGetCoverage(bool reject_input);
 // DEPRECATED: the features here are in the raw Centipede layout instead of
 // the standard engine layout. Use `SanCovRuntimePostProcessCoverage` +
 // `SanCovRuntimeEmitFeatures` to work with the engine.
+// TODO(b/591357451): Remove once `SanCovRuntimeGetCoverage` is removed,
+// `sancov_runtime_test.cc` migrates to `SanCovRuntimeEmitFeatures`, and the
+// legacy Centipede runner (`centipede/runner.cc`) is decoupled from this
+// runtime (or removed).
 struct SanCovRuntimeRawFeatureParts SanCovRuntimeGetRawFeatures(void);
 
 // Converts raw Centipede features in `[features, features + num_features)`
 // in-place to the engine feature layout defined in `engine_abi.h`.
 //
 // DEPRECATED: only needed for legacy `CentipedeSetExecutionResult` support.
+// TODO(b/591357451): Remove from this header once the legacy Centipede runner
+// (`centipede/runner.cc`) and `CentipedeSetExecutionResult` are decoupled from
+// this runtime (or removed), keeping any remaining conversion internal to
+// `sancov_runtime.cc`.
 void SanCovRuntimeConvertToEngineFeatures(uint64_t* features,
                                           size_t num_features);
 
 // Returns the serialized CMP metadata gathered by the most recent
-// `SanCovRuntimePostProcessCoverage` call, as packed entries of the form
-// `[size: uint8_t][value0: size bytes][value1: size bytes]...`. The returned
-// view remains valid until the next `SanCovRuntimePostProcessCoverage` call.
+// `SanCovRuntimePostProcessCoverage` or `SanCovRuntimeEndExecution` call, as
+// packed entries of the form `[size: uint8_t][value0: size bytes][value1: size
+// bytes]...`. The returned view remains valid until the next
+// `SanCovRuntimePostProcessCoverage` or `SanCovRuntimeEndExecution` call.
 FuzzTestBytesView SanCovRuntimeGetCmpData(void);
 
 // Registers the SanCov coverage domains. Returns next available domain ID.
@@ -140,19 +198,21 @@ size_t SanCovRuntimeSetUpCoverageDomains(
 // If `reject_input==true`, no coverage would be saved.
 //
 // REQUIRES: Must not be called concurrently from multiple threads, nor
-// concurrently with `SanCovRuntimeClearCoverage`,
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
 // `SanCovRuntimeGetCoverage`, or `SanCovRuntimeEmitFeatures` (accesses
 // unsynchronized process-wide coverage state: `g_features` and counters).
 void SanCovRuntimePostProcessCoverage(bool reject_input);
 
 // Emits post-processed SanCov coverage features into the engine `sink`.
 //
-// Should be called at most once after `SanCovRuntimePostProcessCoverage` -
-// later calls will emit empty coverage.
+// Should be called at most once after `SanCovRuntimePostProcessCoverage` or
+// `SanCovRuntimeEndExecution` - later calls will emit empty coverage.
 //
 // REQUIRES: `sink` and `sink->EmitCoverageFeatures` are non-null.
 // REQUIRES: Must not be called concurrently from multiple threads, nor
-// concurrently with `SanCovRuntimeClearCoverage`,
+// concurrently with `SanCovRuntimeBeginExecution`,
+// `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
 // `SanCovRuntimeGetCoverage`, or `SanCovRuntimePostProcessCoverage`, nor
 // reentrantly on the calling thread from within `sink->EmitCoverageFeatures`
 // (which would mutate unsynchronized `g_features` and invalidate the view
