@@ -41,6 +41,7 @@
 #include "./fuzztest/internal/meta.h"
 #include "./fuzztest/internal/serialization.h"
 #include "./fuzztest/internal/status.h"
+#include "./fuzztest/internal/table_of_recent_compares.h"
 #include "./fuzztest/internal/type_support.h"
 
 namespace fuzztest::internal {
@@ -130,9 +131,13 @@ class ContainerOfImplBase
     const bool can_shrink = val.size() > min_size();
     const bool can_grow = !only_shrink && val.size() < max_size();
     const bool can_change = val.size() != 0;
-    const bool can_use_memory_dict = !only_shrink &&
-                                     container_has_memory_dict && can_change &&
-                                     metadata.cmp_tables != nullptr;
+    bool can_use_memory_dict = false;
+    if constexpr (container_has_memory_dict) {
+      if (!only_shrink && max_size() > 0) {
+        can_use_memory_dict = (metadata.cmp_tables != nullptr && can_change) ||
+                              !GetManualDict().IsEmpty();
+      }
+    }
     const int action_count =
         can_shrink + can_grow + can_change + can_use_memory_dict;
     if (action_count == 0) return;
@@ -190,12 +195,17 @@ class ContainerOfImplBase
           // mutation if so.
           if (mutated && !ValidateCorpusValue(val).ok()) {
             val = std::move(old_val);
+            permanent_dict_candidate_ = std::nullopt;
             mutated = false;
           }
-          // If dict failed, fall back to changing an element.
+          // If dict failed, fall back to changing an element or growing.
           if (!mutated) {
-            Self().MutateElement(val, prng, metadata, only_shrink,
-                                 ChoosePosition(val, IncludeEnd::kNo, prng));
+            if (can_change) {
+              Self().MutateElement(val, prng, metadata, only_shrink,
+                                   ChoosePosition(val, IncludeEnd::kNo, prng));
+            } else if (can_grow) {
+              Self().GrowOne(val, prng);
+            }
           }
           return;
         }
