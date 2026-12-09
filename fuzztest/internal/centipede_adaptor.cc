@@ -1291,6 +1291,7 @@ class CentipedeCallbacksForRunnerFlagsExtraction
 
   bool Execute(std::string_view binary,
                absl::Span<const fuzztest::internal::ByteSpan> inputs,
+               absl::Span<const fuzztest::internal::ByteSpan> metadata,
                fuzztest::internal::BatchResult& batch_result) override {
     return false;
   }

@@ -31,9 +31,9 @@
 namespace fuzztest::internal {
 
 //============= CmpDictionary ===============
-bool CmpDictionary::SetFromMetadata(const ExecutionMetadata &metadata) {
+bool CmpDictionary::SetFromMetadata(ByteSpan metadata) {
   dictionary_.clear();
-  if (!metadata.ForEachCmpEntry([&](ByteSpan a, ByteSpan b) {
+  if (!ExecutionMetadata::ForEachCmpEntry(metadata, [&](auto a, auto b) {
         auto size = a.size();
         if (size > DictEntry::kMaxEntrySize) return;
         if (size < kMinEntrySize) return;
@@ -327,8 +327,8 @@ std::vector<Mutant> ByteArrayMutator::MutateMany(
   if (inputs.empty()) abort();
   // TODO(xinhaoyuan): Consider metadata in other inputs instead of always the
   // first one.
-  SetMetadata(inputs[0].metadata != nullptr ? *inputs[0].metadata
-                                            : ExecutionMetadata());
+  SetMetadata(inputs[0].metadata != nullptr ? ByteSpan(*inputs[0].metadata)
+                                            : ByteSpan{});
   size_t num_inputs = inputs.size();
   std::vector<Mutant> mutants;
   mutants.reserve(num_mutants);

@@ -16,6 +16,7 @@
 #define FUZZTEST_FUZZTEST_INTERNAL_CONFIGURATION_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -39,6 +40,16 @@ std::string AbslUnparseFlag(TimeBudgetType mode);
 // Returns the TimeBudgetType from flag string values. Returns an error if the
 // string is not representing a valid TimeBudgetType.
 absl::StatusOr<TimeBudgetType> ParseTimeBudgetType(absl::string_view text);
+
+// Incremental differential fuzzing mode (see `fuzztest::RecordOrDiff`).
+enum class DiffMode : uint8_t {
+  // `RecordOrDiff` is a no-op.
+  kNone = 0,
+  // `RecordOrDiff` records the values passed to it as the baseline.
+  kRecord = 1,
+  // `RecordOrDiff` compares the values passed to it against the baseline.
+  kValidate = 2,
+};
 
 // The configuration of a fuzz test.
 struct Configuration {
@@ -121,6 +132,21 @@ struct Configuration {
   // The reproduction command template must have the following place holders:
   // - $TEST_FILTER: for replaying only a subset of the tests in a binary.
   std::optional<std::string> reproduction_command_template;
+
+  // If set, save sharded input metadata produced during execution under
+  // `<workdir_root>/<binary_id>/input-metadata/<test_name>/`.
+  bool save_input_metadata = false;
+
+  // If set, load previously saved sharded input metadata (read-only) from
+  // `<workdir_root>/<binary_id>/input-metadata/<test_name>/` and pass it back
+  // before executing matching inputs.
+  bool load_input_metadata = false;
+
+  // Incremental differential fuzzing mode for corpus replay. Only read by the
+  // test framework in the process that executes the inputs; the engine is not
+  // aware of it. Only takes effect together with `only_replay`.
+  // Note: This field is not serialized and deserialized.
+  DiffMode diff_mode = DiffMode::kNone;
 
   // Preprocessing step for reproducing crashing input.
   // Note: This field is not serialized and deserialized.

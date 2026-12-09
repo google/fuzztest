@@ -43,7 +43,9 @@ class CentipedeDefaultCallbacks : public CentipedeCallbacks {
                             StopCondition& stop_condition);
   size_t GetSeeds(size_t num_seeds, std::vector<ByteArray> &seeds) override;
   absl::StatusOr<std::string> GetSerializedTargetConfig() override;
+  using CentipedeCallbacks::Execute;
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override;
   std::vector<Mutant> Mutate(absl::Span<const MutationInputRef> inputs,
                              size_t num_mutants) override;

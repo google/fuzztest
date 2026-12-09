@@ -45,6 +45,7 @@ class MinimizerMock : public CentipedeCallbacks {
 
   // Runs FuzzMe() on every input, imitates failure if FuzzMe() returns true.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     for (auto input : inputs) {

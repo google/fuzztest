@@ -64,8 +64,7 @@ void InsertCmpEntryIntoIntegerDictionary(const uint8_t* a, const uint8_t* b,
 
 }  // namespace
 
-void PopulateCmpEntries(const ExecutionMetadata& metadata,
-                        TablesOfRecentCompares& cmp_tables) {
+void PopulateCmpEntries(ByteSpan metadata, TablesOfRecentCompares& cmp_tables) {
   // Size limits on the cmp entries to be populated.
   static constexpr uint8_t kMaxCmpEntrySize = 128;
   static constexpr uint8_t kMinCmpEntrySize = 2;
@@ -74,8 +73,7 @@ void PopulateCmpEntries(const ExecutionMetadata& metadata,
   size_t uint64_sample_counter = 0;
   size_t mem_sample_counter = 0;
 
-  metadata.ForEachCmpEntry([&](fuzztest::internal::ByteSpan a,
-                               fuzztest::internal::ByteSpan b) {
+  ExecutionMetadata::ForEachCmpEntry(metadata, [&](ByteSpan a, ByteSpan b) {
     FUZZTEST_CHECK(a.size() == b.size())
         << "cmp operands must have the same size";
     const size_t size = a.size();

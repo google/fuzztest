@@ -548,7 +548,8 @@ int CentipedeCallbacks::RunBatchForBinary(std::string_view binary) {
 
 int CentipedeCallbacks::ExecuteCentipedeSancovBinaryWithShmem(
     std::string_view binary, absl::Span<const ByteSpan> inputs,
-    BatchResult& batch_result) {
+    BatchResult& batch_result, absl::Span<const ByteSpan> metadata) {
+  FUZZTEST_CHECK(metadata.empty() || metadata.size() == inputs.size());
   auto start_time = absl::Now();
   batch_result.ClearAndResize(inputs.size());
 
@@ -560,11 +561,13 @@ int CentipedeCallbacks::ExecuteCentipedeSancovBinaryWithShmem(
 
   if (env_.has_input_wildcards) {
     FUZZTEST_CHECK_EQ(inputs.size(), 1);
+    FUZZTEST_CHECK(metadata.empty() || metadata[0].empty())
+        << "Passing input metadata is not supported with input wildcards.";
     WriteToLocalFile(temp_input_file_path_, inputs[0]);
     num_inputs_written = 1;
   } else {
     // Feed the inputs to inputs_blobseq_.
-    num_inputs_written = RequestExecution(inputs, *inputs_blobseq_);
+    num_inputs_written = RequestExecution(inputs, metadata, *inputs_blobseq_);
   }
 
   if (num_inputs_written != inputs.size()) {

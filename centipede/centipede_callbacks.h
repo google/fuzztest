@@ -68,12 +68,22 @@ class CentipedeCallbacks {
 
   // Feeds `inputs` into the `binary`, for every input populates `batch_result`.
   // Old contents of `batch_result` are cleared.
+  // Optional serialized input `metadata` may be attached to each input
+  // (`metadata` must be either empty or have size `inputs.size()`).
   // Returns true on success, false on failure.
   // Post-condition:
-  // `batch_result` has results for every `input`, even on failure.
+  // `batch_result` has results for every `input`, even on failure, and
+  // `batch_result.num_outputs_read()` reflects the number of completed inputs.
   virtual bool Execute(std::string_view binary,
                        absl::Span<const ByteSpan> inputs,
+                       absl::Span<const ByteSpan> metadata,
                        BatchResult& batch_result) = 0;
+
+  // Convenience overload for `Execute` without inbound input metadata.
+  bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               BatchResult& batch_result) {
+    return Execute(binary, inputs, /*metadata=*/{}, batch_result);
+  }
 
   // Takes non-empty `inputs` and returns at most `num_mutants` mutated inputs.
   virtual std::vector<Mutant> Mutate(absl::Span<const MutationInputRef> inputs,
@@ -109,9 +119,9 @@ class CentipedeCallbacks {
 
   // Same as ExecuteCentipedeSancovBinary, but uses shared memory.
   // Much faster for fast targets since it uses fewer system calls.
-  int ExecuteCentipedeSancovBinaryWithShmem(std::string_view binary,
-                                            absl::Span<const ByteSpan> inputs,
-                                            BatchResult& batch_result);
+  int ExecuteCentipedeSancovBinaryWithShmem(
+      std::string_view binary, absl::Span<const ByteSpan> inputs,
+      BatchResult& batch_result, absl::Span<const ByteSpan> metadata = {});
 
   // Constructs a string CENTIPEDE_RUNNER_FLAGS=":flag1:flag2:...",
   // where the flags are determined by `env` and also include `extra_flags`.

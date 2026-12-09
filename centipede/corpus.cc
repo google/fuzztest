@@ -38,7 +38,6 @@
 #include "./common/logging.h"  // IWYU pragma: keep
 #include "./common/remote_file.h"
 #include "./common/status_macros.h"
-#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 
@@ -231,8 +230,7 @@ size_t Corpus::Prune(const FeatureSet &fs,
   return subset_to_remove.size();
 }
 
-void Corpus::Add(ByteSpan data, const FeatureVec& fv,
-                 const ExecutionMetadata& metadata,
+void Corpus::Add(ByteSpan data, const FeatureVec& fv, const ByteArray& metadata,
                  const ExecutionResult::Stats& stats, const FeatureSet& fs,
                  const CoverageFrontier& coverage_frontier) {
   // TODO(kcc): use coverage_frontier.
@@ -245,7 +243,7 @@ void Corpus::Add(ByteSpan data, const FeatureVec& fv,
 }
 
 bool Corpus::TryReduceInput(size_t index, ByteSpan data, const FeatureVec& fv,
-                            const ExecutionMetadata& metadata,
+                            const ByteArray& metadata,
                             const ExecutionResult::Stats& stats) {
   if (!IsFeatureVecSubsumed(records_[index].features, fv)) {
     return false;

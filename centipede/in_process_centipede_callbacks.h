@@ -49,7 +49,9 @@ class InProcessCentipedeCallbacks : public CentipedeCallbacks {
   InProcessCentipedeCallbacks& operator=(const InProcessCentipedeCallbacks&) =
       delete;
 
+  using CentipedeCallbacks::Execute;
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override;
 
   std::vector<Mutant> Mutate(absl::Span<const MutationInputRef> inputs,

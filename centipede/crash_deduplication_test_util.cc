@@ -27,6 +27,7 @@ namespace fuzztest::internal {
 
 bool FakeCentipedeCallbacks::Execute(std::string_view binary,
                                      absl::Span<const ByteSpan> inputs,
+                                     absl::Span<const ByteSpan> metadata,
                                      BatchResult& batch_result) {
   batch_result.ClearAndResize(inputs.size());
   for (size_t i = 0; i < inputs.size(); ++i) {

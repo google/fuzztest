@@ -45,8 +45,10 @@
 #include "./centipede/stop.h"
 #include "./centipede/util.h"
 #include "./centipede/workdir.h"
+#include "./common/blob_file.h"
 #include "./common/defs.h"
 #include "./common/hash.h"
+#include "./common/logging.h"
 #include "./common/temp_dir.h"
 
 namespace fuzztest::internal {
@@ -1280,6 +1282,7 @@ class FlakyCrashCallbacks : public CentipedeCallbacks {
         crash_on_attempt_(crash_on_attempt) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     ++execute_calls_;
     batch_result.ClearAndResize(inputs.size());
@@ -1374,6 +1377,7 @@ class RecordingCrashCallbacks : public CentipedeCallbacks {
         on_stop_(on_stop) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_sizes_.push_back(inputs.size());
     batch_result.ClearAndResize(inputs.size());
@@ -1458,6 +1462,7 @@ class BatchTimeoutCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     batch_result.exit_code() = EXIT_FAILURE;
@@ -1834,6 +1839,92 @@ TEST_F(OrganizeCrashingInputsTest, ReplaysExistingCrashesOldestMTimeFirst) {
 
   // Crash B (older mtime) must be replayed before Crash A (newer mtime).
   EXPECT_THAT(callbacks.executed_inputs(), ElementsAre("inputB"));
+}
+
+TEST_F(OrganizeCrashingInputsTest,
+       ReplaysExistingAndIncubatingCrashesWithReadOnlyInputMetadata) {
+  const std::filesystem::path existing_path =
+      SetContentsAndGetPath(crashing_dir(), "bug1-csig1-isig1", "input1");
+  const auto now = std::filesystem::file_time_type::clock::now();
+  std::filesystem::last_write_time(existing_path, now - std::chrono::hours(25));
+  SetContentsAndGetPath(incubating_dir(), "isig2", "input2");
+
+  const std::filesystem::path metadata_dir =
+      crashing_dir().parent_path() / "read_only_input_metadata";
+  std::filesystem::create_directories(metadata_dir);
+  const WorkDir metadata_workdir{metadata_dir.string(), "", "",
+                                 /*my_shard_index=*/0};
+  auto writer = DefaultBlobFileWriterFactory();
+  FUZZTEST_CHECK_OK(
+      writer->Open(metadata_workdir.InputMetadataFilePaths().Shard(0), "w"));
+  const ByteArray input1_bytes = {'i', 'n', 'p', 'u', 't', '1'};
+  const ByteArray input2_bytes = {'i', 'n', 'p', 'u', 't', '2'};
+  const ByteArray meta1 = {'m', '1'};
+  const ByteArray meta2 = {'m', '2'};
+  FUZZTEST_CHECK_OK(
+      writer->Write(PackInputMetadataAndHash(input1_bytes, meta1)));
+  FUZZTEST_CHECK_OK(
+      writer->Write(PackInputMetadataAndHash(input2_bytes, meta2)));
+  FUZZTEST_CHECK_OK(writer->Close());
+
+  class MetadataCheckingCallbacks : public CentipedeCallbacks {
+   public:
+    MetadataCheckingCallbacks(const Environment& env,
+                              StopCondition& stop_condition)
+        : CentipedeCallbacks(env, stop_condition) {}
+
+    bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+                 absl::Span<const ByteSpan> metadata,
+                 BatchResult& batch_result) override {
+      batch_result.ClearAndResize(inputs.size());
+      if (inputs.empty()) return true;
+      const std::string input(reinterpret_cast<const char*>(inputs[0].data()),
+                              inputs[0].size());
+      const std::string meta =
+          metadata.empty()
+              ? ""
+              : std::string(reinterpret_cast<const char*>(metadata[0].data()),
+                            metadata[0].size());
+      if (input == "input1" && meta == "m1") {
+        batch_result.exit_code() = EXIT_FAILURE;
+        batch_result.failure_signature() = "csig1";
+        batch_result.failure_description() = "desc1";
+        return false;
+      }
+      if (input == "input2" && meta == "m2") {
+        batch_result.exit_code() = EXIT_FAILURE;
+        batch_result.failure_signature() = "csig2";
+        batch_result.failure_description() = "desc2";
+        return false;
+      }
+      batch_result.num_outputs_read() = inputs.size();
+      return true;
+    }
+  };
+
+  Environment test_env = env();
+  test_env.read_only_input_metadata_dir = metadata_dir.string();
+  MetadataCheckingCallbacks callbacks(test_env, stop_condition());
+  NonOwningCallbacksFactory factory(callbacks);
+
+  ASSERT_TRUE(OrganizeCrashingInputs(regression_dir(), crashing_dir(), test_env,
+                                     factory, /*new_crashes_by_signature=*/{},
+                                     crash_summary(),
+                                     /*regression_ttl=*/absl::Hours(24))
+                  .ok());
+
+  EXPECT_THAT(ReadFiles(regression_dir()), IsEmpty());
+  EXPECT_THAT(ReadFiles(incubating_dir()), IsEmpty());
+  EXPECT_THAT(ReadFiles(crashing_dir()),
+              UnorderedElementsAre(
+                  FieldsAre("bug1-csig1-isig1", "input1"),
+                  FieldsAre(MatchesRegex("[a-f0-9]+-csig2-isig2"), "input2")));
+  std::string crash_report;
+  crash_summary().Report(&crash_report);
+  EXPECT_THAT(crash_report, AllOf(HasSubstr("Total crashes: 2"),
+                                  HasSubstr("Crash ID   : bug1-csig1-isig1"),
+                                  HasSubstr("Signature  : csig1"),
+                                  HasSubstr("Signature  : csig2")));
 }
 
 }  // namespace
