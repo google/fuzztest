@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>  // NOLINT
 #include <string>
 #include <system_error>  // NOLINT
 #include <vector>
@@ -27,6 +28,8 @@
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/flags/marshalling.h"
+#include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
@@ -35,6 +38,7 @@
 #include "./centipede/knobs.h"
 #include "./centipede/util.h"
 #include "./common/defs.h"
+#include "./common/hash.h"
 #include "./common/logging.h"
 #include "./common/remote_file.h"
 #include "./common/status_macros.h"
@@ -223,20 +227,67 @@ void Environment::UpdateForExperiment() {
   load_other_shard_frequency = 0;  // The experiments should be independent.
 }
 
-void Environment::ReadKnobsFileIfSpecified() {
+absl::Status Environment::PostProcess() {
+  if (j != 0) {
+    total_shards = j;
+    num_threads = j;
+    my_shard_index = 0;
+  }
+  if (total_shards < 1) {
+    return absl::InvalidArgumentError("total_shards must be at least 1");
+  }
+  if (batch_size < 1) {
+    return absl::InvalidArgumentError("batch_size must be at least 1");
+  }
+  if (num_threads < 1) {
+    return absl::InvalidArgumentError("num_threads must be at least 1");
+  }
+  if (num_threads > total_shards) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("num_threads (", num_threads,
+                     ") must not exceed total_shards (", total_shards, ")"));
+  }
+  if (my_shard_index > total_shards - num_threads) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "my_shard_index (", my_shard_index, ") + num_threads (", num_threads,
+        ") must not exceed total_shards (", total_shards, ")"));
+  }
+
+  if (coverage_binary.empty()) {
+    coverage_binary = *absl::StrSplit(binary, ' ').begin();
+  }
+  binary_name = std::filesystem::path(coverage_binary).filename().string();
+  RETURN_IF_NOT_OK(UpdateBinaryHashIfEmpty());
+
+  UpdateTimeoutPerBatchIfEqualTo(Default().timeout_per_batch);
+
+  if (!clang_coverage_binary.empty()) {
+    extra_binaries.push_back(clang_coverage_binary);
+  }
+
+  if (absl::StrContains(binary, "@@")) {
+    FUZZTEST_LOG(INFO)
+        << "@@ detected; running in standalone mode with batch_size=1";
+    has_input_wildcards = true;
+    batch_size = 1;
+    // TODO(kcc): do we need to check if extra_binaries have @@?
+  }
+
+  return ReadKnobsFileIfSpecified();
+}
+
+absl::Status Environment::ReadKnobsFileIfSpecified() {
   const std::string_view knobs_file_path = knobs_file;
-  if (knobs_file_path.empty()) return;
+  if (knobs_file_path.empty()) return absl::OkStatus();
   ByteArray knob_bytes;
-  auto *f = ValueOrDie(RemoteFileOpen(knobs_file, "r"));
-  FUZZTEST_CHECK(f) << "Failed to open remote file " << knobs_file;
-  FUZZTEST_CHECK_OK(RemoteFileRead(f, knob_bytes));
-  FUZZTEST_CHECK_OK(RemoteFileClose(f));
+  RETURN_IF_NOT_OK(RemoteFileGetContents(knobs_file_path, knob_bytes));
   FUZZTEST_VLOG(1) << "Knobs: " << knob_bytes.size() << " knobs read from "
                    << knobs_file;
   knobs.Set(knob_bytes);
   knobs.ForEachKnob([](std::string_view name, Knobs::value_type value) {
     FUZZTEST_VLOG(1) << "knob " << name << ": " << static_cast<uint32_t>(value);
   });
+  return absl::OkStatus();
 }
 
 void Environment::UpdateWithTargetConfig(
@@ -338,10 +389,12 @@ void Environment::UpdateTimeoutPerBatchIfEqualTo(size_t val) {
                    << " sec (see --help for details)";
 }
 
-void Environment::UpdateBinaryHashIfEmpty() {
-  if (binary_hash.empty()) {
-    binary_hash = HashOfFileContents(coverage_binary);
-  }
+absl::Status Environment::UpdateBinaryHashIfEmpty() {
+  if (!binary_hash.empty() || coverage_binary.empty()) return absl::OkStatus();
+  std::string file_contents;
+  RETURN_IF_NOT_OK(RemoteFileGetContents(coverage_binary, file_contents));
+  binary_hash = Hash(file_contents);
+  return absl::OkStatus();
 }
 
 std::vector<std::string> Environment::CreateFlags() const {
