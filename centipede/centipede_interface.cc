@@ -47,6 +47,7 @@
 #include "./centipede/centipede.h"
 #include "./centipede/centipede_callbacks.h"
 #include "./centipede/command.h"
+#include "./centipede/corpus_io.h"
 #include "./centipede/coverage.h"
 #include "./centipede/crash_deduplication.h"
 #include "./centipede/crash_summary.h"
@@ -238,7 +239,8 @@ std::vector<Environment> CreateEnvironmentsForThreads(
 void Fuzz(const Environment& env, const BinaryInfo& binary_info,
           std::string_view pcs_file_path,
           CentipedeCallbacksFactory& callbacks_factory,
-          StopCondition& stop_condition) {
+          StopCondition& stop_condition,
+          size_t* num_saved_input_metadata_out = nullptr) {
   CoverageLogger coverage_logger(binary_info.pc_table, binary_info.symbols);
 
   std::vector<Environment> envs =
@@ -270,8 +272,26 @@ void Fuzz(const Environment& env, const BinaryInfo& binary_info,
         });
   }
 
+  absl::flat_hash_map<std::string, ByteArray> initial_input_metadata;
+  if (!env.read_only_input_metadata_dir.empty()) {
+    if (!RemotePathIsDirectory(env.read_only_input_metadata_dir)) {
+      FUZZTEST_LOG(WARNING)
+          << "--read_only_input_metadata_dir does not exist or is not a "
+             "directory: "
+          << env.read_only_input_metadata_dir;
+    } else {
+      initial_input_metadata =
+          ReadInputMetadataFromDir(env.read_only_input_metadata_dir);
+      FUZZTEST_LOG(INFO) << "Loaded " << initial_input_metadata.size()
+                         << " input metadata entries from "
+                         << env.read_only_input_metadata_dir;
+    }
+  }
+
+  std::atomic<size_t> num_saved_input_metadata = 0;
   auto fuzzing_worker = [&env, &callbacks_factory, &binary_info,
-                         &coverage_logger, &stop_condition](
+                         &coverage_logger, &stop_condition,
+                         &initial_input_metadata, &num_saved_input_metadata](
                             Environment& my_env, std::atomic<Stats>& stats,
                             bool create_tmpdir) {
     if (create_tmpdir) CreateLocalDirRemovedAtExit(TemporaryLocalDirPath());
@@ -282,9 +302,13 @@ void Fuzz(const Environment& env, const BinaryInfo& binary_info,
 
     ScopedCentipedeCallbacks scoped_callbacks(callbacks_factory, my_env,
                                               stop_condition);
-    Centipede centipede(my_env, *scoped_callbacks.callbacks(), binary_info,
-                        coverage_logger, stats, stop_condition);
+    Centipede centipede(
+        my_env, *scoped_callbacks.callbacks(), binary_info, coverage_logger,
+        stats, stop_condition,
+        initial_input_metadata.empty() ? nullptr : &initial_input_metadata);
     centipede.FuzzingLoop();
+    num_saved_input_metadata.fetch_add(centipede.num_saved_input_metadata(),
+                                       std::memory_order_relaxed);
   };
 
   if (env.num_threads == 1) {
@@ -313,6 +337,10 @@ void Fuzz(const Environment& env, const BinaryInfo& binary_info,
     reporter.Stop();
   }
 
+  if (num_saved_input_metadata_out != nullptr) {
+    *num_saved_input_metadata_out =
+        num_saved_input_metadata.load(std::memory_order_relaxed);
+  }
   if (!env.knobs_file.empty()) PrintRewardValues(stats_vec, std::cerr);
 }
 
@@ -432,6 +460,16 @@ DatabasePaths GetDatabasePaths(std::string_view corpus_database,
 
 DatabasePaths GetDatabasePaths(const Environment& env) {
   return GetDatabasePaths(env.fuzztest_corpus_database, env);
+}
+
+std::filesystem::path GetInputMetadataDir(const Environment& env) {
+  const auto workdir_root_path =
+      env.fuzztest_workdir_root.empty()
+          ? std::filesystem::path(env.fuzztest_corpus_database) /
+                env.fuzztest_binary_identifier
+          : std::filesystem::path(env.fuzztest_workdir_root) /
+                env.fuzztest_binary_identifier;
+  return workdir_root_path / "input-metadata" / env.test_name;
 }
 
 // Returns the coverage directories of the fuzz test in the seed corpus
@@ -611,9 +649,17 @@ void UpdateCorpusDatabase(Environment env,
       }
       // If execution IDs match and the previous coverage exists, it means
       // the same workflow got interrupted when running the test. So we resume
-      // the test.
-      is_resuming = true;
-      FUZZTEST_LOG(INFO) << "Resuming running the fuzz test " << env.test_name;
+      // the test, unless saving input metadata (resuming skips `Rerun()` for
+      // already-featured inputs, which can leave metadata incomplete after
+      // preemption).
+      if (!env.fuzztest_save_input_metadata) {
+        is_resuming = true;
+        FUZZTEST_LOG(INFO) << "Resuming running the fuzz test "
+                           << env.test_name;
+      } else {
+        FUZZTEST_LOG(INFO) << "Restarting the fuzz test " << env.test_name
+                           << " from scratch to save complete input metadata";
+      }
     } else {
       // If the execution IDs mismatch, we start a new run.
       is_resuming = false;
@@ -685,6 +731,12 @@ void UpdateCorpusDatabase(Environment env,
     return;
   }
 
+  const auto input_metadata_dir = GetInputMetadataDir(env);
+  if (env.fuzztest_load_input_metadata &&
+      env.read_only_input_metadata_dir.empty()) {
+    env.read_only_input_metadata_dir = input_metadata_dir.string();
+  }
+
   FUZZTEST_LOG(INFO) << (env.fuzztest_only_replay ? "Replaying " : "Fuzzing ")
                      << env.test_name << " for " << time_limit
                      << "\n\tTest binary: " << env.binary;
@@ -693,7 +745,9 @@ void UpdateCorpusDatabase(Environment env,
   stop_condition.SetStopTime(start_time + time_limit);
   PeriodicAction record_fuzzing_time =
       RecordFuzzingTime(fuzzing_time_file, start_time - time_spent);
-  Fuzz(env, binary_info, pcs_file_path, callbacks_factory, stop_condition);
+  size_t num_saved_input_metadata = 0;
+  Fuzz(env, binary_info, pcs_file_path, callbacks_factory, stop_condition,
+       &num_saved_input_metadata);
   record_fuzzing_time.Nudge();
   record_fuzzing_time.Stop();
 
@@ -715,6 +769,50 @@ void UpdateCorpusDatabase(Environment env,
                             "requested without failure.";
     }
     return;
+  }
+
+  if (env.fuzztest_save_input_metadata) {
+    if (env.fuzztest_only_replay && stop_condition.ShouldStop()) {
+      FUZZTEST_LOG(ERROR)
+          << "Input metadata replay reached the time limit before finishing "
+             "all inputs for "
+          << env.test_name
+          << "; aborting without overwriting existing input metadata in "
+          << input_metadata_dir.string() << ".";
+      stop_condition.RequestStop(
+          EXIT_FAILURE,
+          "Input metadata replay reached the time limit before finishing all "
+          "inputs.");
+      return;
+    }
+    if (RemotePathExists(input_metadata_dir.string())) {
+      FUZZTEST_CHECK_OK(RemotePathDelete(input_metadata_dir.string(),
+                                         /*recursively=*/true));
+    }
+    FUZZTEST_CHECK_OK(RemoteMkdir(input_metadata_dir.string()));
+    const auto metadata_file_paths =
+        WorkDir{"", "", "", 0}.InputMetadataFilePaths();
+    std::vector<std::string> workdir_files =
+        ValueOrDie(RemoteListFiles(env.workdir, /*recursively=*/false));
+    std::vector<std::string> input_metadata_files;
+    for (std::string& path : workdir_files) {
+      const std::string filename =
+          std::filesystem::path(path).filename().string();
+      if (metadata_file_paths.GetShardIndex(filename).has_value()) {
+        input_metadata_files.push_back(std::move(path));
+      }
+    }
+    std::sort(input_metadata_files.begin(), input_metadata_files.end());
+    for (const std::string& metadata_file : input_metadata_files) {
+      const std::string file_name =
+          std::filesystem::path(metadata_file).filename().string();
+      FUZZTEST_CHECK_OK(RemoteFileCopy(
+          metadata_file, (input_metadata_dir / file_name).string()));
+    }
+    FUZZTEST_LOG(INFO) << "Saved " << num_saved_input_metadata
+                       << " input metadata entries across "
+                       << input_metadata_files.size() << " shard(s) to "
+                       << input_metadata_dir.string();
   }
 
   const absl::Duration dedup_time_limit =
@@ -784,6 +882,11 @@ void ReplayCrash(const Environment& env,
   Environment run_crash_env = env;
   run_crash_env.load_shards_only = true;
   run_crash_env.persistent_mode = false;
+  if (env.fuzztest_load_input_metadata &&
+      run_crash_env.read_only_input_metadata_dir.empty()) {
+    run_crash_env.read_only_input_metadata_dir =
+        GetInputMetadataDir(env).string();
+  }
   Fuzz(run_crash_env, {}, "", callbacks_factory, stop_condition);
   if (env.report_crash_summary) {
     CrashSummary crash_summary{env.fuzztest_binary_identifier, env.test_name};
@@ -835,6 +938,10 @@ int ExportCrash(const Environment& env) {
 int CentipedeMain(const Environment& env,
                   CentipedeCallbacksFactory& callbacks_factory,
                   StopCondition* stop_condition) {
+  FUZZTEST_QCHECK(!env.has_input_wildcards ||
+                  env.read_only_input_metadata_dir.empty())
+      << "--read_only_input_metadata_dir is not supported when --binary "
+         "contains input wildcards ('@@').";
   StopCondition default_stop_condition;
   if (stop_condition == nullptr) {
     stop_condition = &default_stop_condition;
