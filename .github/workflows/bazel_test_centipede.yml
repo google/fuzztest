@@ -199,7 +199,8 @@ jobs:
           --copt=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH `
           --extra_toolchains=@local_config_cc//:cc-toolchain-x64_windows-clang-cl `
           --extra_execution_platforms=//:x64_windows-clang-cl --enable_runfiles `
-          -- centipede:util_test centipede:command_test centipede:shared_memory_blob_sequence_test
+          -- centipede:util_test centipede:command_test centipede:shared_memory_blob_sequence_test `
+          centipede:rusage_stats_test
       - name: Save new cache based on main
         # Save a new cache on nightly scheduled runs (or manual dispatch on
         # main), or on a push to main when no previous cache exists for this

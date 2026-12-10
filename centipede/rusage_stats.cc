@@ -14,6 +14,11 @@
 
 #include "./centipede/rusage_stats.h"
 
+#ifdef _WIN32
+#include "./common/windows_includes.h"
+#else  // _WIN32
+
+#include <sys/resource.h>
 #ifdef __APPLE__
 #include <libproc.h>
 #include <sys/proc.h>
@@ -22,6 +27,8 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#endif  // _WIN32
 
 #include <array>
 #include <cinttypes>
@@ -37,6 +44,7 @@
 #include <sstream>
 #include <string>
 #include <thread>  // NOLINT: For hardware_concurrency() only.
+#include <type_traits>
 
 #include "absl/base/nullability.h"
 #include "absl/strings/str_cat.h"
@@ -47,41 +55,73 @@
 
 namespace fuzztest::internal {
 
+namespace {
+
+void GetTimeUsage(double& user, double& sys) {
+#ifdef _WIN32
+  FILETIME creation_time, exit_time, kernel_time, user_time;
+  FUZZTEST_CHECK(GetProcessTimes(GetCurrentProcess(), &creation_time,
+                                 &exit_time, &kernel_time, &user_time) != 0)
+      << "Failed to get time usage by GetProcessTimes()";
+  uint64_t user_100ns =
+      (static_cast<uint64_t>(user_time.dwHighDateTime) << 32) |
+      user_time.dwLowDateTime;
+  uint64_t sys_100ns =
+      (static_cast<uint64_t>(kernel_time.dwHighDateTime) << 32) |
+      kernel_time.dwLowDateTime;
+  static constexpr double kSecondTo100ns = 1000 * 1000 * 10;
+  user = user_100ns / kSecondTo100ns;
+  sys = sys_100ns / kSecondTo100ns;
+#else
+  struct rusage rusage;
+  FUZZTEST_CHECK(getrusage(RUSAGE_SELF, &rusage) == 0)
+      << "Failed to get time usage by getrusage()";
+  user = absl::ToDoubleSeconds(absl::DurationFromTimeval(rusage.ru_utime));
+  sys = absl::ToDoubleSeconds(absl::DurationFromTimeval(rusage.ru_stime));
+#endif
+}
+
+}  // namespace
+
 //------------------------------------------------------------------------------
 //                               ProcessTimer
 //------------------------------------------------------------------------------
 
-ProcessTimer::ProcessTimer() : start_time_{absl::Now()}, start_rusage_{} {
-  getrusage(RUSAGE_SELF, &start_rusage_);
+ProcessTimer::ProcessTimer()
+    : start_time_{absl::Now()}, usage_user_{0}, usage_sys_{0} {
+  GetTimeUsage(usage_user_, usage_sys_);
 }
 
 void ProcessTimer::Get(double& user, double& sys, double& wall) const {
-  struct rusage curr_rusage = {};
-  getrusage(RUSAGE_SELF, &curr_rusage);
-  // clang-format off
-  user = absl::ToDoubleSeconds(
-      absl::DurationFromTimeval(curr_rusage.ru_utime) -
-      absl::DurationFromTimeval(start_rusage_.ru_utime));
-  sys = absl::ToDoubleSeconds(
-      absl::DurationFromTimeval(curr_rusage.ru_stime) -
-      absl::DurationFromTimeval(start_rusage_.ru_stime));
+  double cur_usage_user = 0;
+  double cur_usage_sys = 0;
+  GetTimeUsage(cur_usage_user, cur_usage_sys);
+  user = cur_usage_user - usage_user_;
+  sys = cur_usage_sys - usage_sys_;
   wall = absl::ToDoubleSeconds(absl::Now() - start_time_);
-  // clang-format on
 }
 
 //------------------------------------------------------------------------------
 //                               RUsageScope
 //------------------------------------------------------------------------------
 
-#ifdef __APPLE__
+// `ProcessId` is declared in the header without including platform headers.
+// Make sure that it matches the native process ID type.
+#ifdef _WIN32
+static_assert(std::is_same_v<ProcessId, DWORD>);
+#else
+static_assert(std::is_same_v<ProcessId, pid_t>);
+#endif
+
+#if defined(_WIN32) || defined(__APPLE__)
 class RUsageScope::PlatformInfo {
  public:
-  PlatformInfo(pid_t pid) : pid_(pid) {}
+  PlatformInfo(ProcessId pid) : pid_(pid) {}
 
-  pid_t pid() const { return pid_; }
+  ProcessId pid() const { return pid_; }
 
  private:
-  pid_t pid_;
+  ProcessId pid_;
 };
 #else
 class RUsageScope::PlatformInfo {
@@ -93,7 +133,7 @@ class RUsageScope::PlatformInfo {
     kNumDoNotUseDirectly = 3
   };
 
-  PlatformInfo(pid_t pid)
+  PlatformInfo(ProcessId pid)
       : proc_file_paths_{
             absl::StrFormat("/proc/%d/sched", pid),
             absl::StrFormat("/proc/%d/statm", pid),
@@ -112,15 +152,19 @@ class RUsageScope::PlatformInfo {
 #endif
 
 RUsageScope RUsageScope::ThisProcess() {  //
+#ifdef _WIN32
+  return RUsageScope{GetCurrentProcessId()};
+#else
   return RUsageScope{getpid()};
+#endif
 }
 
-RUsageScope RUsageScope::Process(pid_t pid) {  //
+RUsageScope RUsageScope::Process(ProcessId pid) {  //
   return RUsageScope{pid};
 }
 
-RUsageScope::RUsageScope(pid_t pid)
-    : description_{absl::StrFormat("PID=%d", pid)},
+RUsageScope::RUsageScope(ProcessId pid)
+    : description_{absl::StrCat("PID=", pid)},
       info_(std::make_shared<PlatformInfo>(pid)) {}
 
 namespace detail {
@@ -362,7 +406,10 @@ RUsageTiming RUsageTiming::Snapshot(  //
   // TODO(b/265480321): This does not honor `scope`.
   timer.Get(user_time, sys_time, wall_time);
   double cpu_utilization = 0;
-#ifdef __APPLE__
+#ifdef _WIN32
+  // TODO(b/552002345): Not supported on Windows yet. It could be derived from
+  // the `GetProcessTimes()` deltas over the wall time.
+#elif defined(__APPLE__)
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, scope.info().pid()};
   struct kinfo_proc info = {};
   size_t size = sizeof(info);
@@ -370,7 +417,7 @@ RUsageTiming RUsageTiming::Snapshot(  //
       sysctl(mib, sizeof(mib) / sizeof(mib[0]), &info, &size, NULL, 0) == 0)
       << "Error getting process information";
   cpu_utilization = info.kp_proc.p_pctcpu;
-#else   // __APPLE__
+#else   // Linux
   // Get the CPU utilization in 1/1024th units of the maximum from
   // /proc/self/sched. The maximum se.avg.util_avg field == SCHED_CAPACITY_SCALE
   // == 1024, as defined by the Linux scheduler code.
@@ -382,7 +429,7 @@ RUsageTiming RUsageTiming::Snapshot(  //
       &cpu_utilization);
   constexpr double kLinuxSchedCapacityScale = 1024;
   cpu_utilization /= kLinuxSchedCapacityScale;
-#endif  // __APPLE__
+#endif  // _WIN32
   return RUsageTiming{/*wall_time=*/absl::Seconds(wall_time),
                       /*user_time=*/absl::Seconds(user_time),
                       /*sys_time=*/absl::Seconds(sys_time),
@@ -517,7 +564,33 @@ RUsageMemory RUsageMemory::Max() {
 RUsageMemory RUsageMemory::Snapshot(const RUsageScope& scope) {
   [[maybe_unused]] MemSize vsize = 0, rss = 0, shared = 0, code = 0, unused = 0,
                            data = 0, vpeak = 0;
-#ifdef __APPLE__
+#ifdef _WIN32
+  HANDLE h_process = NULL;
+  if (scope.info().pid() == GetCurrentProcessId()) {
+    h_process = GetCurrentProcess();
+  } else {
+    h_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                            scope.info().pid());
+  }
+  if (h_process != NULL) {
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    if (GetProcessMemoryInfo(h_process,
+                             reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                             sizeof(pmc))) {
+      // Getting the proper v{size,peak} is too hard on Windows. Approximate
+      // them using the commit charge. Note that it can be smaller than rss,
+      // which also counts the shared and image pages. `data` is also the
+      // commit charge, so it is always equal to vsize.
+      vsize = static_cast<MemSize>(pmc.PrivateUsage);
+      vpeak = static_cast<MemSize>(pmc.PeakPagefileUsage);
+      rss = static_cast<MemSize>(pmc.WorkingSetSize);
+      data = static_cast<MemSize>(pmc.PrivateUsage);
+    }
+    if (h_process != GetCurrentProcess()) {
+      CloseHandle(h_process);
+    }
+  }
+#elif defined(__APPLE__)
   if (scope.info().pid() != getpid()) return {};
   struct proc_taskinfo pti = {};
   FUZZTEST_CHECK(proc_pidinfo(scope.info().pid(), PROC_PIDTASKINFO, 0, &pti,
@@ -534,7 +607,7 @@ RUsageMemory RUsageMemory::Snapshot(const RUsageScope& scope) {
   //
   // Here we assume `ru_maxrss` is in bytes according to some experiments.
   vpeak = vsize + (rusage.ru_maxrss - rss);
-#else   // __APPLE__
+#else   // Linux
   // Get memory stats except the VM peak from /proc/self/statm (see `man proc`).
   // TODO(b/265461840): Handle reading errors.
   (void)detail::ReadProcFileFields(  // ignore errors
@@ -557,7 +630,7 @@ RUsageMemory RUsageMemory::Snapshot(const RUsageScope& scope) {
   // NOTE: The units are specified in the file itself, but they are always kB.
   static constexpr int kVPeakUnits = 1024;
   vpeak *= kVPeakUnits;
-#endif  // __APPLE__
+#endif  // _WIN32
   // clang-format off
   return RUsageMemory{
       /*mem_vsize=*/ vsize,

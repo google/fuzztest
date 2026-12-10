@@ -32,6 +32,7 @@
 
 #include <windows.h>
 #include <io.h>
+#include <psapi.h>
 
 // clang-format on
 

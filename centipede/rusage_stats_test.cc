@@ -162,7 +162,7 @@ TEST(RUsageTimingTest, Accuracy) {
   const double kUserSecsLeeway = kHogSecs * kNumHogs * 0.1;
   // The instantaneous CPU usage should be very reliable with the used thread
   // synchronization scheme.
-  const double kCpuUtilLeeway = 0.1;
+  [[maybe_unused]] const double kCpuUtilLeeway = 0.1;
   // The average CPU usage numbers are volatile: use a generous leeway and
   // test only under --enable_system_load_sensitive_tests.
   const double kCpuCoresLeeway = kHogSecs / kWallSecs * 0.25;
@@ -227,7 +227,10 @@ TEST(RUsageTimingTest, Accuracy) {
 
     EXPECT_NEAR(  //
         user_time_histo.Average(), kHogSecs * kNumHogs, kUserSecsLeeway);
+#ifndef _WIN32
+    // CPU utilization is not supported on Windows.
     EXPECT_NEAR(cpu_util_histo.Average(), 1.0, kCpuUtilLeeway);
+#endif  // _WIN32
     EXPECT_NEAR(wall_time_histo.Average(), kWallSecs, kWallSecsLeeway);
     // The average CPU use is the ratio between the hog CPU time and, since
     // CpuHog idles the rest of the time, the total time.
@@ -275,9 +278,12 @@ TEST(RUsageMemoryTest, Accuracy) {
     // VPeak >= VSize.
     EXPECT_GE(before.mem_vpeak, before.mem_vsize);
     EXPECT_GE(after.mem_vpeak, after.mem_vsize);
-    // RSS <= VSize.
+#ifndef _WIN32
+    // RSS <= VSize. Not checked on Windows, where VSize is approximated by the
+    // commit charge, which does not count the shared and image pages in RSS.
     EXPECT_LE(before.mem_rss, before.mem_vsize);
     EXPECT_LE(after.mem_rss, after.mem_vsize);
+#endif  // _WIN32
 #else
     FUZZTEST_LOG(WARNING)
         << "Validation of test results omitted under *SAN: see code";
@@ -308,7 +314,7 @@ TEST(RUsageMemoryTest, Accuracy) {
 }
 
 TEST(RUsageMemoryTest, BadScope) {
-  constexpr pid_t kBadPid = 999999999;
+  constexpr ProcessId kBadPid = 999999999;
   EXPECT_NO_FATAL_FAILURE(  //
       const auto timing = RUsageTiming::Snapshot(RUsageScope::Process(kBadPid));
       FUZZTEST_VLOG(1) << "Timing: " << timing;);
@@ -507,11 +513,11 @@ TEST(RUsageTimingTest, Logging) {
 }
 
 TEST(RUsageMemoryTest, Logging) {
-  RUsageMemory memory{/*mem_vsize=*/1L * 1024 * 1024 * 1024,
-                      /*mem_vpeak=*/2L * 1024 * 1024 * 1024,
-                      /*mem_rss=*/500L * 1024 * 1024,
-                      /*mem_data=*/750L * 1024 * 1024,
-                      /*mem_shared=*/250L * 1024,
+  RUsageMemory memory{/*mem_vsize=*/1LL * 1024 * 1024 * 1024,
+                      /*mem_vpeak=*/2LL * 1024 * 1024 * 1024,
+                      /*mem_rss=*/500LL * 1024 * 1024,
+                      /*mem_data=*/750LL * 1024 * 1024,
+                      /*mem_shared=*/250LL * 1024,
                       /*is_delta=*/false};
 
   std::stringstream ss;
