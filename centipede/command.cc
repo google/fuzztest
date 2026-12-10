@@ -241,18 +241,21 @@ Command::Command(std::string_view path, Options options)
 Command::Command(std::string_view path) : Command{path, {}} {}
 
 std::string Command::ToString() const {
-#ifdef _WIN32
   std::string path = path_;
-  if (absl::StartsWith(path, kNoForkServerRequestPrefix)) {
-    path = path.substr(kNoForkServerRequestPrefix.size());
+  if (!options_.path_is_literal_binary) {
+    // Strip the % prefixes, if any.
+    if (absl::StartsWith(path, kNoForkServerRequestPrefix)) {
+      path = path.substr(kNoForkServerRequestPrefix.size());
+    }
+    // Replace @@ with temp_file_path_.
+    constexpr std::string_view kTempFileWildCard = "@@";
+    if (absl::StrContains(path, kTempFileWildCard)) {
+      FUZZTEST_CHECK(!options_.temp_file_path.empty());
+      path = absl::StrReplaceAll(
+          path, {{kTempFileWildCard, options_.temp_file_path}});
+    }
   }
-  constexpr std::string_view kTempFileWildCard = "@@";
-  if (absl::StrContains(path, kTempFileWildCard)) {
-    FUZZTEST_CHECK(!options_.temp_file_path.empty());
-    std::string temp_file = options_.temp_file_path;
-    path = absl::StrReplaceAll(path, {{kTempFileWildCard, temp_file}});
-  }
-  std::string binary_cmd = path;
+#ifdef _WIN32
   auto Escape = [](std::string_view s) {
     std::string r = "\"";
     size_t num_bs = 0;
@@ -271,6 +274,8 @@ std::string Command::ToString() const {
     r += '"';
     return r;
   };
+  std::string binary_cmd =
+      options_.path_is_literal_binary ? Escape(path) : path;
   for (const auto& arg : options_.args) {
     absl::StrAppend(&binary_cmd, " ", Escape(arg));
   }
@@ -295,19 +300,17 @@ std::string Command::ToString() const {
     ss.push_back(ShellEscape(var));
   }
   // path.
-  std::string path = path_;
-  // Strip the % prefixes, if any.
-  if (absl::StartsWith(path, kNoForkServerRequestPrefix)) {
-    path = path.substr(kNoForkServerRequestPrefix.size());
+  if (options_.path_is_literal_binary) {
+    // `env` would take a path with '=' as a variable assignment, and a path
+    // that starts with '-' as an option. So `env` runs a shell, and the `exec`
+    // of the shell runs the path. `exec` takes options too, and not every
+    // shell accepts "--" to end them, so such a path gets a "./" prefix.
+    ss.push_back("/bin/sh -c 'exec \"$@\"' _");
+    ss.push_back(ShellEscape(
+        absl::StartsWith(path, "-") ? absl::StrCat("./", path) : path));
+  } else {
+    ss.push_back(std::move(path));
   }
-  // Replace @@ with temp_file_path_.
-  constexpr std::string_view kTempFileWildCard = "@@";
-  if (absl::StrContains(path, kTempFileWildCard)) {
-    FUZZTEST_CHECK(!options_.temp_file_path.empty());
-    path = absl::StrReplaceAll(path,
-                               {{kTempFileWildCard, options_.temp_file_path}});
-  }
-  ss.push_back(std::move(path));
   // args.
   for (const auto& arg : options_.args) {
     ss.push_back(ShellEscape(arg));
@@ -336,7 +339,8 @@ bool Command::StartForkServer(std::string_view temp_dir_path,
 #ifdef _WIN32
   return false;
 #else
-  if (absl::StartsWith(path_, kNoForkServerRequestPrefix)) {
+  if (!options_.path_is_literal_binary &&
+      absl::StartsWith(path_, kNoForkServerRequestPrefix)) {
     FUZZTEST_VLOG(2) << "Fork server disabled for " << path();
     return false;
   }
