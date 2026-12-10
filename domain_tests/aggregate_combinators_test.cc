@@ -14,6 +14,7 @@
 
 // Tests of StructOf, ConstructorOf, VariantOf and OptionalOf.
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -315,6 +316,40 @@ TEST(VariantOf, ValidationRejectsInvalidValue) {
       domain_b.ValidateCorpusValue(value_a.corpus_value),
       IsInvalid(testing::MatchesRegex(
           R"(Invalid value for variant domain >> The value .+ is not InRange\(.+\))")));
+}
+
+TEST(VariantOf, ShrinkingPreservesActiveAlternative) {
+  using X = std::variant<int, std::string>;
+  Domain<X> domain = VariantOf(Arbitrary<int>(), Arbitrary<std::string>());
+  absl::BitGen bitgen;
+  Value initial(domain, X{std::string(16, 'a')});
+
+  // With two alternatives, pre-fix alternative switches occurred with
+  // probability 0.2 * 0.5 = 0.1 per mutation.
+  for (int i = 0;
+       i < IterationsToHitAll(/*num_cases=*/1, /*hit_probability=*/0.1); ++i) {
+    Value value = initial;
+    value.Mutate(domain, bitgen, {}, /*only_shrink=*/true);
+    ASSERT_EQ(value.user_value.index(), 1) << "iteration " << i;
+    ASSERT_LE(std::get<1>(value.user_value).size(), 16) << "iteration " << i;
+  }
+
+  // Verify shrinking delegates to the active inner domain until empty while
+  // preserving the active alternative and monotonic size.
+  Value value = initial;
+  constexpr int kMaxSteps = 1000;
+  int steps = 0;
+  while (!std::get<1>(value.user_value).empty()) {
+    const size_t prev_size = std::get<1>(value.user_value).size();
+    value.Mutate(domain, bitgen, {}, /*only_shrink=*/true);
+    ASSERT_EQ(value.user_value.index(), 1) << "step " << steps;
+    ASSERT_LE(std::get<1>(value.user_value).size(), prev_size)
+        << "step " << steps;
+    ++steps;
+    ASSERT_LT(steps, kMaxSteps)
+        << "Failed to shrink active string alternative to empty from size "
+        << std::get<1>(value.user_value).size();
+  }
 }
 
 TEST(OptionalOf, InitCanMakeValuesOrNull) {
