@@ -255,7 +255,11 @@ impl<'a> FuzzTestRegistrationCtx<'a> {
               fn mutate(&mut self) {
                   todo!("Not implemented!")
               }
-              fn execute<'a>(&self, args: &'a #crate_name::domains::GenericCorpusValue) -> bool {
+              fn execute_with(
+                  &self,
+                  args: &#crate_name::domains::GenericCorpusValue,
+                  around_property: &mut dyn FnMut(&mut dyn FnMut()),
+              ) -> bool {
                   use #crate_name::domains::Domain;
 
                   let wrapper = args
@@ -269,9 +273,19 @@ impl<'a> FuzzTestRegistrationCtx<'a> {
                       .expect("Failed to get user value from corpus value")
                   };
 
-                  let user_value = get_user_value();
-                  let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.test_fn)(#(user_value.#fuzz_test_domain_field_names),* ) ));
-                  if result.is_err() {
+                  let mut user_value = ::std::option::Option::Some(get_user_value());
+                  let mut panicked = false;
+                  around_property(&mut || {
+                      let user_value = user_value
+                          .take()
+                          .expect("property closure should be invoked at most once");
+                      let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                          (self.test_fn)(#(user_value.#fuzz_test_domain_field_names),*)
+                      }));
+                      panicked = result.is_err();
+                  });
+                  assert!(user_value.is_none(), "property closure should be invoked once");
+                  if panicked {
                       let user_value = get_user_value();
                       self.print_finding_report(
                           &FUZZTEST_INFO,
@@ -279,7 +293,7 @@ impl<'a> FuzzTestRegistrationCtx<'a> {
                       );
                   }
 
-                  result.is_ok()
+                  !panicked
               }
               fn domains(&self) -> std::sync::Arc<std::sync::Mutex<dyn #crate_name::domains::GenericDomain>> {
                 std::sync::Arc::clone(&self.domain) as std::sync::Arc<std::sync::Mutex<dyn #crate_name::domains::GenericDomain>>
@@ -334,7 +348,11 @@ mod tests {
                   fn mutate(&mut self) {
                     todo!("Not implemented!")
                   }
-                  fn execute<'a>(&self, args: &'a ::fuzztest::domains::GenericCorpusValue) -> bool {
+                  fn execute_with(
+                      &self,
+                      args: &::fuzztest::domains::GenericCorpusValue,
+                      around_property: &mut dyn FnMut(&mut dyn FnMut()),
+                  ) -> bool {
                     use ::fuzztest::domains::Domain;
 
                     let wrapper = args
@@ -348,10 +366,19 @@ mod tests {
                         .expect("Failed to get user value from corpus value")
                     };
 
-                    // Safety: Data is not reused after the test.
-                    let user_value = get_user_value();
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.test_fn)(user_value.a, user_value.b) ));
-                    if result.is_err() {
+                    let mut user_value = ::std::option::Option::Some(get_user_value());
+                    let mut panicked = false;
+                    around_property(&mut || {
+                        let user_value = user_value
+                            .take()
+                            .expect("property closure should be invoked at most once");
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            (self.test_fn)(user_value.a, user_value.b)
+                        }));
+                        panicked = result.is_err();
+                    });
+                    assert!(user_value.is_none(), "property closure should be invoked once");
+                    if panicked {
                         let user_value = get_user_value();
                         self.print_finding_report(
                             &FUZZTEST_INFO,
@@ -359,7 +386,7 @@ mod tests {
                         );
                     }
 
-                    result.is_ok()
+                    !panicked
                   }
                   fn domains(&self) -> std::sync::Arc<std::sync::Mutex<dyn ::fuzztest::domains::GenericDomain>> {
                     std::sync::Arc::clone(&self.domain) as std::sync::Arc<std::sync::Mutex<dyn ::fuzztest::domains::GenericDomain>>

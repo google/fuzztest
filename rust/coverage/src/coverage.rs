@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use engine::{CoverageDomainRegistry, FeedbackSink};
+use std::marker::PhantomData;
 use std::sync::{Mutex, MutexGuard};
 
 #[cfg(test)]
@@ -29,8 +30,8 @@ struct SanCovRuntimeRawFeatureParts {
 /// thread, also while the coverage is processed, as it does in a C++ fuzz test. In a build that
 /// instruments this crate too, taking and releasing the lock is itself instrumented code, and
 /// adds the same few features to every execution.
-// Safety invariant: this crate calls `SanCovRuntimeClearCoverage`,
-// `SanCovRuntimePostProcessCoverage`, `SanCovRuntimeEmitFeatures`, and (in tests)
+// Safety invariant: this crate calls `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`,
+// `SanCovRuntimeClearCoverage`, `SanCovRuntimeEmitFeatures`, and (in tests)
 // `SanCovRuntimeGetCoverage` only while it holds this lock. Their declarations are private to this
 // module.
 static RUNTIME: Mutex<()> = Mutex::new(());
@@ -39,34 +40,108 @@ static RUNTIME: Mutex<()> = Mutex::new(());
 ///
 /// # Safety-usable invariant
 ///
-/// While the returned guard is alive, neither another thread nor a reentrant call on the current
-/// thread can acquire `RUNTIME`: per `std::sync::Mutex::lock`, re-locking `RUNTIME` on the
-/// current thread while the guard is held either deadlocks or panics without acquiring the lock.
+/// While the returned guard is alive, no concurrent or reentrant call in this process runs
+/// `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
+/// `SanCovRuntimeEmitFeatures`, or (in tests) `SanCovRuntimeGetCoverage`:
+///
+/// * Per `std::sync::Mutex::lock`, neither another thread nor a reentrant call on the current
+///   thread can acquire `RUNTIME` while the guard is held (re-locking deadlocks or panics without
+///   acquiring the lock; panicking across an `extern "C"` boundary aborts).
+/// * By `RUNTIME`'s safety invariant and the private FFI declarations, this crate calls those
+///   functions only while holding `RUNTIME`.
+/// * Nothing else in a Rust FuzzTest binary calls them: the engine does not know about the
+///   SanitizerCoverage runtime, and the runtime starts no thread.
 fn lock_runtime() -> MutexGuard<'static, ()> {
     // Outside the unit tests only foreign code runs while the lock is held, and it does not
     // panic, so the lock is not poisoned.
     RUNTIME.lock().expect("no code panics while it holds the SanCov runtime lock")
 }
 
-/// Clears the thread-local coverage data of the last execution, and all the coverage data
-/// collected so far if `full_clear` is set.
-pub fn prepare_coverage(full_clear: bool) {
-    let _runtime = lock_runtime();
-    // SAFETY: `_runtime` is alive until the call returns, so by the safety-usable invariant of
-    // `lock_runtime` neither another thread nor a reentrant call holds `RUNTIME`, and by the
-    // invariant of `RUNTIME` no concurrent call runs `SanCovRuntimeClearCoverage`,
-    // `SanCovRuntimePostProcessCoverage`, `SanCovRuntimeEmitFeatures`, or (in tests)
-    // `SanCovRuntimeGetCoverage` through this crate. Nothing else in a Rust FuzzTest binary calls
-    // these functions: the engine does not know about the SanitizerCoverage runtime, and the
-    // runtime starts no thread.
-    unsafe { SanCovRuntimeClearCoverage(full_clear) }
+/// Controls how much previously collected SanitizerCoverage state is cleared before an execution.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ClearScope {
+    /// Clears only thread-local coverage data and reclaims detached thread states.
+    ThreadLocalOnly,
+    /// Clears both thread-local data and all global coverage counters and bitsets.
+    Full,
 }
 
-/// Post-processes the collected coverage, for `emit_coverage_features`.
-pub fn post_process_coverage(reject_input: bool) {
+impl ClearScope {
+    fn is_full(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
+/// RAII guard for a single traced fuzz-test execution.
+///
+/// Created by [`begin_execution`], which disables tracing on the current thread while clearing
+/// coverage and then enables SanitizerCoverage tracing on the current thread. Call
+/// [`ExecutionGuard::end`] to disable tracing and post-process collected coverage; if dropped
+/// without calling `end` (for example on early return, explicit `drop`, or unwind), tracing is
+/// disabled and collected coverage is discarded (`reject_input = true`, while still clearing
+/// counters and bitsets).
+///
+/// `!Send` and `!Sync` so that `end`/`Drop` always run on the same thread as `begin_execution`.
+/// Because tracing stays disabled on the calling thread after `end`/`Drop`, subsequent
+/// [`begin_execution`] calls should also run on that same thread (otherwise previously ended
+/// threads remain untraced).
+#[derive(Debug)]
+#[must_use = "dropping the guard ends execution and discards collected coverage"]
+pub struct ExecutionGuard {
+    ended: bool,
+    // Prevent moving across threads: `SanCovRuntimeBeginExecution` and `SanCovRuntimeEndExecution`
+    // toggle thread-local tracing state on the calling thread.
+    _not_send_or_sync: PhantomData<*const ()>,
+}
+
+impl ExecutionGuard {
+    /// Ends the execution, disabling tracing on the current thread and post-processing collected
+    /// coverage for [`emit_coverage_features`].
+    pub fn end(mut self) {
+        self.finish(/* reject_input= */ false);
+    }
+
+    fn finish(&mut self, reject_input: bool) {
+        if !self.ended {
+            self.ended = true;
+            let _runtime = lock_runtime();
+            // SAFETY: `_runtime` stays alive until the call returns, so by `lock_runtime`'s
+            // safety-usable invariant no concurrent call runs any unsynchronized `SanCovRuntime*`
+            // function.
+            unsafe { SanCovRuntimeEndExecution(reject_input) };
+        }
+    }
+}
+
+impl Drop for ExecutionGuard {
+    fn drop(&mut self) {
+        self.finish(/* reject_input= */ true);
+    }
+}
+
+/// Disables SanitizerCoverage tracing on the current thread while clearing coverage according to
+/// `scope`, then enables tracing on the current thread and returns an [`ExecutionGuard`] that ends
+/// the execution.
+///
+/// Because tracing is toggled only on the calling thread and remains disabled after the returned
+/// guard finishes, subsequent `begin_execution` calls should run on the same thread as prior
+/// executions (otherwise previously ended threads remain untraced).
+pub fn begin_execution(scope: ClearScope) -> ExecutionGuard {
     let _runtime = lock_runtime();
-    // SAFETY: as in `prepare_coverage`.
-    unsafe { SanCovRuntimePostProcessCoverage(reject_input) }
+    // SAFETY: `_runtime` stays alive until the call returns, so by `lock_runtime`'s safety-usable
+    // invariant no concurrent call runs any unsynchronized `SanCovRuntime*` function.
+    unsafe { SanCovRuntimeBeginExecution(scope.is_full()) };
+    ExecutionGuard { ended: false, _not_send_or_sync: PhantomData }
+}
+
+/// Clears coverage data according to `scope` (always clearing thread-local coverage data and
+/// reclaiming detached thread states, and additionally clearing all global counters and bitsets
+/// when `scope` is [`ClearScope::Full`]).
+pub fn prepare_coverage(scope: ClearScope) {
+    let _runtime = lock_runtime();
+    // SAFETY: `_runtime` stays alive until the call returns, so by `lock_runtime`'s safety-usable
+    // invariant no concurrent call runs any unsynchronized `SanCovRuntime*` function.
+    unsafe { SanCovRuntimeClearCoverage(scope.is_full()) }
 }
 
 /// Registers the SanitizerCoverage domains with `registry`.
@@ -94,49 +169,57 @@ pub fn emit_coverage_features(feedback: &FeedbackSink) {
     //    FuzzTestFeedbackSink*` may call `EmitCoverageFeatures` on this thread, one call at a time,
     //    with the `ctx` of `feedback` and a pointer to a valid `FuzzTestUint64sView` (non-reentrant
     //    under `engine_abi.h`).
-    // 2. `_runtime` is alive until the call returns. By the safety-usable invariant of
-    //    `lock_runtime`, neither another thread nor a reentrant call on the current thread (e.g.
-    //    from within `EmitCoverageFeatures`) can acquire `RUNTIME` while `_runtime` is held
-    //    (re-locking `std::sync::Mutex::lock` deadlocks or panics without acquiring the lock, and
-    //    panicking across an `extern "C"` boundary aborts). Combined with the invariant of
-    //    `RUNTIME`, the private FFI declarations, and the fact that nothing else in a Rust FuzzTest
-    //    binary calls `SanCovRuntime*` functions, no concurrent or reentrant call runs
-    //    `SanCovRuntimeEmitFeatures`, `SanCovRuntimePostProcessCoverage`,
-    //    `SanCovRuntimeClearCoverage`, or (in tests) `SanCovRuntimeGetCoverage` until this call
-    //    returns.
+    // 2. `_runtime` stays alive until the call returns, so by `lock_runtime`'s safety-usable
+    //    invariant no concurrent or reentrant call (including from `EmitCoverageFeatures`) runs
+    //    any unsynchronized `SanCovRuntime*` function until this call returns.
     unsafe { SanCovRuntimeEmitFeatures(feedback) };
 }
 
 // SAFETY: `:sancov_runtime` in `cc_deps` defines these functions with C linkage:
-// `SanCovRuntimeClearCoverage`, `SanCovRuntimePostProcessCoverage`, and (in tests)
-// `SanCovRuntimeGetCoverage` with the signatures of `framework_shared/sancov_runtime.h` (where
-// `SanCovRuntimeRawFeatureParts` has the `#[repr(C)]` layout of the C struct of the same name),
-// and `__sanitizer_cov_trace_const_cmp1` with the signature of the SanitizerCoverage interface.
-// `__sanitizer_cov_trace_const_cmp1` is a SanitizerCoverage hook: instrumented code calls it at
-// comparisons on any thread, so calling it in tests does nothing that safe instrumented code does
-// not already do.
+// `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`, and
+// (in tests) `SanCovRuntimeSetCurrentThreadTraced` and `SanCovRuntimeGetCoverage` with the
+// signatures of `framework_shared/sancov_runtime.h` (where `SanCovRuntimeRawFeatureParts` has the
+// `#[repr(C)]` layout of the C struct of the same name), and `__sanitizer_cov_trace_const_cmp1`
+// with the signature of the SanitizerCoverage interface. `SanCovRuntimeSetCurrentThreadTraced`
+// only reads and writes the calling thread's zero-initialized POD thread-local boolean
+// (`tls.traced`) and accesses no shared state, so it is sound to call from safe code on any
+// thread. `__sanitizer_cov_trace_const_cmp1` is a SanitizerCoverage hook: instrumented code calls
+// it at comparisons on any thread, so calling it in tests does nothing that safe instrumented code
+// does not already do.
 unsafe extern "C" {
     /// # Safety
     ///
     /// The caller must ensure that, until this function returns, no concurrent call runs
-    /// `SanCovRuntimeClearCoverage`, `SanCovRuntimePostProcessCoverage`,
+    /// `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
+    /// `SanCovRuntimeEmitFeatures`, or (in tests) `SanCovRuntimeGetCoverage`: they access
+    /// unsynchronized process-wide coverage state (counters, bitsets, and TLS).
+    fn SanCovRuntimeBeginExecution(full_clear: bool);
+
+    /// # Safety
+    ///
+    /// The caller must ensure that, until this function returns, no concurrent call runs
+    /// `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
+    /// `SanCovRuntimeEmitFeatures`, or (in tests) `SanCovRuntimeGetCoverage`: they access
+    /// unsynchronized process-wide coverage state (`g_features` and counters).
+    fn SanCovRuntimeEndExecution(reject_input: bool);
+
+    /// # Safety
+    ///
+    /// The caller must ensure that, until this function returns, no concurrent call runs
+    /// `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
     /// `SanCovRuntimeEmitFeatures`, or (in tests) `SanCovRuntimeGetCoverage`: they access
     /// unsynchronized process-wide coverage state (counters, bitsets, and TLS).
     fn SanCovRuntimeClearCoverage(full_clear: bool);
 
     /// # Safety
     ///
-    /// The caller must ensure that, until this function returns, no concurrent call runs
-    /// `SanCovRuntimePostProcessCoverage`, `SanCovRuntimeClearCoverage`,
-    /// `SanCovRuntimeEmitFeatures`, or (in tests) `SanCovRuntimeGetCoverage`: they access
-    /// unsynchronized process-wide coverage state (`g_features` and counters).
-    fn SanCovRuntimePostProcessCoverage(reject_input: bool);
-
-    /// # Safety
-    ///
-    /// The same as for `SanCovRuntimePostProcessCoverage`.
+    /// The same as for `SanCovRuntimeEndExecution`.
     #[cfg(test)]
     fn SanCovRuntimeGetCoverage(reject_input: bool) -> SanCovRuntimeRawFeatureParts;
+
+    // Exposed only for testing purposes.
+    #[cfg(test)]
+    safe fn SanCovRuntimeSetCurrentThreadTraced(traced: bool) -> bool;
 
     // Exposed only for testing purposes.
     #[cfg(test)]
@@ -180,7 +263,7 @@ unsafe extern "C" {
     ///   defined on `FeedbackSink::has_emit_coverage_features`;
     /// * until this function returns, neither another thread nor a reentrant call on the calling
     ///   thread (from within `sink`'s `EmitCoverageFeatures` callback) runs
-    ///   `SanCovRuntimeEmitFeatures`, `SanCovRuntimePostProcessCoverage`,
+    ///   `SanCovRuntimeEmitFeatures`, `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`,
     ///   `SanCovRuntimeClearCoverage`, or (in tests) `SanCovRuntimeGetCoverage`: they rewrite the
     ///   unsynchronized `sancov_state->g_features` array, which would race with or invalidate the
     ///   view passed to `EmitCoverageFeatures`.
@@ -201,7 +284,7 @@ mod test {
 
     // Serializes all tests in this module across `libtest` worker threads so coverage hooks on one
     // test thread cannot pollute `SanCovRuntimeClearCoverage` / `SanCovRuntimeGetCoverage` or
-    // `prepare_coverage` / `post_process_coverage` on another. Acquired before `lock_runtime()`.
+    // `begin_execution` / `ExecutionGuard::end` on another. Acquired before `lock_runtime()`.
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     // These tests call the runtime directly, and hold `RUNTIME` from before the coverage is
@@ -264,6 +347,66 @@ mod test {
         expect_gt!(features.size, 0);
     }
 
+    struct RestoreTraced(bool);
+
+    impl Drop for RestoreTraced {
+        fn drop(&mut self) {
+            SanCovRuntimeSetCurrentThreadTraced(self.0);
+        }
+    }
+
+    fn emit_and_count_features() -> usize {
+        let mut probe = TestFeedbackProbe { feature_count: 0 };
+        let mut raw = MaybeUninit::<FeedbackSink>::uninit();
+        // SAFETY: Discharges `FuzzTestCoverageTestInitFeedbackSink`'s `# Safety` contract:
+        // `&raw mut probe` is a non-null, properly aligned pointer to the live initialized local
+        // `TestFeedbackProbe`, and `raw.as_mut_ptr()` is a non-null, properly aligned pointer to
+        // the local `MaybeUninit<FeedbackSink>` valid for writes of `size_of::<FeedbackSink>()`
+        // bytes.
+        unsafe { FuzzTestCoverageTestInitFeedbackSink(&raw mut probe, raw.as_mut_ptr()) };
+        {
+            // SAFETY: Discharges `FeedbackSink::from_raw_for_test`'s `# Safety` contract:
+            // * `raw.as_ptr()` is non-null, properly aligned for `FeedbackSink`, valid for reads
+            //   of `size_of::<FeedbackSink>()` bytes, and points to an initialized C
+            //   `FuzzTestFeedbackSink` written by `FuzzTestCoverageTestInitFeedbackSink` above.
+            // * By `FuzzTestCoverageTestInitFeedbackSink`'s documented postconditions, its
+            //   `EmitCoverageFeatures` callback only adds `features->size` to
+            //   `probe.feature_count` without re-entering Rust or overlapping any other caller,
+            //   and is safe to invoke sequentially on this thread with any valid
+            //   `const FuzzTestUint64sView*` for the entire lifetime of `feedback`, during which
+            //   `probe` remains alive on the stack and is accessed exclusively through `feedback`.
+            let feedback = unsafe { FeedbackSink::from_raw_for_test(raw.as_ptr()) };
+            crate::emit_coverage_features(&feedback);
+        }
+        probe.feature_count
+    }
+
+    #[gtest]
+    fn begin_and_end_execution_manage_tracing_and_coverage() {
+        let _serial =
+            TEST_SERIAL.lock().expect("a previous test panicked while holding TEST_SERIAL");
+        let _restore = RestoreTraced(SanCovRuntimeSetCurrentThreadTraced(false));
+
+        let exec = crate::begin_execution(ClearScope::Full);
+        expect_true!(SanCovRuntimeSetCurrentThreadTraced(true));
+        __sanitizer_cov_trace_const_cmp1(1, 1);
+        exec.end();
+
+        // `end` must leave tracing disabled and post-process collected coverage.
+        expect_false!(SanCovRuntimeSetCurrentThreadTraced(false));
+        expect_gt!(emit_and_count_features(), 0);
+
+        // Dropping `ExecutionGuard` without calling `end` must disable tracing and discard
+        // collected coverage.
+        {
+            let _exec = crate::begin_execution(ClearScope::Full);
+            expect_true!(SanCovRuntimeSetCurrentThreadTraced(true));
+            __sanitizer_cov_trace_const_cmp1(2, 2);
+        }
+        expect_false!(SanCovRuntimeSetCurrentThreadTraced(false));
+        expect_eq!(emit_and_count_features(), 0);
+    }
+
     const MAX_TEST_COVERAGE_DOMAINS: usize = 100;
 
     #[repr(C)]
@@ -307,6 +450,13 @@ mod test {
 
         /// Initializes `out` with a feedback sink whose `EmitCoverageFeatures` callback records
         /// into `probe`.
+        ///
+        /// Upon return, `out` holds an initialized C `FuzzTestFeedbackSink` whose `ctx` is `probe`
+        /// and whose non-null `EmitCoverageFeatures` callback only adds `features->size` to
+        /// `probe->feature_count` without re-entering Rust or overlapping any other caller, so it
+        /// is safe to invoke sequentially on the calling thread with any valid
+        /// `const FuzzTestUint64sView*` while `probe` remains alive and exclusively accessed
+        /// through the sink.
         ///
         /// # Safety
         ///
@@ -362,9 +512,10 @@ mod test {
     fn emit_coverage_features_emits_collected_features() {
         let _serial =
             TEST_SERIAL.lock().expect("a previous test panicked while holding TEST_SERIAL");
-        crate::prepare_coverage(true);
+        let _restore = RestoreTraced(SanCovRuntimeSetCurrentThreadTraced(false));
+        let exec = crate::begin_execution(ClearScope::Full);
         __sanitizer_cov_trace_const_cmp1(1, 1);
-        crate::post_process_coverage(false);
+        exec.end();
 
         let mut probe = TestFeedbackProbe { feature_count: 0 };
         let mut raw = MaybeUninit::<FeedbackSink>::uninit();

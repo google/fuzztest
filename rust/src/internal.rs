@@ -35,11 +35,29 @@ pub trait FuzzTest {
     fn name(&self) -> &'static str;
     fn activate(&mut self);
     fn mutate(&mut self);
+    /// Executes the property function with the given arguments, passing a closure that invokes the
+    /// property function to `around_property` once user values have been materialized from `args`.
+    ///
+    /// Callers can use `around_property` to scope coverage preparation and tracing tightly around
+    /// the property call so domain locking, `corpus_to_user_value`, and finding-report formatting
+    /// are excluded from coverage feedback.
+    ///
+    /// Returns `true` if the property function holds, `false` if it crashes.
+    #[must_use]
+    fn execute_with(
+        &self,
+        args: &GenericCorpusValue,
+        around_property: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> bool;
+
     /// Executes the property function with the given arguments
     /// (will attempt to downcast to actual user values).
     ///
     /// Returns `true` if the property function holds, `false` if it crashes.
-    fn execute(&self, args: &GenericCorpusValue) -> bool;
+    #[must_use]
+    fn execute(&self, args: &GenericCorpusValue) -> bool {
+        self.execute_with(args, &mut |call_property| call_property())
+    }
     fn domains(&self) -> Arc<Mutex<dyn GenericDomain>>;
 
     /// Formats and prints the counterexample finding report for `formatted_args` to `stderr`.

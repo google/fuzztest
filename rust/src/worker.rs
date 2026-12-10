@@ -25,13 +25,13 @@ use super::options::{self, CentipedeArgs, ExecutionAction};
 use ::engine::{
     Adapter, AdapterManager, CoverageDomainRegistry, ExecuteContext, FeedbackSink, RunOutcome,
 };
+use coverage::ClearScope;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::Path;
 use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -85,16 +85,33 @@ impl Adapter for RustFuzzTestAdapter {
         input: &GenericCorpusValue,
         feedback: &FeedbackSink,
     ) {
-        // TODO(the-shank): modify this in order to support persistent mode and batch execution.
-        static CLEAR_STARTUP_COVERAGE: AtomicBool = AtomicBool::new(true);
-        // Called even in unguided mode: besides clearing coverage, this frees the SanCov state of
-        // threads that exited during the previous execution, which would otherwise accumulate.
-        coverage::prepare_coverage(CLEAR_STARTUP_COVERAGE.swap(false, Ordering::AcqRel));
+        let unguided = options::get_fuzztest_options().unguided;
+        let result = self.fuzz_test.execute_with(input, &mut |call_property| {
+            if unguided {
+                // Called even in unguided mode: frees the SanCov state of threads that exited
+                // during the previous execution, which would otherwise accumulate.
+                coverage::prepare_coverage(ClearScope::ThreadLocalOnly);
+                call_property();
+            } else {
+                // Perform a full clear right before running the property function (after
+                // `deserialize_input`, `mutate`, and `corpus_to_user_value`) so inline 8-bit
+                // counters dirtied by instrumented framework code, generic deserializers
+                // (`postcard`/`serde`), and domain conversions do not leak into this execution's
+                // features.
+                // TODO(b/595280455): Once framework crates are uninstrumented, switch to a dirty
+                // flag (`need_full_cleanup`, as in `centipede/runner.cc`) instead of full-clearing
+                // on every execution. Per-execution `full_clear` does a `memset` of
+                // `__sancov_cntrs` (and scans feature bitsets, including 2-4 MiB if
+                // `callstack_level`/`path_level` are enabled): this is cheap for <1 MiB counter
+                // tables (current Rust targets), but becomes a significant overhead once
+                // `__sancov_cntrs` grows past ~1-2 MiB (up to ~2x at 8+ MiB).
+                let exec = coverage::begin_execution(ClearScope::Full);
+                call_property();
+                exec.end();
+            }
+        });
 
-        let result = self.fuzz_test.execute(input);
-
-        if !options::get_fuzztest_options().unguided {
-            coverage::post_process_coverage(false);
+        if !unguided {
             coverage::emit_coverage_features(feedback);
         }
 
@@ -316,7 +333,7 @@ mod tests {
     use super::*;
     use googletest::prelude::*;
     use rand::Rng;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tempfile::{NamedTempFile, TempDir};
 
@@ -379,8 +396,14 @@ mod tests {
 
         fn mutate(&mut self) {}
 
-        fn execute(&self, _args: &GenericCorpusValue) -> bool {
-            self.executions.fetch_add(1, Ordering::Relaxed);
+        fn execute_with(
+            &self,
+            _args: &GenericCorpusValue,
+            around_property: &mut dyn FnMut(&mut dyn FnMut()),
+        ) -> bool {
+            around_property(&mut || {
+                self.executions.fetch_add(1, Ordering::Relaxed);
+            });
             self.succeeds
         }
 
