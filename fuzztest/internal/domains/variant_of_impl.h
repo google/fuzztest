@@ -62,8 +62,8 @@ class VariantOfImpl : public domain_implementor::DomainBase<
     // Flip a coin to choose between generating a value of an alternative type
     // and mutating the value of the current type. Assign more weight to the
     // mutating case in order to explore more on a given type before we start
-    // from scratch again. When shrinking, always keep the current alternative.
-    if (!only_shrink && absl::Bernoulli(prng, 0.2)) {
+    // from scratch again.
+    if (absl::Bernoulli(prng, 0.2)) {
       ReconstructInPlace(val, Init(prng));
     } else {
       Switch<sizeof...(Inner)>(val.index(), [&](auto I) {
