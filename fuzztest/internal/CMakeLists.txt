@@ -415,10 +415,13 @@ fuzztest_cc_test(
     "runtime_test.cc"
   DEPS
     fuzztest::configuration
+    fuzztest::io
     fuzztest::runtime
+    fuzztest::temp_dir
     fuzztest::crash_reporting
     fuzztest::test_protobuf_cc_proto
     GTest::gmock_main
+    absl::cleanup
     absl::statusor
     absl::strings
     absl::time

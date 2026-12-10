@@ -167,6 +167,9 @@ class Runtime {
     return should_terminate_on_non_fatal_failure_;
   }
 
+  void SetRunningInProcessWorker(bool v) { running_in_process_worker_ = v; }
+  bool running_in_process_worker() const { return running_in_process_worker_; }
+
   void SetTerminationRequested() {
     termination_requested_.store(true, std::memory_order_relaxed);
   }
@@ -204,6 +207,8 @@ class Runtime {
   // REQUIRES: `SetCurrentTest()` has been called with non-null arguments.
   void EnableReporter(const RuntimeStats* stats, absl::Time (*clock_fn)()) {
     reporter_enabled_ = true;
+    deferred_in_process_reproducer_dump_.store(false,
+                                               std::memory_order_release);
     stats_ = stats;
     clock_fn_ = clock_fn;
     // In case we have not installed them yet, do so now.
@@ -211,7 +216,11 @@ class Runtime {
     InstallUnexpectedExitHandler();
     ResetCrashType();
   }
-  void DisableReporter() { reporter_enabled_ = false; }
+  void DisableReporter() {
+    reporter_enabled_ = false;
+    deferred_in_process_reproducer_dump_.store(false,
+                                               std::memory_order_release);
+  }
   bool reporter_enabled() const { return reporter_enabled_; }
 
   struct Args {
@@ -228,12 +237,27 @@ class Runtime {
   void OnTestIterationEnd();
 
   void SetCurrentArgs(Args* args) { current_args_ = args; }
-  void UnsetCurrentArgs() { current_args_ = nullptr; }
+  void UnsetCurrentArgs() {
+    deferred_in_process_reproducer_dump_.store(false,
+                                               std::memory_order_release);
+    current_args_ = nullptr;
+  }
 
   void PrintFinalStats(absl::FormatRawSink out) const;
   void PrintFinalStatsOnDefaultSink() const;
-  void PrintReport(absl::FormatRawSink out);
-  void PrintReportOnDefaultSink();
+  // Prints the crash report to `out` (or the default signal-safe sink).
+  // `is_fatal` indicates that the process is about to terminate and will not
+  // return to an in-process controller, so the reproducer must be dumped
+  // directly rather than deferred to the controller.
+  void PrintReport(absl::FormatRawSink out, bool is_fatal);
+  void PrintReportOnDefaultSink(bool is_fatal);
+
+  // Formats the current crash description and signature consistently with
+  // `PrintReport()` (falling back to `"Generic crash"` when `crash_type()` is
+  // unset, and prepending `"SETUP FAILURE: "` when `is_setup_failure` is true)
+  // and invokes `callback(description, signature)`. Async-signal-safe.
+  void FormatCrashMetadata(bool is_setup_failure,
+                           CrashMetadataListenerRef callback) const;
 
   // Registers a crash metadata listener that will be called when crash metadata
   // is available.
@@ -317,7 +341,7 @@ class Runtime {
 
   // Returns the file path of the reproducer.
   // Returns empty string if no reproducer file is dumped.
-  std::string DumpReproducer() const;
+  std::string DumpReproducer(bool is_fatal) const;
 
   // Some failures are not necessarily detected by signal handlers or by
   // sanitizers. For example, we could have test framework failures like
@@ -332,6 +356,15 @@ class Runtime {
   // To support in-process minimization for non-fatal failures we signal
   // suppress termination until we believe minimization is complete.
   bool should_terminate_on_non_fatal_failure_ = true;
+
+  // Whether the property function is currently driven by an in-process
+  // Centipede controller, which exports reproducers for non-fatal failures.
+  bool running_in_process_worker_ = false;
+
+  // Set when a non-fatal report in an in-process worker deferred dumping the
+  // reproducer to the controller, so a subsequent fatal crash on the same input
+  // still dumps it before terminating the process.
+  std::atomic<bool> deferred_in_process_reproducer_dump_ = false;
 
   // If set to true in fixture setup, skips calling property functions
   // utill the matching teardown is called; If set to true in a property
@@ -485,7 +518,10 @@ struct ReproducerOutputLocation {
   Type type = Type::kUnspecified;
 };
 
-ReproducerOutputLocation GetReproducerOutputLocation();
+// Returns where a reproducer should be written. When `is_fatal` is false and an
+// in-process worker is active, returns `kReportToController` so the in-process
+// controller exports the reproducer instead.
+ReproducerOutputLocation GetReproducerOutputLocation(bool is_fatal);
 
 void PrintReproducerIfRequested(absl::FormatRawSink out, const FuzzTest& test,
                                 const Configuration* configuration,

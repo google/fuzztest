@@ -34,15 +34,18 @@
 #include "gtest/gtest.h"
 #include "absl/base/attributes.h"
 #include "absl/base/optimization.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "./common/temp_dir.h"
 #include "./fuzztest/domain_core.h"
 #include "./framework_shared/crash_reporting.h"
 #include "./fuzztest/internal/configuration.h"
+#include "./fuzztest/internal/io.h"
 #include "./fuzztest/internal/test_protobuf.pb.h"
 
 extern "C" void __sanitizer_report_error_summary(const char* error_summary);
@@ -70,6 +73,8 @@ namespace fuzztest::internal {
 namespace {
 
 using ::testing::Contains;
+using ::testing::IsEmpty;
+using ::testing::SizeIs;
 
 #if defined(__linux__)
 TEST(HandleCrashTest, NonCrashingSigtrapDoesNotSetCrashType) {
@@ -121,7 +126,7 @@ TEST(HandleCrashTest, NonCrashingSigtrapDoesNotSetCrashType) {
           *seen_crash_type = std::string(crash_type);
         });
     std::string report;
-    runtime.PrintReport(&report);
+    runtime.PrintReport(&report, /*is_fatal=*/true);
     EXPECT_EQ(*seen_crash_type, "Custom crash type");
 
     runtime.DisableReporter();
@@ -151,7 +156,7 @@ TEST(OnFailureTest, Output) {
   auto& runtime = Runtime::instance();
   const auto get_failure = [&] {
     std::string s;
-    runtime.PrintReport(&s);
+    runtime.PrintReport(&s, /*is_fatal=*/true);
     return s;
   };
   // Disabled by default.
@@ -217,7 +222,7 @@ TEST(OnFailureTest, DisablesReporterAfterPrintingReportOnce) {
   auto& runtime = Runtime::instance();
   const auto get_failure = [&] {
     std::string s;
-    runtime.PrintReport(&s);
+    runtime.PrintReport(&s, /*is_fatal=*/true);
     return s;
   };
 
@@ -294,7 +299,7 @@ TEST(OnFailureTest, CrashMetadataListenerReceivesDescriptionAndSignature) {
 
   const auto trigger_report = [&] {
     std::string unused;
-    runtime.PrintReport(&unused);
+    runtime.PrintReport(&unused, /*is_fatal=*/true);
   };
 
   // Both crash_type_ and crash_signature_ are unset.
@@ -487,7 +492,7 @@ TEST(CrashMetadataTest, AssertionFailureKeyFormatsSignatureAndPrintsInReport) {
   FuzzTestClearPendingAssertionFailureKey();
   EXPECT_EQ(runtime.assertion_failure_key(), "key_with_newline");
   std::string report;
-  runtime.PrintReport(&report);
+  runtime.PrintReport(&report, /*is_fatal=*/true);
   EXPECT_EQ(received->first,
             "GoogleTest assertion failure\n"
             "CRASH_SIGNATURE=GoogleTest assertion failure:key_with_newline");
@@ -505,7 +510,7 @@ TEST(CrashMetadataTest, AssertionFailureKeyFormatsSignatureAndPrintsInReport) {
   runtime.SetAssertionCrashSignatureIfUnset("GoogleTest assertion failure", "");
   EXPECT_EQ(runtime.assertion_failure_key(), std::nullopt);
   report.clear();
-  runtime.PrintReport(&report);
+  runtime.PrintReport(&report, /*is_fatal=*/true);
   EXPECT_EQ(received->first,
             "GoogleTest assertion failure\n"
             "CRASH_SIGNATURE=GoogleTest assertion failure");
@@ -520,7 +525,7 @@ TEST(CrashMetadataTest, AssertionFailureKeyFormatsSignatureAndPrintsInReport) {
   runtime.SetAssertionCrashSignatureIfUnset("GoogleTest assertion failure",
                                             "setup_key");
   report.clear();
-  runtime.PrintReport(&report);
+  runtime.PrintReport(&report, /*is_fatal=*/true);
   EXPECT_EQ(received->first,
             "SETUP FAILURE: GoogleTest assertion failure\n"
             "CRASH_SIGNATURE=GoogleTest assertion failure:setup_key");
@@ -576,6 +581,147 @@ TEST(CrashMetadataTest,
   EXPECT_EQ(*crash_signature, absl::StrCat(*crash_type, ":key_", suffix));
   runtime.ResetCrashType();
 }
+
+TEST(CrashMetadataTest, FormatCrashMetadataMatchesPrintReport) {
+  auto& runtime = Runtime::instance();
+  auto received = std::make_shared<std::pair<std::string, std::string>>();
+  runtime.RegisterCrashMetadataListener(
+      [received](absl::string_view description, absl::string_view signature) {
+        *received = {std::string(description), std::string(signature)};
+      });
+
+  FuzzTest test({"SUITE_NAME", "TEST_NAME", "FILE", 123}, nullptr);
+  Configuration configuration;
+  std::tuple args(17);
+  const RuntimeStats stats = {absl::FromUnixNanos(0), 1, 2, 3, 4, 5};
+  UntypedDomain domain = TupleOf(Arbitrary<int>());
+  GenericDomainCorpusType generic_args(std::in_place_type<std::tuple<int>>,
+                                       args);
+  Runtime::Args debug_args{generic_args, domain};
+  runtime.SetRunMode(RunMode::kFuzz);
+  runtime.SetCurrentTest(&test, &configuration);
+  absl::Cleanup restore_runtime = [&runtime] {
+    runtime.UnsetCurrentArgs();
+    runtime.DisableReporter();
+    runtime.ResetCrashType();
+    runtime.SetCurrentTest(nullptr, nullptr);
+    runtime.SetRunMode(RunMode::kUnitTest);
+  };
+
+  auto check_matches_print_report =
+      [&](bool is_setup_failure, std::optional<absl::string_view> crash_type,
+          std::optional<absl::string_view> crash_signature,
+          absl::string_view expected_description,
+          absl::string_view expected_signature) {
+        if (is_setup_failure) {
+          runtime.UnsetCurrentArgs();
+        } else {
+          runtime.SetCurrentArgs(&debug_args);
+        }
+        runtime.EnableReporter(&stats,
+                               [] { return absl::FromUnixNanos(1979); });
+        if (crash_type.has_value()) {
+          ASSERT_TRUE(runtime.SetCrashTypeIfUnset(*crash_type));
+        }
+        if (crash_signature.has_value()) {
+          ASSERT_TRUE(runtime.SetCrashSignatureIfUnset(*crash_signature));
+        }
+        std::pair<std::string, std::string> formatted;
+        runtime.FormatCrashMetadata(
+            is_setup_failure, [&formatted](absl::string_view description,
+                                           absl::string_view signature) {
+              formatted = {std::string(description), std::string(signature)};
+            });
+        received->first.clear();
+        received->second.clear();
+        std::string report;
+        runtime.PrintReport(&report, /*is_fatal=*/false);
+        EXPECT_EQ(formatted, *received);
+        EXPECT_EQ(formatted.first, expected_description);
+        EXPECT_EQ(formatted.second, expected_signature);
+      };
+
+  check_matches_print_report(/*is_setup_failure=*/false, std::nullopt,
+                             std::nullopt, "Generic crash", "Generic crash");
+  check_matches_print_report(/*is_setup_failure=*/true, std::nullopt,
+                             std::nullopt, "SETUP FAILURE: Generic crash",
+                             "SETUP FAILURE: Generic crash");
+  check_matches_print_report(
+      /*is_setup_failure=*/false, "Remote crash", std::nullopt,
+      "Remote crash\nCRASH_SIGNATURE=Remote crash", "Remote crash");
+  check_matches_print_report(
+      /*is_setup_failure=*/false, "Remote crash", "Remote crash:foo",
+      "Remote crash\nCRASH_SIGNATURE=Remote crash:foo", "Remote crash:foo");
+  check_matches_print_report(
+      /*is_setup_failure=*/true, "Remote crash", "Remote crash:foo",
+      "SETUP FAILURE: Remote crash\nCRASH_SIGNATURE=Remote crash:foo",
+      "SETUP FAILURE: Remote crash:foo");
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+TEST(OnFailureTest,
+     FatalReportDumpsDeferredReproducerAfterNonFatalInProcessReport) {
+  auto& runtime = Runtime::instance();
+  FuzzTest test({"SUITE_NAME", "TEST_NAME", "FILE", 123}, nullptr);
+  Configuration configuration;
+  std::tuple args(17);
+  const RuntimeStats stats = {absl::FromUnixNanos(0), 1, 2, 3, 4, 5};
+  UntypedDomain domain = TupleOf(Arbitrary<int>());
+  GenericDomainCorpusType generic_args(std::in_place_type<std::tuple<int>>,
+                                       args);
+  Runtime::Args debug_args{generic_args, domain};
+
+  TempDir repro_dir("fatal_report_repro");
+  const char* prev_repro_dir = std::getenv("FUZZTEST_REPRODUCERS_OUT_DIR");
+  const std::optional<std::string> saved_repro_dir =
+      prev_repro_dir != nullptr ? std::optional<std::string>(prev_repro_dir)
+                                : std::nullopt;
+  absl::Cleanup restore_state = [&runtime, saved_repro_dir] {
+    runtime.UnsetCurrentArgs();
+    runtime.SetRunningInProcessWorker(false);
+    runtime.DisableReporter();
+    runtime.SetCurrentTest(nullptr, nullptr);
+    if (saved_repro_dir.has_value()) {
+      setenv("FUZZTEST_REPRODUCERS_OUT_DIR", saved_repro_dir->c_str(),
+             /*overwrite=*/1);
+    } else {
+      unsetenv("FUZZTEST_REPRODUCERS_OUT_DIR");
+    }
+  };
+  ASSERT_EQ(setenv("FUZZTEST_REPRODUCERS_OUT_DIR", repro_dir.path().c_str(),
+                   /*overwrite=*/1),
+            0);
+
+  runtime.SetRunMode(RunMode::kUnitTest);
+  runtime.SetRunningInProcessWorker(true);
+  runtime.SetCurrentTest(&test, &configuration);
+  runtime.SetCurrentArgs(&debug_args);
+  runtime.EnableReporter(&stats, [] { return absl::FromUnixNanos(1979); });
+
+  std::string non_fatal_report;
+  runtime.PrintReport(&non_fatal_report, /*is_fatal=*/false);
+  EXPECT_TRUE(absl::StrContains(non_fatal_report, "=== BUG FOUND!"))
+      << non_fatal_report;
+  EXPECT_FALSE(
+      absl::StrContains(non_fatal_report, "Reproducer file was dumped at:"))
+      << non_fatal_report;
+  EXPECT_THAT(ReadFileOrDirectory(repro_dir.path().c_str()), IsEmpty());
+
+  std::string fatal_report;
+  runtime.PrintReport(&fatal_report, /*is_fatal=*/true);
+  EXPECT_FALSE(absl::StrContains(fatal_report, "=== BUG FOUND!"))
+      << fatal_report;
+  EXPECT_TRUE(absl::StrContains(fatal_report, "Reproducer file was dumped at:"))
+      << fatal_report;
+  EXPECT_THAT(ReadFileOrDirectory(repro_dir.path().c_str()), SizeIs(1));
+
+  // A subsequent fatal report on the same input does not dump a second time.
+  std::string second_fatal_report;
+  runtime.PrintReport(&second_fatal_report, /*is_fatal=*/true);
+  EXPECT_TRUE(second_fatal_report.empty()) << second_fatal_report;
+  EXPECT_THAT(ReadFileOrDirectory(repro_dir.path().c_str()), SizeIs(1));
+}
+#endif  // defined(__linux__) || defined(__APPLE__)
 
 TEST(RegressionTestNameForCrashingInputTest,
      ReturnsRegressionTestNameForValidInputFilename) {

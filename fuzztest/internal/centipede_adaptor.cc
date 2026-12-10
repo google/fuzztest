@@ -575,9 +575,19 @@ class CentipedeAdaptorRunnerCallbacks
     // that we don't affect the execution time.
     fuzzer_impl_.RunOneInput(*input_object);
     if (runtime_.external_failure_detected()) {
-      // This would take effect only if no previous description is set.
-      CentipedeSetFailureDescription(
-          "INPUT FAILURE: external failure detected.");
+      // If `PrintReport()` ran during the input, its crash metadata listener
+      // has already called `CentipedeSetFailure()` (first call wins), and
+      // `RunOneInput()` has since re-enabled the reporter and reset
+      // `crash_type()`, so the call below is a no-op formatting `"Generic
+      // crash"`. When `PrintReport()` was skipped (e.g., `continue_after_crash`
+      // or batch-triage re-execution), `crash_type()` and `crash_signature()`
+      // are still set and this emits the same formatted failure to Centipede.
+      runtime_.FormatCrashMetadata(
+          /*is_setup_failure=*/false,
+          [](absl::string_view description, absl::string_view signature) {
+            CentipedeSetFailure(description.data(), description.size(),
+                                signature.data(), signature.size());
+          });
     }
     return true;
   }
@@ -737,6 +747,7 @@ class CentipedeFixtureDriver : public UntypedFixtureDriver {
         orig_fixture_driver_(std::move(orig_fixture_driver)) {}
 
   void RunFuzzTest(absl::AnyInvocable<void() &&> run_fuzz_test_once) override {
+    printed_report_in_process_ = false;
     orig_fixture_driver_->RunFuzzTest([&, this] {
       if (runtime_.skipping_requested()) {
         absl::FPrintF(GetStderr(),
@@ -775,6 +786,18 @@ class CentipedeFixtureDriver : public UntypedFixtureDriver {
       if (use_legacy_runtime_) CentipedePrepareProcessing();
       std::move(run_iteration_once)();
     });
+    // Print the counterexample report while `Runtime::current_args_` is still
+    // set (`GTest_EventListener` already printed it if it came from GoogleTest
+    // in unit-test mode, and `PrintReport()` only prints once per input).
+    // Guard with `!printed_report_in_process_` so Centipede batch triage
+    // re-executions do not print duplicate reports or overwrite crash metadata.
+    if (print_report_on_external_failure_ && !printed_report_in_process_ &&
+        runtime_.external_failure_detected()) {
+      runtime_.PrintReportOnDefaultSink(/*is_fatal=*/false);
+    }
+    if (!runtime_.reporter_enabled()) {
+      printed_report_in_process_ = true;
+    }
     if (runtime_.skipping_requested() ||
         runtime_.run_mode() == RunMode::kUnitTest) {
       CentipedeSetExecutionResult(nullptr, 0);
@@ -806,9 +829,15 @@ class CentipedeFixtureDriver : public UntypedFixtureDriver {
     use_legacy_runtime_ = use_legacy_runtime;
   }
 
+  void set_print_report_on_external_failure(bool v) {
+    print_report_on_external_failure_ = v;
+  }
+
  private:
   const Configuration* configuration_ = nullptr;
   bool use_legacy_runtime_ = false;
+  bool print_report_on_external_failure_ = false;
+  bool printed_report_in_process_ = false;
   Runtime& runtime_;
   const FuzzTest& test_;
   const bool runner_mode = IsCentipedeRunner();
@@ -878,7 +907,7 @@ struct ReportSink {
 absl::Status ExportReproducersFromCentipede(
     const Environment& env, const FuzzTest& test,
     const Configuration& configuration) {
-  const auto output = GetReproducerOutputLocation();
+  const auto output = GetReproducerOutputLocation(/*is_fatal=*/false);
   if (output.type == ReproducerOutputLocation::Type::kUnspecified)
     return absl::OkStatus();
 
@@ -1046,6 +1075,7 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
   // We don't always enable reporter, but always disable it at the end for
   // simplicity.
   absl::Cleanup always_disable_reporter = [this]() {
+    centipede_fixture_driver_->set_print_report_on_external_failure(false);
     runtime_.DisableReporter();
   };
   if (is_running_property_function_in_this_process) {
@@ -1113,6 +1143,10 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
       temp_dir.path() / "skipped_test_indicator";
   std::error_code ec;
   runtime_.SetShouldTerminateOnNonFatalFailure(false);
+  centipede_fixture_driver_->set_print_report_on_external_failure(
+      use_in_process_worker &&
+      (!configuration.continue_after_crash ||
+       configuration.crashing_input_to_reproduce.has_value()));
   // In-process fuzzing runs one engine thread in this process, so it supports
   // only a single job.
   std::optional<Configuration> single_process_configuration;
@@ -1151,6 +1185,10 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
     }();
     const auto run_centipede_in_process = [&](const Environment& run_env) {
       absl::FPrintF(GetStderr(), "[.] Using in-process fuzzing execution.\n");
+      runtime_.SetRunningInProcessWorker(true);
+      absl::Cleanup clear_in_process_worker = [this] {
+        runtime_.SetRunningInProcessWorker(false);
+      };
       centipede_fixture_driver_->RunFuzzTest([&, this] {
         CentipedeAdaptorRunnerCallbacks runner_callbacks(
             &runtime_, &fuzzer_impl_, &engine_configuration);
