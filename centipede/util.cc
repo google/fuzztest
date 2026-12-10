@@ -279,9 +279,14 @@ ByteArray PackFeaturesAndHashAsRawBytes(ByteSpan data, ByteSpan features) {
 
 std::string UnpackFeaturesAndHash(ByteSpan blob,
                                   FeatureVec *absl_nonnull features) {
+  features->clear();
+  if (blob.size() < kHashLen) return "";
   size_t features_len_in_bytes = blob.size() - kHashLen;
+  if (features_len_in_bytes % sizeof(feature_t) != 0) return "";
   features->resize(features_len_in_bytes / sizeof(feature_t));
-  memcpy(features->data(), blob.data(), features_len_in_bytes);
+  if (features_len_in_bytes > 0) {
+    memcpy(features->data(), blob.data(), features_len_in_bytes);
+  }
 
   std::string hash;
   hash.insert(hash.end(), blob.end() - kHashLen, blob.end());
