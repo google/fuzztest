@@ -84,12 +84,20 @@ class Centipede {
   //   * the input is added to the corpus (corpus_ and fs_ are updated).
   //   * the input is written to `corpus_file` (if that's non-null).
   //   * its features are written to `features_file` (if that's non-null).
+  // If `num_processed` is non-null, sets it to the number of leading inputs in
+  // `mutants` that were processed by `env_.binary` (including a failing input
+  // skipped on batch failure) and do not need to be re-run in a subsequent
+  // batch. `env_.extra_binaries` are executed on only this processed leading
+  // prefix of `mutants`, and feature/corpus updates are restricted to it, so
+  // callers that re-run the remaining tail do not execute tail inputs twice on
+  // `env_.extra_binaries`.
   // Returns true if new features were observed.
   // Post-condition: `batch_result.results.size()` == `mutants.size()`.
   bool RunBatch(absl::Span<const MutantRef> mutants,
                 BlobFileWriter* absl_nullable corpus_file,
                 BlobFileWriter* absl_nullable features_file,
-                BlobFileWriter* absl_nullable unconditional_features_file);
+                BlobFileWriter* absl_nullable unconditional_features_file,
+                size_t* absl_nullable num_processed = nullptr);
   // Loads seed inputs from the user callbacks, execute them, and store them
   // with the corresponding features into `corpus_file` and `features_file`.
   void LoadSeedInputs(BlobFileWriter *absl_nonnull corpus_file,

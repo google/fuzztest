@@ -20,6 +20,7 @@
 #include <filesystem>  // NOLINT
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -29,6 +30,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
@@ -44,6 +46,7 @@
 #include "./centipede/stop.h"
 #include "./centipede/util.h"
 #include "./centipede/workdir.h"
+#include "./common/blob_file.h"
 #include "./common/defs.h"
 #include "./common/hash.h"
 #include "./common/logging.h"
@@ -63,7 +66,10 @@ using ::testing::IsEmpty;
 using ::testing::IsSupersetOf;
 using ::testing::Le;
 using ::testing::Not;
+using ::testing::Pair;
 using ::testing::SizeIs;
+using ::testing::UnorderedElementsAre;
+using ::testing::UnorderedElementsAreArray;
 
 inline std::vector<ByteSpan> AsByteSpans(const std::vector<ByteArray>& inputs) {
   std::vector<ByteSpan> results;
@@ -108,6 +114,7 @@ class CentipedeMock : public CentipedeCallbacks {
       }
       num_inputs_++;
     }
+    batch_result.num_outputs_read() = inputs.size();
     num_executions_++;
     max_batch_size_ = std::max(max_batch_size_, inputs.size());
     min_batch_size_ = std::min(min_batch_size_, inputs.size());
@@ -519,6 +526,7 @@ class MergeMock : public CentipedeCallbacks {
       FUZZTEST_CHECK_EQ(inputs[i].size(), 1);
       batch_result.results()[i].mutable_features() = {inputs[i][0]};
     }
+    batch_result.num_outputs_read() = inputs.size();
     return true;
   }
 
@@ -730,6 +738,7 @@ class ExtraBinariesMock : public CentipedeCallbacks {
       }
     }
     batch_result.results().resize(inputs.size());
+    batch_result.num_outputs_read() = inputs.size();
     return res;
   }
 
@@ -866,6 +875,9 @@ class UndetectedCrashingInputMock : public CentipedeCallbacks {
         }
       }
     }
+    if (res) {
+      batch_result.num_outputs_read() = inputs.size();
+    }
     return res;
   }
 
@@ -980,6 +992,7 @@ class FlakyCrashingInputMock : public CentipedeCallbacks {
           return false;
         }
       }
+      batch_result.num_outputs_read() = inputs.size();
       return true;
     }
     // In triage
@@ -992,6 +1005,7 @@ class FlakyCrashingInputMock : public CentipedeCallbacks {
         }
       }
     }
+    batch_result.num_outputs_read() = inputs.size();
     return true;
   }
 
@@ -1135,7 +1149,10 @@ class CrashWithStopRequestMock : public CentipedeCallbacks {
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     ++num_executed_batches_;
-    if (num_executed_batches_ != crashing_batch_num_) return true;
+    if (num_executed_batches_ != crashing_batch_num_) {
+      batch_result.num_outputs_read() = inputs.size();
+      return true;
+    }
     stop_condition_.RequestStop(EXIT_SUCCESS, "Requested by the test");
     batch_result.exit_code() = 1;
     return false;
@@ -1232,6 +1249,7 @@ class SeedBatchingMock : public CentipedeCallbacks {
     for (size_t i = 0; i < inputs.size(); ++i) {
       batch_result.results().emplace_back(ExecutionResult{FeatureVec{}});
     }
+    batch_result.num_outputs_read() = inputs.size();
     if (stop_after_num_batches_ != 0 &&
         batch_sizes_.size() == stop_after_num_batches_) {
       stop_condition_.RequestStop(EXIT_SUCCESS, "Requested by the test");
@@ -1339,6 +1357,7 @@ class FakeCentipedeCallbacksForThreadChecking : public CentipedeCallbacks {
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
+    batch_result.num_outputs_read() = inputs.size();
     thread_check_passed_ = thread_check_passed_ &&
                            std::this_thread::get_id() == execute_thread_id_;
     return true;
@@ -1388,6 +1407,466 @@ TEST_F(CentipedeWithTemporaryLocalDir, DetectsStackOverflow) {
   EXPECT_EQ(batch_result.failure_description(), "stack-limit-exceeded");
 }
 
+// Fails the batch at every input whose only byte is in `crashing_values` (or
+// truncates cleanly after `max_inputs_per_call` inputs when > 0), and counts
+// the successful executions of every input value.
+class FakeTailRerunCallbacks : public CentipedeCallbacks {
+ public:
+  FakeTailRerunCallbacks(
+      const Environment& env, absl::flat_hash_set<uint8_t> crashing,
+      size_t max_inputs_per_call = 0, std::string failure_description = "crash",
+      std::optional<size_t> crash_first_batch_at = std::nullopt,
+      bool zero_outputs_first_call = false)
+      : CentipedeCallbacks(env, internal_stop_condition_),
+        crashing_values_(std::move(crashing)),
+        max_inputs_per_call_(max_inputs_per_call),
+        failure_description_(std::move(failure_description)),
+        crash_first_batch_at_(crash_first_batch_at),
+        zero_outputs_first_call_(zero_outputs_first_call) {}
+
+  bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               BatchResult& batch_result) override {
+    if (binary != env_.binary) {
+      batch_result.ClearAndResize(inputs.size());
+      std::vector<uint8_t> batch;
+      batch.reserve(inputs.size());
+      for (const ByteSpan input : inputs) {
+        FUZZTEST_CHECK_EQ(input.size(), 1);
+        batch.push_back(input[0]);
+      }
+      extra_binary_batches_[std::string(binary)].push_back(std::move(batch));
+      batch_result.num_outputs_read() = inputs.size();
+      return true;
+    }
+    ++execute_calls_;
+    std::vector<uint8_t> call_inputs;
+    call_inputs.reserve(inputs.size());
+    for (const ByteSpan input : inputs) {
+      FUZZTEST_CHECK_EQ(input.size(), 1);
+      call_inputs.push_back(input[0]);
+    }
+    execute_batches_.push_back(std::move(call_inputs));
+    if (execute_calls_ == 1 && !inputs.empty()) {
+      first_batch_first_input_ = inputs[0][0];
+    }
+    if (execute_calls_ == 1 && crash_first_batch_at_.has_value() &&
+        *crash_first_batch_at_ < inputs.size()) {
+      crashing_values_.insert(inputs[*crash_first_batch_at_][0]);
+    }
+    batch_result.ClearAndResize(inputs.size());
+    if (execute_calls_ == 1 && zero_outputs_first_call_) {
+      batch_result.num_outputs_read() = 0;
+      return true;
+    }
+    const size_t limit = max_inputs_per_call_ > 0
+                             ? std::min(inputs.size(), max_inputs_per_call_)
+                             : inputs.size();
+    for (size_t i = 0; i < limit; ++i) {
+      FUZZTEST_CHECK_EQ(inputs[i].size(), 1);
+      ++num_attempts_[inputs[i][0]];
+      if (crashing_values_.contains(inputs[i][0])) {
+        batch_result.num_outputs_read() = i;
+        batch_result.exit_code() = EXIT_FAILURE;
+        batch_result.failure_description() = failure_description_;
+        return false;
+      }
+      batch_result.results()[i].mutable_features() = {
+          feature_domains::kPCs.ConvertToMe(inputs[i][0])};
+      ++num_executions_[inputs[i][0]];
+    }
+    batch_result.num_outputs_read() = limit;
+    return true;
+  }
+
+  // Generates the 1-byte mutants 100, 101, ... (distinct from the seed {0}).
+  std::vector<Mutant> Mutate(absl::Span<const MutationInputRef> inputs,
+                             size_t num_mutants) override {
+    std::vector<Mutant> mutants;
+    mutants.reserve(num_mutants);
+    for (size_t i = 0; i < num_mutants; ++i) {
+      mutants.push_back({/*data=*/{static_cast<uint8_t>(next_value_++)},
+                         Mutant::kOriginNone});
+    }
+    return mutants;
+  }
+
+  const absl::flat_hash_map<uint8_t, int>& num_executions() const {
+    return num_executions_;
+  }
+  const absl::flat_hash_map<uint8_t, int>& num_attempts() const {
+    return num_attempts_;
+  }
+  int execute_calls() const { return execute_calls_; }
+  const std::vector<std::vector<uint8_t>>& execute_batches() const {
+    return execute_batches_;
+  }
+  std::optional<uint8_t> first_batch_first_input() const {
+    return first_batch_first_input_;
+  }
+  const absl::flat_hash_map<std::string, std::vector<std::vector<uint8_t>>>&
+  extra_binary_batches() const {
+    return extra_binary_batches_;
+  }
+
+ private:
+  absl::flat_hash_set<uint8_t> crashing_values_;
+  size_t max_inputs_per_call_;
+  std::string failure_description_;
+  std::optional<size_t> crash_first_batch_at_;
+  bool zero_outputs_first_call_;
+  absl::flat_hash_map<uint8_t, int> num_executions_;
+  absl::flat_hash_map<uint8_t, int> num_attempts_;
+  std::vector<std::vector<uint8_t>> execute_batches_;
+  std::optional<uint8_t> first_batch_first_input_;
+  absl::flat_hash_map<std::string, std::vector<std::vector<uint8_t>>>
+      extra_binary_batches_;
+  int execute_calls_ = 0;
+  size_t next_value_ = 100;
+  StopCondition internal_stop_condition_;
+};
+
+// Reads all raw (hash, features) records from `features_path` without
+// deduplicating, so tests can assert that every input is persisted once.
+std::vector<std::pair<std::string, FeatureVec>> ReadAllFeatureRecords(
+    std::string_view features_path) {
+  std::vector<std::pair<std::string, FeatureVec>> records;
+  auto reader = DefaultBlobFileReaderFactory();
+  FUZZTEST_CHECK_OK(reader->Open(features_path));
+  ByteSpan blob;
+  while (reader->Read(blob).ok()) {
+    FeatureVec features;
+    std::string hash = UnpackFeaturesAndHash(blob, &features);
+    records.emplace_back(std::move(hash), std::move(features));
+  }
+  return records;
+}
+
+Environment ReplayTailEnv(std::string_view workdir, size_t num_inputs = 10,
+                          size_t batch_size = 10) {
+  Environment env;
+  env.log_level = 0;
+  env.workdir = workdir;
+  env.batch_size = batch_size;
+  env.require_pc_table = false;
+  env.exit_on_crash = false;
+  env.fuzztest_only_replay = true;
+  env.load_shards_only = true;
+  // Only re-execute the suspect when reporting a crash, so that the counts
+  // below reflect the batch executions.
+  env.batch_triage_suspect_only = true;
+  auto corpus_writer = DefaultBlobFileWriterFactory(env.riegeli);
+  FUZZTEST_CHECK_OK(
+      corpus_writer->Open(WorkDir(env).CorpusFilePaths().Shard(0), "w"));
+  for (size_t i = 0; i < num_inputs; ++i) {
+    FUZZTEST_CHECK_OK(
+        corpus_writer->Write(ByteArray{static_cast<uint8_t>(100 + i)}));
+  }
+  FUZZTEST_CHECK_OK(corpus_writer->Close());
+  return env;
+}
+
+TEST(Centipede, ReplayReRunsTheTailOfAFailedBatch) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{103, 106});
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // All 8 non-crashing inputs of the replayed shard (100..109 \ {103, 106}).
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(100, 1), Pair(101, 1), Pair(102, 1),
+                                   Pair(104, 1), Pair(105, 1), Pair(107, 1),
+                                   Pair(108, 1), Pair(109, 1)));
+  // Verify the processed-prefix feature-persistence loop records every input
+  // exactly once (with real features for non-crashing inputs, including the
+  // re-run tail, and empty features for crashing inputs).
+  std::vector<std::pair<std::string, FeatureVec>> expected_features;
+  for (uint8_t v = 100; v < 110; ++v) {
+    FeatureVec fv;
+    if (v != 103 && v != 106) {
+      fv.push_back(feature_domains::kPCs.ConvertToMe(v));
+    }
+    expected_features.emplace_back(Hash(ByteArray{v}), std::move(fv));
+  }
+  EXPECT_THAT(ReadAllFeatureRecords(WorkDir(env).FeaturesFilePaths().Shard(0)),
+              UnorderedElementsAreArray(expected_features));
+  // Verify both crash reproducers are saved on disk.
+  const std::filesystem::path crashes_dir =
+      WorkDir(env).CrashReproducerDirPaths().Shard(0);
+  for (uint8_t crashing_value : {uint8_t{103}, uint8_t{106}}) {
+    const std::filesystem::path reproducer_path =
+        crashes_dir / Hash(ByteArray{crashing_value});
+    ASSERT_TRUE(std::filesystem::exists(reproducer_path)) << reproducer_path;
+    ByteArray reproducer_bytes;
+    ReadFromLocalFile(reproducer_path.string(), reproducer_bytes);
+    EXPECT_EQ(reproducer_bytes, (ByteArray{crashing_value}));
+  }
+}
+
+TEST(Centipede,
+     ReplaySlidingWindowRefillsAcrossBatchBoundariesAndConsecutiveCrashes) {
+  TempDir temp_dir{test_info_->name()};
+  constexpr size_t kNumInputs = 12;
+  constexpr size_t kBatchSize = 5;
+  Environment env =
+      ReplayTailEnv(temp_dir.path().string(), kNumInputs, kBatchSize);
+  // ReadShard iterates inputs in lexicographical Hash() order. Sort 100..111
+  // by Hash() so we can place two consecutive crashes at indices 2 and 3.
+  std::vector<uint8_t> ordered_inputs;
+  ordered_inputs.reserve(kNumInputs);
+  for (size_t i = 0; i < kNumInputs; ++i) {
+    ordered_inputs.push_back(static_cast<uint8_t>(100 + i));
+  }
+  std::sort(ordered_inputs.begin(), ordered_inputs.end(),
+            [](uint8_t a, uint8_t b) {
+              return Hash(ByteArray{a}) < Hash(ByteArray{b});
+            });
+  const uint8_t crash_a = ordered_inputs[2];
+  const uint8_t crash_b = ordered_inputs[3];
+
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{crash_a, crash_b});
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+  // Batch 1: [0..4] crashes at 2 (processed = 3) -> triage [2].
+  // Batch 2: refilled sliding window [3..7] across the initial batch boundary
+  //          immediately crashes at 3 (processed = 1) -> triage [3].
+  // Batch 3: refilled sliding window [4..8] succeeds (processed = 5).
+  // Batch 4: remaining [9..11] succeeds (processed = 3).
+  EXPECT_THAT(
+      fake.execute_batches(),
+      ElementsAre(
+          ElementsAre(ordered_inputs[0], ordered_inputs[1], ordered_inputs[2],
+                      ordered_inputs[3], ordered_inputs[4]),
+          ElementsAre(crash_a),
+          ElementsAre(ordered_inputs[3], ordered_inputs[4], ordered_inputs[5],
+                      ordered_inputs[6], ordered_inputs[7]),
+          ElementsAre(crash_b),
+          ElementsAre(ordered_inputs[4], ordered_inputs[5], ordered_inputs[6],
+                      ordered_inputs[7], ordered_inputs[8]),
+          ElementsAre(ordered_inputs[9], ordered_inputs[10],
+                      ordered_inputs[11])));
+
+  std::vector<std::pair<uint8_t, int>> expected_executions;
+  std::vector<std::pair<std::string, FeatureVec>> expected_features;
+  for (uint8_t v : ordered_inputs) {
+    FeatureVec fv;
+    if (v != crash_a && v != crash_b) {
+      expected_executions.emplace_back(v, 1);
+      fv.push_back(feature_domains::kPCs.ConvertToMe(v));
+    }
+    expected_features.emplace_back(Hash(ByteArray{v}), std::move(fv));
+  }
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAreArray(expected_executions));
+  EXPECT_THAT(ReadAllFeatureRecords(WorkDir(env).FeaturesFilePaths().Shard(0)),
+              UnorderedElementsAreArray(expected_features));
+  const std::filesystem::path crashes_dir =
+      WorkDir(env).CrashReproducerDirPaths().Shard(0);
+  for (uint8_t crashing_value : {crash_a, crash_b}) {
+    const std::filesystem::path reproducer_path =
+        crashes_dir / Hash(ByteArray{crashing_value});
+    ASSERT_TRUE(std::filesystem::exists(reproducer_path)) << reproducer_path;
+    ByteArray reproducer_bytes;
+    ReadFromLocalFile(reproducer_path.string(), reproducer_bytes);
+    EXPECT_EQ(reproducer_bytes, (ByteArray{crashing_value}));
+  }
+}
+
+TEST(Centipede, ReplayCrashOnFinalElementDoesNotIssueEmptyTailBatch) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/9);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 1 replay batch (10 inputs) + 1 suspect triage = 2 Execute calls
+  // (no empty tail batch after the final element).
+  EXPECT_EQ(fake.execute_calls(), 2);
+  EXPECT_EQ(fake.num_executions().size(), 9);
+}
+
+TEST(Centipede, ReplayReRunsTruncatedSubBatches) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{},
+                              /*max_inputs_per_call=*/4);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 3 batches (4 + 4 + 2) for 100..109 = 3 calls.
+  EXPECT_EQ(fake.execute_calls(), 3);
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(100, 1), Pair(101, 1), Pair(102, 1),
+                                   Pair(103, 1), Pair(104, 1), Pair(105, 1),
+                                   Pair(106, 1), Pair(107, 1), Pair(108, 1),
+                                   Pair(109, 1)));
+}
+
+TEST(Centipede, ReplayReRunsTailOnPerBatchTimeout) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{},
+                              /*max_inputs_per_call=*/0,
+                              std::string(kExecutionFailurePerBatchTimeout),
+                              /*crash_first_batch_at=*/2);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 1 initial batch (fails at index 2, no suspect triage for per-batch timeout)
+  // + 1 tail batch for the remaining 7 inputs = 2 Execute calls.
+  EXPECT_EQ(fake.execute_calls(), 2);
+  // The 2 inputs before the per-batch timeout and the 7 inputs after the
+  // skipped in-flight input all ran.
+  EXPECT_EQ(fake.num_executions().size(), 9);
+}
+
+TEST(Centipede, ReplayZeroOutputsOnFailureAdvancesAndReRunsTail) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/0);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 1 initial batch (fails at index 0, num_outputs_read == 0) + 1 suspect
+  // triage + 1 tail batch (9 inputs) = 3 Execute calls.
+  EXPECT_EQ(fake.execute_calls(), 3);
+  EXPECT_EQ(fake.num_executions().size(), 9);
+}
+
+TEST(Centipede, ReplayZeroOutputsOnSuccessAdvancesAndReRunsTail) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/std::nullopt,
+                              /*zero_outputs_first_call=*/true);
+  NonOwningCallbacksFactory factory(fake);
+  testing::internal::CaptureStderr();
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  const std::string stderr_output = testing::internal::GetCapturedStderr();
+  // 1 initial batch (0 outputs, advances by 1) + 1 tail batch (9 inputs) = 2
+  // Execute calls.
+  EXPECT_EQ(fake.execute_calls(), 2);
+  EXPECT_EQ(fake.num_executions().size(), 9);
+  ASSERT_TRUE(fake.first_batch_first_input().has_value());
+  EXPECT_THAT(stderr_output,
+              AllOf(HasSubstr("Skipping input " +
+                              Hash(ByteArray{*fake.first_batch_first_input()})),
+                    HasSubstr("shmem_size_mb")));
+}
+
+TEST(Centipede, ReplayReRunsTailOnIgnoredFailureWithoutDoubleExecution) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{103},
+                              /*max_inputs_per_call=*/0,
+                              "IGNORED FAILURE: ignored on purpose");
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // 1 initial batch (fails at index 3 with an ignored failure, no suspect
+  // triage) + 1 tail batch for the remaining 6 inputs = 2 Execute calls.
+  EXPECT_EQ(fake.execute_calls(), 2);
+  // Input 103 is attempted once (skipped on the tail rerun), and all 9 other
+  // inputs succeed once.
+  EXPECT_THAT(fake.num_attempts(),
+              UnorderedElementsAre(Pair(100, 1), Pair(101, 1), Pair(102, 1),
+                                   Pair(103, 1), Pair(104, 1), Pair(105, 1),
+                                   Pair(106, 1), Pair(107, 1), Pair(108, 1),
+                                   Pair(109, 1)));
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(100, 1), Pair(101, 1), Pair(102, 1),
+                                   Pair(104, 1), Pair(105, 1), Pair(106, 1),
+                                   Pair(107, 1), Pair(108, 1), Pair(109, 1)));
+}
+
+TEST(Centipede, ReplayDoesNotReRunTailWithExitOnCrash) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  env.exit_on_crash = true;
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/3);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_FAILURE);
+  EXPECT_EQ(fake.execute_calls(), 2);
+  EXPECT_EQ(fake.num_executions().size(), 3);
+}
+
+TEST(Centipede, ReplayExtraBinariesRunOnlyProcessedPrefixOnFailure) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  env.binary = "main";
+  env.extra_binaries = {"extra"};
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{}, /*max_inputs_per_call=*/0,
+                              "crash", /*crash_first_batch_at=*/3);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  EXPECT_EQ(fake.num_executions().size(), 9);
+  // Batch 1 crashes at index 3 (4 processed inputs); batch 2 runs the remaining
+  // 6 inputs. `extra` receives only the processed prefix of each batch, so
+  // every input runs once on `extra` without duplicating the tail.
+  ASSERT_TRUE(fake.extra_binary_batches().contains("extra"));
+  const auto& extra_batches = fake.extra_binary_batches().at("extra");
+  EXPECT_THAT(extra_batches, ElementsAre(SizeIs(4), SizeIs(6)));
+  std::vector<uint8_t> flattened;
+  for (const auto& batch : extra_batches) {
+    flattened.insert(flattened.end(), batch.begin(), batch.end());
+  }
+  EXPECT_THAT(flattened, UnorderedElementsAre(100, 101, 102, 103, 104, 105, 106,
+                                              107, 108, 109));
+}
+
+TEST(Centipede, ReplayExtraBinariesRunOnlyProcessedPrefixOnTruncation) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  env.binary = "main";
+  env.extra_binaries = {"extra"};
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{},
+                              /*max_inputs_per_call=*/4);
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  ASSERT_TRUE(fake.extra_binary_batches().contains("extra"));
+  const auto& extra_batches = fake.extra_binary_batches().at("extra");
+  EXPECT_THAT(extra_batches, ElementsAre(SizeIs(4), SizeIs(4), SizeIs(2)));
+  std::vector<uint8_t> flattened;
+  for (const auto& batch : extra_batches) {
+    flattened.insert(flattened.end(), batch.begin(), batch.end());
+  }
+  EXPECT_THAT(flattened, UnorderedElementsAre(100, 101, 102, 103, 104, 105, 106,
+                                              107, 108, 109));
+}
+
+TEST(Centipede, FuzzingCorpusRerunReRunsTheTailOfAFailedBatch) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env = ReplayTailEnv(temp_dir.path().string());
+  env.fuzztest_only_replay = false;
+  env.load_shards_only = false;
+  env.num_runs = 0;
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{103, 106});
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  // All 8 non-crashing inputs of the existing corpus shard plus default seed 0.
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(0, 1), Pair(100, 1), Pair(101, 1),
+                                   Pair(102, 1), Pair(104, 1), Pair(105, 1),
+                                   Pair(107, 1), Pair(108, 1), Pair(109, 1)));
+}
+
+TEST(Centipede, FuzzingDoesNotReRunTheTailOfAFailedBatch) {
+  TempDir temp_dir{test_info_->name()};
+  Environment env;
+  env.log_level = 0;
+  env.workdir = temp_dir.path().string();
+  env.batch_size = 10;
+  env.num_runs = 10;
+  env.require_pc_table = false;
+  env.exit_on_crash = false;
+  env.fuzztest_only_replay = false;
+  env.batch_triage_suspect_only = true;
+  FakeTailRerunCallbacks fake(env, /*crashing=*/{103, 106});
+  NonOwningCallbacksFactory factory(fake);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  EXPECT_THAT(fake.num_executions(),
+              UnorderedElementsAre(Pair(0, 1), Pair(100, 1), Pair(101, 1),
+                                   Pair(102, 1)));
+}
+
 class SetupFailureCallbacks : public CentipedeCallbacks {
  public:
   explicit SetupFailureCallbacks(const Environment& env)
@@ -1397,6 +1876,7 @@ class SetupFailureCallbacks : public CentipedeCallbacks {
                BatchResult& batch_result) override {
     ++execute_count_;
     batch_result.ClearAndResize(inputs.size());
+    batch_result.num_outputs_read() = inputs.size();
     batch_result.exit_code() = EXIT_FAILURE;
     batch_result.failure_description() = "SETUP FAILURE: something went wrong";
     return false;
@@ -1436,6 +1916,7 @@ class SkippedTestCallbacks : public CentipedeCallbacks {
                BatchResult& batch_result) override {
     ++execute_count_;
     batch_result.ClearAndResize(inputs.size());
+    batch_result.num_outputs_read() = inputs.size();
     batch_result.exit_code() = EXIT_FAILURE;
     batch_result.failure_description() =
         "SKIPPED TEST: test skipped on purpose";
@@ -1476,6 +1957,7 @@ class IgnoredFailureCallbacks : public CentipedeCallbacks {
                BatchResult& batch_result) override {
     ++execute_count_;
     batch_result.ClearAndResize(inputs.size());
+    batch_result.num_outputs_read() = inputs.size();
     batch_result.exit_code() = EXIT_FAILURE;
     batch_result.failure_description() =
         "IGNORED FAILURE: failure ignored on purpose";
@@ -1525,6 +2007,7 @@ class CentipedeMockForInputReduction : public CentipedeCallbacks {
       features.push_back(feature_domains::kPCs.ConvertToMe(input[0] % 16));
       batch_result.results().emplace_back(ExecutionResult{features});
     }
+    batch_result.num_outputs_read() = inputs.size();
     return true;
   }
 

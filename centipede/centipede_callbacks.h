@@ -70,7 +70,8 @@ class CentipedeCallbacks {
   // Old contents of `batch_result` are cleared.
   // Returns true on success, false on failure.
   // Post-condition:
-  // `batch_result` has results for every `input`, even on failure.
+  // `batch_result` has results for every `input`, even on failure, and
+  // `batch_result.num_outputs_read()` reflects the number of completed inputs.
   virtual bool Execute(std::string_view binary,
                        absl::Span<const ByteSpan> inputs,
                        BatchResult& batch_result) = 0;

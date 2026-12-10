@@ -488,7 +488,8 @@ bool Centipede::RunBatch(
     absl::Span<const MutantRef> mutants,
     BlobFileWriter* absl_nullable corpus_file,
     BlobFileWriter* absl_nullable features_file,
-    BlobFileWriter* absl_nullable unconditional_features_file) {
+    BlobFileWriter* absl_nullable unconditional_features_file,
+    size_t* absl_nullable num_processed) {
   BatchResult batch_result;
   std::vector<ByteSpan> inputs;
   inputs.reserve(mutants.size());
@@ -497,11 +498,37 @@ bool Centipede::RunBatch(
   }
   bool success = ExecuteAndReportCrash(env_.binary, inputs, batch_result);
   FUZZTEST_CHECK_EQ(mutants.size(), batch_result.results().size());
+  size_t processed = 0;
+  if (!mutants.empty()) {
+    // On failure (including ignored failures, where ExecuteAndReportCrash
+    // returns true), skip the failing/in-flight input at `num_outputs_read()`.
+    // On success with truncation, re-run from `num_outputs_read()`, advancing
+    // by at least 1 to guarantee progress.
+    const bool batch_failed = !success || batch_result.IsIgnoredFailure();
+    const size_t next_unrun =
+        batch_result.num_outputs_read() + (batch_failed ? 1 : 0);
+    if (next_unrun == 0 && !stop_condition_.ShouldStop()) {
+      FUZZTEST_LOG(ERROR)
+          << "Skipping input " << Hash(inputs[0]) << " (size "
+          << inputs[0].size()
+          << ") because Execute succeeded with 0 outputs read for a "
+          << mutants.size()
+          << "-input batch; shmem_size_mb=" << env_.shmem_size_mb
+          << " may be too small.";
+    }
+    processed = std::clamp<size_t>(next_unrun, 1, mutants.size());
+  }
+  if (num_processed != nullptr) {
+    *num_processed = processed;
+  }
 
-  for (const auto &extra_binary : env_.extra_binaries) {
+  const auto processed_inputs =
+      absl::MakeConstSpan(inputs).subspan(0, processed);
+  for (const auto& extra_binary : env_.extra_binaries) {
     if (stop_condition_.ShouldStop()) break;
     BatchResult extra_batch_result;
-    success = ExecuteAndReportCrash(extra_binary, inputs, extra_batch_result) &&
+    success = ExecuteAndReportCrash(extra_binary, processed_inputs,
+                                    extra_batch_result) &&
               success;
   }
   if (stop_condition_.StopRequested()) return false;
@@ -513,7 +540,7 @@ bool Centipede::RunBatch(
     return false;
   }
   bool batch_gained_new_coverage = false;
-  for (size_t i = 0; i < mutants.size(); i++) {
+  for (size_t i = 0; i < processed; i++) {
     if (stop_condition_.ShouldStop()) break;
     FeatureVec &fv = batch_result.results()[i].mutable_features();
     bool function_filter_passed = function_filter_.filter(fv);
@@ -672,14 +699,17 @@ void Centipede::Rerun(std::vector<ByteArray> &to_rerun) {
   for (int attempt = 0; attempt < num_attempts; ++attempt) {
     if (stop_condition_.ShouldStop()) break;
     BlobFileWriter* writer = (attempt == 0) ? features_file.get() : nullptr;
-    for (size_t i = 0; i < to_rerun.size(); i += env_.batch_size) {
+    for (size_t i = 0; i < to_rerun.size();) {
       if (stop_condition_.ShouldStop()) break;
       const size_t batch_size = std::min(to_rerun.size() - i, env_.batch_size);
+      size_t processed = batch_size;
       if (RunBatch(InputsToMutantRefs({to_rerun.begin() + i,
                                        to_rerun.begin() + i + batch_size}),
-                   nullptr, nullptr, writer)) {
+                   nullptr, nullptr, writer, &processed)) {
         UpdateAndMaybeLogStats("rerun-old", 1);
       }
+      FUZZTEST_CHECK_GT(processed, 0UL);
+      i += processed;
     }
   }
   to_rerun.clear();
