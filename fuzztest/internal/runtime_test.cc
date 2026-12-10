@@ -17,10 +17,13 @@
 #if defined(__linux__)
 #include <signal.h>
 #include <sys/syscall.h>
+#endif
+#if defined(__linux__) || defined(__APPLE__)
 #include <unistd.h>
 #endif
 
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <optional>
@@ -43,6 +46,7 @@
 #include "./fuzztest/domain_core.h"
 #include "./framework_shared/crash_reporting.h"
 #include "./fuzztest/internal/configuration.h"
+#include "./fuzztest/internal/logging.h"
 #include "./fuzztest/internal/test_protobuf.pb.h"
 
 extern "C" void __sanitizer_report_error_summary(const char* error_summary);
@@ -145,6 +149,92 @@ TEST(HandleCrashTest, NonCrashingSigtrapDoesNotSetCrashType) {
       ::testing::ExitedWithCode(0), "");
   GTEST_FLAG_SET(death_test_style, previous_death_test_style);
 }
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+TEST(HandleCrashTest, PrintReportOnDefaultSinkAfterRestoreTargetStderr) {
+  const auto test_body = [] {
+    SilenceTargetStdoutAndStderr();
+
+    auto& runtime = Runtime::instance();
+    FuzzTest test({"SUITE_NAME", "TEST_NAME", "FILE", 123}, nullptr);
+    Configuration configuration;
+    std::tuple args(17, std::string("ABC"));
+    const RuntimeStats stats = {absl::FromUnixNanos(0), 1, 2, 3, 4, 5};
+    UntypedDomain domain = TupleOf(Arbitrary<int>(), Arbitrary<std::string>());
+    GenericDomainCorpusType generic_args(
+        std::in_place_type<std::tuple<int, std::string>>, args);
+    Runtime::Args debug_args{generic_args, domain};
+    runtime.SetRunMode(RunMode::kFuzz);
+    runtime.SetCurrentTest(&test, &configuration);
+    runtime.SetCurrentArgs(&debug_args);
+    runtime.EnableReporter(&stats, [] { return absl::FromUnixNanos(1979); });
+
+    RestoreTargetStdoutAndStderr();
+    runtime.PrintReportOnDefaultSink();
+    std::_Exit(0);
+  };
+
+  const std::string previous_death_test_style =
+      GTEST_FLAG_GET(death_test_style);
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(test_body(), ::testing::ExitedWithCode(0), "=== BUG FOUND!");
+  GTEST_FLAG_SET(death_test_style, previous_death_test_style);
+}
+
+TEST(HandleCrashTest, RestoreTargetStderrKeepsDupFdAndPriorFileValid) {
+  const auto test_body = [] {
+    // Restoring before silencing is a no-op.
+    RestoreTargetStdoutAndStderr();
+    EXPECT_EQ(GetStderr(), stderr);
+    EXPECT_EQ(GetStderrFd(), STDERR_FILENO);
+
+    SilenceTargetStdoutAndStderr();
+    FILE* const prior_silenced_stderr = GetStderr();
+    const int dup_fd = GetStderrFdDup();
+    ASSERT_NE(prior_silenced_stderr, nullptr);
+    ASSERT_NE(prior_silenced_stderr, stderr);
+    ASSERT_NE(dup_fd, -1);
+    EXPECT_EQ(GetStderrFd(), dup_fd);
+
+    RestoreTargetStdoutAndStderr();
+    EXPECT_EQ(GetStderr(), stderr);
+    EXPECT_EQ(GetStderrFd(), STDERR_FILENO);
+
+    // Writing to a previously fetched GetStderr() FILE* and to GetStderrFdDup()
+    // must remain valid after RestoreTargetStdoutAndStderr().
+    EXPECT_GT(fprintf(prior_silenced_stderr, "from_prior_file\n"), 0);
+    constexpr absl::string_view kDupMsg = "from_dup_fd\n";
+    EXPECT_EQ(write(dup_fd, kDupMsg.data(), kDupMsg.size()),
+              static_cast<ssize_t>(kDupMsg.size()));
+
+    // Repeated silence/restore cycles must continue working without closed fds.
+    SilenceTargetStdoutAndStderr();
+    EXPECT_EQ(GetStderr(), prior_silenced_stderr);
+    EXPECT_EQ(GetStderrFd(), dup_fd);
+    RestoreTargetStdoutAndStderr();
+    // Redundant restore is also a no-op.
+    RestoreTargetStdoutAndStderr();
+    EXPECT_EQ(GetStderr(), stderr);
+    EXPECT_EQ(GetStderrFd(), STDERR_FILENO);
+  };
+
+  const std::string previous_death_test_style =
+      GTEST_FLAG_GET(death_test_style);
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        testing::UnitTest::GetInstance()->listeners().SuppressEventForwarding(
+            false);
+        test_body();
+        std::_Exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      ::testing::ExitedWithCode(0),
+      ::testing::AllOf(::testing::HasSubstr("from_prior_file"),
+                       ::testing::HasSubstr("from_dup_fd")));
+  GTEST_FLAG_SET(death_test_style, previous_death_test_style);
+}
+
 #endif
 
 TEST(OnFailureTest, Output) {

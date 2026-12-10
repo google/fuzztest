@@ -24,10 +24,10 @@
 #if defined(__linux__) || defined(__APPLE__)
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 #if defined(__linux__)
 #include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -701,14 +701,25 @@ struct OldSignalHandler {
   struct sigaction action;
 };
 
-static FILE* signal_out;
-struct FILESink {
-  friend void AbslFormatFlush(FILESink*, absl::string_view v) {
-    fprintf(signal_out, "%.*s", static_cast<int>(v.size()), v.data());
-    fflush(signal_out);
+struct StderrSink {
+  friend void AbslFormatFlush(StderrSink*, absl::string_view v) {
+    const int saved_errno = errno;
+    const int fd = GetStderrFd();
+    if (fd >= 0) {
+      while (!v.empty()) {
+        const ssize_t r = write(fd, v.data(), v.size());
+        if (r > 0) {
+          v.remove_prefix(static_cast<size_t>(r));
+          continue;
+        }
+        if (r == -1 && errno == EINTR) continue;
+        break;
+      }
+    }
+    errno = saved_errno;
   }
 };
-static FILESink signal_out_sink;
+static StderrSink stderr_sink;
 
 static OldSignalHandler crash_handlers[] = {
     {SIGILL, "SIGILL"}, {SIGFPE, "SIGFPE"},   {SIGSEGV, "SIGSEGV"},
@@ -739,7 +750,7 @@ static void HandleCrash(int signum, siginfo_t* info, void* ucontext) {
   if (it == std::end(crash_handlers)) {
     // signum should never be SIGABRT at this point, but branching on it for
     // sanity.
-    absl::Format(&signal_out_sink,
+    absl::Format(&stderr_sink,
                  "[!] HandleCrash called for non-crashing signal %d. This "
                  "indicates an internal bug! %s",
                  signum, signum == SIGABRT ? "Exiting" : "Aborting");
@@ -779,7 +790,7 @@ static void HandleCrash(int signum, siginfo_t* info, void* ucontext) {
       runtime.WaitWhileCrashSignatureIsWrittenByAnotherThread();
     }
     // Dump our info first.
-    runtime.PrintReport(&signal_out_sink);
+    runtime.PrintReport(&stderr_sink);
     // The old signal handler might print important messages (e.g., strack
     // trace) to the original file descriptors, therefore we restore them before
     // calling them.
@@ -798,7 +809,7 @@ static void HandleCrash(int signum, siginfo_t* info, void* ucontext) {
     signal(signum, SIG_DFL);
     pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
     raise(signum);
-    absl::Format(&signal_out_sink,
+    absl::Format(&stderr_sink,
                  "[!] The default action of crashing signal %d did not crash - "
                  "aborting",
                  signum);
@@ -839,56 +850,53 @@ static void SetNewSigAction(int signum, void (*handler)(int, siginfo_t*, void*),
   }
 }
 
-void InstallSignalHandlers(FILE* out) {
-  if (signal_out != nullptr) {
-    // Already installed. Noop.
-    return;
-  }
-  signal_out = out;
-
+void InstallSignalHandlers() {
+  [[maybe_unused]] static const bool installed = [] {
 #if defined(FUZZTEST_HAS_SANITIZER)
-  // An ASan failure might come without a signal.
-  // Eg a divide by zero is intercepted by ASan and it terminates the process
-  // after printing its output. This handler helps us print our output
-  // afterwards.
-  __sanitizer_set_death_callback(
-      [](auto...) { Runtime::instance().PrintReport(&signal_out_sink); });
+    // An ASan failure might come without a signal.
+    // Eg a divide by zero is intercepted by ASan and it terminates the process
+    // after printing its output. This handler helps us print our output
+    // afterwards.
+    __sanitizer_set_death_callback(
+        [](auto...) { Runtime::instance().PrintReport(&stderr_sink); });
 #endif
 
-  if (const char* disabled = std::getenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
-      disabled != nullptr) {
-    absl::FPrintF(GetStderr(), "[*] FUZZTEST_DISABLE_SIGNAL_HANDLERS=%s\n",
-                  disabled);
-  }
-
-  for (OldSignalHandler& h : crash_handlers) {
-    if (IsSignalHandlerDisabled(h.signame)) {
-      absl::FPrintF(GetStderr(), "[*] Not installing handlers for: %s\n",
-                    h.signame);
-      continue;
+    if (const char* disabled = std::getenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+        disabled != nullptr) {
+      absl::FPrintF(GetStderr(), "[*] FUZZTEST_DISABLE_SIGNAL_HANDLERS=%s\n",
+                    disabled);
     }
-    SetNewSigAction(h.signum, &HandleCrash, &h.action);
-  }
 
-  for (OldSignalHandler& h : termination_handlers) {
-    if (IsSignalHandlerDisabled(h.signame)) {
-      absl::FPrintF(GetStderr(), "[*] Not installing handlers for: %s\n",
-                    h.signame);
-      continue;
+    for (OldSignalHandler& h : crash_handlers) {
+      if (IsSignalHandlerDisabled(h.signame)) {
+        absl::FPrintF(GetStderr(), "[*] Not installing handlers for: %s\n",
+                      h.signame);
+        continue;
+      }
+      SetNewSigAction(h.signum, &HandleCrash, &h.action);
     }
-    SetNewSigAction(h.signum, &HandleTermination, nullptr);
-  }
+
+    for (OldSignalHandler& h : termination_handlers) {
+      if (IsSignalHandlerDisabled(h.signame)) {
+        absl::FPrintF(GetStderr(), "[*] Not installing handlers for: %s\n",
+                      h.signame);
+        continue;
+      }
+      SetNewSigAction(h.signum, &HandleTermination, nullptr);
+    }
+    return true;
+  }();
 }
 
 void Runtime::PrintFinalStatsOnDefaultSink() const {
-  PrintFinalStats(&signal_out_sink);
+  PrintFinalStats(&stderr_sink);
 }
 
-void Runtime::PrintReportOnDefaultSink() { PrintReport(&signal_out_sink); }
+void Runtime::PrintReportOnDefaultSink() { PrintReport(&stderr_sink); }
 
 #else   // __linux__ || __APPLE__
 // TODO(sbenzaquen): We should still install signal handlers in other systems.
-void InstallSignalHandlers(FILE* out) {}
+void InstallSignalHandlers() {}
 
 void Runtime::PrintFinalStatsOnDefaultSink() const {}
 

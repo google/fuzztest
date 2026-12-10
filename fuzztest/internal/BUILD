@@ -325,7 +325,6 @@ cc_library(
     deps = [
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/strings",
-        "@abseil-cpp//absl/synchronization",
         "@com_google_fuzztest//common:logging",
     ],
 )
@@ -457,6 +456,7 @@ cc_test(
     srcs = ["runtime_test.cc"],
     deps = [
         ":configuration",
+        ":logging",
         ":runtime",
         ":test_protobuf_cc_proto",
         "@abseil-cpp//absl/base:core_headers",

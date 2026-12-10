@@ -17,20 +17,18 @@
 #include <errno.h>
 #include <string.h>
 
-#include "absl/base/attributes.h"
-#include "absl/base/const_init.h"
-#include "absl/base/thread_annotations.h"
-#include "absl/synchronization/mutex.h"
-#include "./common/logging.h"
-
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <unistd.h>
 #endif
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+
+#include "absl/base/attributes.h"
+#include "./common/logging.h"
 
 namespace fuzztest::internal {
 
@@ -69,10 +67,26 @@ int DupLocally(int fd) {
   return dup_fd;
 }
 
-ABSL_CONST_INIT absl::Mutex stderr_file_guard_(absl::kConstInit);
-FILE* stderr_file_ ABSL_GUARDED_BY(stderr_file_guard_);  // Zero-initialized.
+ABSL_CONST_INIT std::atomic<bool> is_stderr_silenced_{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
-FILE* stdout_file_ = stdout;  // Never accessed concurrently.
+// Opens an immortal, unbuffered FILE* backed by GetStderrFdDup() on first use.
+// Never fclose()'d so concurrent GetStderr() callers and signal-safe
+// GetStderrFdDup() callers never observe a closed stream or file descriptor.
+FILE* GetSilencedStderr() {
+  static FILE* file = []() -> FILE* {
+    const int fd = GetStderrFdDup();
+    FUZZTEST_CHECK(fd != -1) << "GetStderrFdDup() fails.";
+    FILE* f = fdopen(fd, "w");
+    FUZZTEST_PCHECK(f) << "fdopen(GetStderrFdDup()) error";
+    // Match standard stderr's unbuffered behavior so logs written via
+    // GetStderr() and write(GetStderrFd(), ...) stay ordered and are not lost
+    // on _Exit().
+    setvbuf(f, nullptr, _IONBF, 0);
+    return f;
+  }();
+  return file;
+}
 
 }  // namespace
 
@@ -81,12 +95,19 @@ int GetStderrFdDup() {
   return fd;
 }
 
-FILE* GetStderr() {
-  absl::MutexLock lock(stderr_file_guard_);
-  if (!stderr_file_) {
-    stderr_file_ = stderr;
+int GetStderrFd() {
+  if (is_stderr_silenced_.load(std::memory_order_acquire)) {
+    const int dup_fd = GetStderrFdDup();
+    if (dup_fd != -1) return dup_fd;
   }
-  return stderr_file_;
+  return STDERR_FILENO;
+}
+
+FILE* GetStderr() {
+  if (is_stderr_silenced_.load(std::memory_order_acquire)) {
+    return GetSilencedStderr();
+  }
+  return stderr;
 }
 
 namespace {
@@ -107,23 +128,18 @@ void Silence(int fd) {
 }
 
 // Only accepts 1 or 2 (stdout or stderr).
-// If it's stdout, silence it after duping it as a global temporary, which
-// will be used when restoring the stdout.
-// If it's a stderr, silence it after duping it as the global stderr, which
-// will be used internally to log and be used when restoring the stderr.
+// Silences stdout or stderr while keeping their duplicated fds open so fuzzer
+// logging can continue writing to the original stderr and
+// RestoreTargetStdoutAndStderr() can restore both descriptors.
 void DupAndSilence(int fd) {
   FUZZTEST_CHECK(fd == STDOUT_FILENO || fd == STDERR_FILENO)
       << "DupAndSilence only accepts stderr or stdout.";
   if (fd == STDOUT_FILENO) {
     FUZZTEST_CHECK(GetStdoutFdDup() != -1) << "GetStdoutFdDup() fails.";
-    stdout_file_ = fdopen(GetStdoutFdDup(), "w");
-    FUZZTEST_PCHECK(stdout_file_) << "fdopen(GetStdoutFdDup()) error";
   } else {
-    FUZZTEST_CHECK(GetStderrFdDup() != -1) << "GetStderrFdDup() fails.";
-    auto file = fdopen(GetStderrFdDup(), "w");
-    FUZZTEST_PCHECK(file) << "fdopen(GetStderrFdDup()) error";
-    absl::MutexLock lock(stderr_file_guard_);
-    stderr_file_ = file;
+    // Initialize the immortal FILE* before publishing `is_stderr_silenced_`.
+    (void)GetSilencedStderr();
+    is_stderr_silenced_.store(true, std::memory_order_release);
   }
   Silence(fd);
 }
@@ -136,22 +152,10 @@ void SilenceTargetStdoutAndStderr() {
 }
 
 void RestoreTargetStdoutAndStderr() {
-  // The CHECK-s below call GetStderr(), which accesses stderr_file_, which
-  // would lead to a deadlock if we kept the guard locked and the CHECK-s
-  // failed. To avoid this, we use a local variable.
-  stderr_file_guard_.lock();
-  FILE* silenced_stderr = stderr_file_;
-  stderr_file_ = stderr;
-  stderr_file_guard_.unlock();
-  FUZZTEST_CHECK(silenced_stderr != stderr)
-      << "RestoreStderr was called without calling DupandSilenceStderr first.";
-  FUZZTEST_PCHECK(dup2(fileno(silenced_stderr), STDERR_FILENO) != -1);
-  FUZZTEST_PCHECK(fclose(silenced_stderr) == 0);
-  FUZZTEST_CHECK(stdout_file_ != stdout)
-      << "RestoreStdout was called without calling DupandSilenceStdout first.";
-  FUZZTEST_PCHECK(dup2(fileno(stdout_file_), STDOUT_FILENO) != -1);
-  FUZZTEST_PCHECK(fclose(stdout_file_) == 0);
-  stdout_file_ = stdout;
+  if (!is_stderr_silenced_.load(std::memory_order_acquire)) return;
+  FUZZTEST_PCHECK(dup2(GetStderrFdDup(), STDERR_FILENO) != -1);
+  FUZZTEST_PCHECK(dup2(GetStdoutFdDup(), STDOUT_FILENO) != -1);
+  is_stderr_silenced_.store(false, std::memory_order_release);
 }
 
 bool IsSilenceTargetEnabled() {
@@ -161,6 +165,8 @@ bool IsSilenceTargetEnabled() {
 #else  // defined(__linux) || defined(__APPLE__)
 
 int GetStderrFdDup() { return -1; }
+
+int GetStderrFd() { return -1; }
 
 FILE* GetStderr() { return stderr; }
 

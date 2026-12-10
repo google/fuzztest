@@ -30,7 +30,20 @@ namespace fuzztest::internal {
 // This function is signal-safe.
 int GetStderrFdDup();
 
+// Returns a file descriptor pointing to the original stderr, or -1 if
+// unavailable on the current platform.
+//
+// Unlike `GetStderrFdDup()`, this returns `STDERR_FILENO` when target output is
+// not silenced so post-startup redirections of `STDERR_FILENO` are respected.
+//
+// This function is thread-safe and async-signal-safe.
+int GetStderrFd();
+
 // Returns the current FILE pointing to the original stderr.
+//
+// This function is thread-safe and async-signal-safe. Prefer `GetStderrFd()`
+// with `write()` inside signal handlers since `FILE*` I/O is not
+// async-signal-safe.
 FILE* GetStderr();
 
 // Silences all output sent to stdout and stderr, except the fuzzer's own log.
@@ -38,7 +51,7 @@ FILE* GetStderr();
 void SilenceTargetStdoutAndStderr();
 
 // Revive the silenced stdout and stderr of target.
-// Also redirect GetStderr() to stderr.
+// Also redirect GetStderr() to stderr. No-op if target output is not silenced.
 void RestoreTargetStdoutAndStderr();
 
 // Check if FUZZTEST_SILENCE_TARGET env set.
