@@ -126,6 +126,7 @@ cc_library(
         ":windows_includes",
         "@abseil-cpp//absl/log:absl_check",
         "@abseil-cpp//absl/log:absl_log",
+        "@abseil-cpp//absl/log:absl_vlog_is_on",
         "@abseil-cpp//absl/strings:string_view",
     ],
 )
