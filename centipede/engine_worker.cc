@@ -188,8 +188,6 @@ constexpr std::string_view kWorkerFailureDescriptionPathFlagHeader =
     "failure_description_path=";
 constexpr std::string_view kWorkerFailureSignaturePathFlagHeader =
     "failure_signature_path=";
-constexpr std::string_view kWorkerErrorDescriptionPathFlagHeader =
-    "error_description_path=";
 constexpr std::string_view kWorkerInputsBlobSequencePathFlagHeader =
     "arg1=";  // TODO: Use better flag names when standardizing the protocol.
 constexpr std::string_view kWorkerOutputsBlobSequencePathFlagHeader =
@@ -249,28 +247,9 @@ bool WorkerEmitFailureOutput(std::string_view prefix,
   return !ignored;
 }
 
-// Records the error, and writes it to the error description file if it is the
-// first error. The error description is separate from the failure output of
-// findings, and takes precedence over it in the controller.
-//
-// If the error description path is not set, e.g. by a controller that does not
-// know about it, falls back to emitting the error as the failure output with
-// the setup failure prefix.
 void WorkerEmitError(std::string_view message) {
-  if (GetWorkerState().has_error.exchange(true)) {
-    WorkerLog("Ignored emitting error: ", message, LogLnSync{});
-    return;
-  }
-  if (const char* error_description_path =
-          GetWorkerFlags().GetStringFlag(kWorkerErrorDescriptionPathFlagHeader);
-      error_description_path != nullptr) {
-    TrySetFileContents(error_description_path, /*append=*/false, message);
-  } else {
-    // TODO(xinhaoyuan): Remove the fallback once all controllers in use set
-    // the error description path.
-    WorkerEmitFailureOutput("SETUP FAILURE: ", message);
-  }
-  WorkerLog("Emitted error: ", message, LogLnSync{});
+  GetWorkerState().has_error = true;
+  WorkerEmitFailureOutput("SETUP FAILURE: ", message);
 }
 
 // TODO(xinhaoyuan): Some of them are planned to be removed.
