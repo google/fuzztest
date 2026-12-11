@@ -15,11 +15,8 @@
 #ifndef FUZZTEST_FUZZTEST_INTERNAL_RUNTIME_H_
 #define FUZZTEST_FUZZTEST_INTERNAL_RUNTIME_H_
 
-#include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <cstdint>
-#include <cstring>
 #include <deque>
 #include <iostream>
 #include <map>
@@ -43,6 +40,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "./framework_shared/crash_reporting.h"
 #include "./fuzztest/internal/configuration.h"
 #include "./fuzztest/internal/coverage.h"
 #include "./fuzztest/internal/domains/domain.h"
@@ -128,10 +126,6 @@ using CrashMetadataListener = absl::AnyInvocable<void(
     absl::string_view description, absl::string_view signature) const>;
 using CrashMetadataListenerRef = absl::FunctionRef<void(
     absl::string_view description, absl::string_view signature) const>;
-
-// Returns a non-zero identifier of the calling thread on Linux and macOS, or 0
-// on other platforms. Async-signal-safe.
-uintptr_t GetCurrentThreadIdForCrashHandling();
 
 // A single value recorded by `fuzztest::RecordOrDiff()`: the label (the key,
 // unique within an input) and the serialized value.
@@ -302,49 +296,44 @@ class Runtime {
         });
   }
   // Sets the crash type if it is unset. Returns true iff this call set it.
-  //
-  // Callers that also compute a crash signature should only do so if this
-  // returns true, so that the crash type and signature describe the same
-  // crash even if multiple threads fail concurrently.
   bool SetCrashTypeIfUnset(absl::string_view crash_type) {
-    return crash_type_.SetIfUnset(crash_type);
+    return FuzzTestRecordCrash(crash_type.data(), crash_type.size(),
+                               /*crash_signature=*/nullptr,
+                               /*crash_signature_size=*/0);
   }
   std::optional<absl::string_view> crash_type() const {
-    return crash_type_.Get();
-  }
-  bool SetCrashSignatureIfUnset(absl::string_view crash_signature) {
-    return crash_signature_.SetIfUnset(crash_signature);
+    FuzzTestCrashMetadata metadata = {};
+    FuzzTestGetCrashMetadata(&metadata);
+    if (metadata.crash_type == nullptr) return std::nullopt;
+    return absl::string_view(metadata.crash_type, metadata.crash_type_size);
   }
   std::optional<absl::string_view> crash_signature() const {
-    return crash_signature_.Get();
+    FuzzTestCrashMetadata metadata = {};
+    FuzzTestGetCrashMetadata(&metadata);
+    if (metadata.crash_signature == nullptr) return std::nullopt;
+    return absl::string_view(metadata.crash_signature,
+                             metadata.crash_signature_size);
   }
-  // If the crash signature is unset, sets it to
-  // `<crash_type>:<assertion_failure_key>` when `assertion_failure_key` is
-  // non-empty (and records the assertion failure key for reporting), or to
-  // `<crash_type>` when `assertion_failure_key` is empty. Async-signal-safe.
-  void SetAssertionCrashSignatureIfUnset(
-      absl::string_view crash_type, absl::string_view assertion_failure_key);
+  // Records an assertion failure with `crash_type` and optional
+  // `assertion_failure_key` if no crash has been recorded yet. Sets the crash
+  // signature to `<crash_type>:<assertion_failure_key>` when
+  // `assertion_failure_key` is non-empty (and records the key for reporting),
+  // or to `<crash_type>` when empty. Returns true iff this call claimed the
+  // crash state. Async-signal-safe.
+  bool RecordAssertionFailure(absl::string_view crash_type,
+                              absl::string_view assertion_failure_key) {
+    return FuzzTestRecordAssertionFailure(crash_type.data(), crash_type.size(),
+                                          assertion_failure_key.data(),
+                                          assertion_failure_key.size());
+  }
   std::optional<absl::string_view> assertion_failure_key() const {
-    return assertion_failure_key_.Get();
+    FuzzTestCrashMetadata metadata = {};
+    FuzzTestGetCrashMetadata(&metadata);
+    if (metadata.assertion_failure_key == nullptr) return std::nullopt;
+    return absl::string_view(metadata.assertion_failure_key,
+                             metadata.assertion_failure_key_size);
   }
-
-  // If the crash signature is unset, sets it to a signature computed from
-  // `crash_type` and the top application functions on the current stack
-  // (`<crash_type>:<f0>/<f1>/<f2>`), using
-  // `FuzzTestComputeStackCrashSignature()`. Async-signal-safe.
-  //
-  // If called from a signal handler, `ucontext` should be the `ucontext_t*`
-  // passed to the handler, so that the signature includes the interrupted
-  // function.
-  void SetStackCrashSignatureIfUnset(absl::string_view crash_type,
-                                     const void* ucontext = nullptr);
-  // If another thread is writing the crash signature (e.g., computing the stack
-  // crash signature in `SetStackCrashSignatureIfUnset`), waits (up to a few
-  // seconds) for it to finish, so that the crash report includes the complete
-  // signature. Does not wait if the calling thread is the one writing the
-  // signature (e.g., if it crashed while doing so). Async-signal-safe.
-  void WaitWhileCrashSignatureIsWrittenByAnotherThread() const;
-  void ResetCrashType();
+  void ResetCrashType() { FuzzTestResetCrashState(); }
 
   // If the crash reporter is enabled, sets the crash type to unexpected-exit
   // and aborts the process. Otherwise, does nothing.
@@ -523,100 +512,8 @@ class Runtime {
   bool test_iteration_started_ ABSL_GUARDED_BY(watchdog_spinlock_) = false;
   bool watchdog_limit_exceeded_ ABSL_GUARDED_BY(watchdog_spinlock_) = false;
 
-  // A fixed-size string buffer that avoids heap allocations for signal safety.
-  //
-  // Failures may be reported concurrently from multiple threads (e.g., a
-  // watchdog thread racing with a failing worker thread), so the buffer is
-  // guarded by a lock-free state machine: the first writer claims the buffer
-  // by transitioning `kEmpty` -> `kWriting`, and publishes it with `kReady`.
-  // Readers only observe the contents once they are `kReady`. This is both
-  // data-race-free and async-signal-safe (no locks that could deadlock if a
-  // signal interrupts a writer on the same thread).
-  template <size_t kCapacity>
-  class CrashMetadataBuffer {
-   public:
-    // Returns true iff this call claimed the buffer and set the value.
-    bool SetIfUnset(absl::string_view value) {
-      return SetIfUnsetWith([value](absl::Span<char> out) {
-        const size_t size = std::min(value.size(), out.size());
-        if (size > 0) std::memcpy(out.data(), value.data(), size);
-        return size;
-      });
-    }
-
-    // If unset, claims the buffer and calls `writer(absl::Span<char> out)`,
-    // which must write the value into `out` and return its size (at most
-    // `out.size()`). `writer` is only called by the thread that claims the
-    // buffer, so it may use storage that is shared across threads. Returns
-    // true iff this call claimed the buffer.
-    template <typename Writer>
-    bool SetIfUnsetWith(Writer writer) {
-      State expected = State::kEmpty;
-      if (!state_.compare_exchange_strong(expected, State::kWriting,
-                                          std::memory_order_acq_rel)) {
-        return false;
-      }
-      writer_thread_.store(GetCurrentThreadIdForCrashHandling(),
-                           std::memory_order_relaxed);
-      size_ = std::min<size_t>(writer(absl::Span<char>(buffer_)), kCapacity);
-      writer_thread_.store(0, std::memory_order_relaxed);
-      state_.store(State::kReady, std::memory_order_release);
-      return true;
-    }
-
-    // Clears a set value. Leaves an in-progress write untouched, so that a
-    // concurrent writer keeps exclusive use of the buffer (and of any shared
-    // storage its writer uses) until it completes.
-    void Reset() {
-      State expected = State::kReady;
-      state_.compare_exchange_strong(expected, State::kEmpty,
-                                     std::memory_order_acq_rel);
-    }
-
-    bool has_value() const {
-      return state_.load(std::memory_order_acquire) == State::kReady;
-    }
-
-    // Returns true iff a thread has claimed the buffer and is still writing
-    // the value.
-    bool is_being_written() const {
-      return state_.load(std::memory_order_acquire) == State::kWriting;
-    }
-
-    // Returns true iff the calling thread has claimed the buffer and is still
-    // writing the value (e.g., if it crashed while doing so).
-    bool is_being_written_by_current_thread() const {
-      const uintptr_t this_thread = GetCurrentThreadIdForCrashHandling();
-      return this_thread != 0 && is_being_written() &&
-             writer_thread_.load(std::memory_order_relaxed) == this_thread;
-    }
-
-    std::optional<absl::string_view> Get() const {
-      if (!has_value()) return std::nullopt;
-      return absl::string_view(buffer_, size_);
-    }
-
-   private:
-    enum class State : uint8_t { kEmpty, kWriting, kReady };
-
-    std::atomic<State> state_ = State::kEmpty;
-    // The thread that claimed the buffer while `kWriting`, or 0 (if unset or
-    // unknown).
-    std::atomic<uintptr_t> writer_thread_ = 0;
-    char buffer_[kCapacity] = {};
-    size_t size_ = 0;
-  };
-
   // A registry of crash metadata listeners.
   std::vector<CrashMetadataListener> crash_metadata_listeners_;
-  // In case of a crash, contains the crash type.
-  CrashMetadataBuffer<256> crash_type_;
-  // In case of a crash, contains the crash signature.
-  CrashMetadataBuffer<1024> crash_signature_;
-  // In case of an assertion failure with a custom `FailureKey`, contains the
-  // sanitized assertion failure key.
-  CrashMetadataBuffer<256> assertion_failure_key_;
-
   // Incremental differential fuzzing state.
   enum class DiffReportKind { kNone, kMismatch, kError };
   struct DiffMismatch {

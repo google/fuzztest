@@ -78,6 +78,7 @@
 #include "./common/crashing_input_filename.h"
 #include "./common/logging.h"
 #include "./framework_shared/crash_reporting.h"
+#include "./framework_shared/internal/crash_reporting_internal.h"
 #include "./fuzztest/internal/configuration.h"
 #include "./fuzztest/internal/corpus_database.h"
 #include "./fuzztest/internal/coverage.h"
@@ -210,18 +211,14 @@ class FuzzTestFatalLogSink : public absl::LogSink {
       const bool is_check =
           absl::StartsWith(entry.text_message(), "Check failed: ");
       const absl::string_view crash_type = is_check ? "CHECK" : "LOG(FATAL)";
-      // Only compute the signature if this call set the crash type, so that
-      // both describe the same crash.
-      if (runtime.SetCrashTypeIfUnset(crash_type)) {
-        size_t key_size = 0;
-        if (const char* key_data =
-                FuzzTestGetPendingAssertionFailureKey(&key_size);
-            key_data != nullptr) {
-          runtime.SetAssertionCrashSignatureIfUnset(
-              crash_type, absl::string_view(key_data, key_size));
-        } else {
-          runtime.SetStackCrashSignatureIfUnset(crash_type);
-        }
+      size_t key_size = 0;
+      if (const char* key_data =
+              FuzzTestGetPendingAssertionFailureKey(&key_size);
+          key_data != nullptr) {
+        runtime.RecordAssertionFailure(crash_type,
+                                       absl::string_view(key_data, key_size));
+      } else {
+        FuzzTestRecordStackCrash(crash_type.data(), crash_type.size());
       }
     }
     FuzzTestClearPendingAssertionFailureKey();
@@ -302,20 +299,6 @@ void (*crash_handler_hook)();
 Runtime::Runtime() {
   static absl::NoDestructor<FuzzTestFatalLogSink> fatal_log_sink;
   absl::AddLogSink(fatal_log_sink.get());
-  FuzzTestSetSanitizerErrorSummaryCallback([](const char* crash_type_data,
-                                              size_t crash_type_size) {
-    const absl::string_view crash_type(crash_type_data, crash_type_size);
-    Runtime& runtime = Runtime::instance();
-    // Only compute the signature if this call set the crash type, so that
-    // both describe the same crash.
-    if (runtime.SetCrashTypeIfUnset(crash_type)) {
-      runtime.crash_signature_.SetIfUnsetWith(
-          [crash_type](absl::Span<char> out) {
-            return FuzzTestComputeSanitizerCrashSignature(
-                crash_type.data(), crash_type.size(), out.data(), out.size());
-          });
-    }
-  });
   if (const char* crash_metadata_path =
           std::getenv("FUZZTEST_CRASH_METADATA_PATH");
       crash_metadata_path != nullptr) {
@@ -327,7 +310,7 @@ Runtime::Runtime() {
 }
 
 #if defined(__linux__) || defined(__APPLE__)
-uintptr_t GetCurrentThreadIdForCrashHandling() {
+static uintptr_t GetCurrentThreadIdForCrashHandling() {
 #if defined(__linux__)
   return static_cast<uintptr_t>(syscall(SYS_gettid));
 #else
@@ -342,53 +325,7 @@ static void SleepForCrashHandling(absl::Duration duration) {
   while (nanosleep(&remaining, &remaining) == -1 && errno == EINTR) {
   }
 }
-#else
-uintptr_t GetCurrentThreadIdForCrashHandling() { return 0; }
 #endif  // __linux__ || __APPLE__
-
-void Runtime::SetAssertionCrashSignatureIfUnset(
-    absl::string_view crash_type, absl::string_view assertion_failure_key) {
-  crash_signature_.SetIfUnsetWith([&](absl::Span<char> out) {
-    SignalSafeBufferWriter writer(out);
-    writer.Append(crash_type);
-    if (!assertion_failure_key.empty()) {
-      writer.Append(":");
-      writer.Append(assertion_failure_key);
-      assertion_failure_key_.SetIfUnset(assertion_failure_key);
-    }
-    return writer.GetView().size();
-  });
-}
-
-void Runtime::ResetCrashType() {
-  FuzzTestClearAllPendingAssertionFailureKeys();
-  // If a thread (e.g., one that failed non-fatally during a previous input) is
-  // still computing the crash signature, keep the crash type as well, so that
-  // the type and signature stay consistent.
-  if (crash_signature_.is_being_written()) return;
-  crash_type_.Reset();
-  crash_signature_.Reset();
-  assertion_failure_key_.Reset();
-}
-
-void Runtime::SetStackCrashSignatureIfUnset(absl::string_view crash_type,
-                                            const void* ucontext) {
-  crash_signature_.SetIfUnsetWith([&](absl::Span<char> out) {
-    return FuzzTestComputeStackCrashSignature(
-        crash_type.data(), crash_type.size(), ucontext, out.data(), out.size());
-  });
-}
-
-void Runtime::WaitWhileCrashSignatureIsWrittenByAnotherThread() const {
-#if defined(__linux__) || defined(__APPLE__)
-  constexpr absl::Duration kPollInterval = absl::Milliseconds(1);
-  constexpr int kMaxPolls = 3000;  // 3 seconds.
-  for (int i = 0; i < kMaxPolls && crash_signature_.is_being_written(); ++i) {
-    if (crash_signature_.is_being_written_by_current_thread()) return;
-    SleepForCrashHandling(kPollInterval);
-  }
-#endif
-}
 
 // TODO(lszekeres): Return absl::StatusOr when WriteDataToDir returns StatusOr.
 std::string Runtime::DumpReproducer(bool is_fatal) const {
@@ -877,15 +814,9 @@ static void HandleCrash(int signum, siginfo_t* info, void* ucontext) {
     }
     // Only compute the signature if this call set the crash type, so that both
     // describe the same crash. This also preserves crash types set before the
-    // signal (e.g., `GoogleTest assertion failure`).
-    if (runtime.SetCrashTypeIfUnset(it->signame)) {
-      runtime.SetStackCrashSignatureIfUnset(it->signame, ucontext);
-    } else {
-      // The crash type was set elsewhere, e.g., by a CHECK failure on another
-      // thread that is still computing its stack signature before aborting.
-      // Wait for it, so that we report the complete signature.
-      runtime.WaitWhileCrashSignatureIsWrittenByAnotherThread();
-    }
+    // signal (e.g., `GoogleTest assertion failure`), and waits if another
+    // thread (e.g., a CHECK failure) is still computing its signature.
+    RecordStackCrashOrWait(it->signame, ucontext);
     // Dump our info first.
     runtime.PrintReport(&stderr_sink, /*is_fatal=*/true);
     // The old signal handler might print important messages (e.g., strack
@@ -1271,9 +1202,11 @@ std::string SanitizeDiffSignatureLabel(absl::string_view label) {
 void Runtime::FinishDiffFailureReport(std::string crash_type,
                                       std::string crash_signature,
                                       bool is_mismatch) {
-  if (!SetCrashTypeIfUnset(std::move(crash_type))) return;
-  if (!crash_signature.empty()) {
-    SetCrashSignatureIfUnset(crash_signature);
+  if (!FuzzTestRecordCrash(
+          crash_type.data(), crash_type.size(),
+          crash_signature.empty() ? nullptr : crash_signature.data(),
+          crash_signature.size())) {
+    return;
   }
   diff_failure_report_.store(
       is_mismatch ? DiffReportKind::kMismatch : DiffReportKind::kError,

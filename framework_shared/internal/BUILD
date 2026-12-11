@@ -74,6 +74,11 @@ cc_test(
 cc_library(
     name = "crash_reporting_internal",
     hdrs = ["crash_reporting_internal.h"],
+    visibility = DEFAULT_VISIBILITY + [
+        # TODO(b/591357451): Remove once signal handlers move into
+        # framework_shared/.
+        "@com_google_fuzztest//fuzztest/internal:__pkg__",
+    ],
     deps = [
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/status:statusor",

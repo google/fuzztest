@@ -19,6 +19,7 @@
 //
 // This header needs to be C-compatible.
 
+#include <stdbool.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -28,8 +29,11 @@ extern "C" {
 typedef void (*FuzzTestSanitizerErrorSummaryCallback)(
     const char* crash_type_data, size_t crash_type_size);
 
-// Registers a callback to be invoked with the parsed crash type whenever the
-// sanitizer runtime reports an error summary.
+// Registers a legacy/custom callback to be invoked with the parsed crash type
+// whenever the sanitizer runtime reports an error summary.
+//
+// When a non-NULL callback is registered, it overrides the default behavior of
+// recording sanitizer errors into FuzzTest's shared crash state.
 //
 // The `(crash_type_data, crash_type_size)` slice passed to `callback` is
 // non-null and non-empty (`crash_type_size > 0`), points either to a static
@@ -119,6 +123,74 @@ void FuzzTestClearPendingAssertionFailureKey(void);
 // global 64-bit epoch counter (aborting on epoch overflow).
 // Async-signal-safe (does not allocate).
 void FuzzTestClearAllPendingAssertionFailureKeys(void);
+
+// Snapshot of the process-wide crash metadata currently recorded by FuzzTest.
+//
+// Each `(ptr, size)` pair represents an optional byte slice:
+// - `ptr == NULL` (with `size == 0`) means the field is unset.
+// - `ptr != NULL` means the field is set; the slice is NOT null-terminated and
+//   points into process-wide static storage valid until the next
+//   `FuzzTestResetCrashState()` call.
+typedef struct {
+  const char* crash_type;
+  size_t crash_type_size;
+  const char* crash_signature;
+  size_t crash_signature_size;
+  const char* assertion_failure_key;
+  size_t assertion_failure_key_size;
+} FuzzTestCrashMetadata;
+
+// Records `crash_type` (and optional `crash_signature`, when non-NULL and
+// non-empty) if no crash has been recorded yet. Returns true iff this call
+// claimed the crash state.
+//
+// If `crash_type == NULL` or `crash_type_size == 0`, this is a no-op and
+// returns false. If `crash_signature == NULL` or `crash_signature_size == 0`,
+// the crash signature is left unset (consumers typically fall back to
+// `crash_type`).
+//
+// Async-signal-safe (does not allocate).
+bool FuzzTestRecordCrash(const char* crash_type, size_t crash_type_size,
+                         const char* crash_signature,
+                         size_t crash_signature_size);
+
+// Records `crash_type` and computes a stack-based crash signature
+// `<crash_type>:<f0>/<f1>/<f2>` from the current call stack if no crash has
+// been recorded yet. Returns true iff this call claimed the crash state.
+//
+// If `crash_type == NULL` or `crash_type_size == 0`, this is a no-op and
+// returns false. Async-signal-safe (does not allocate).
+bool FuzzTestRecordStackCrash(const char* crash_type, size_t crash_type_size);
+
+// Records `crash_type` and an optional `assertion_failure_key` (when non-NULL
+// and non-empty) if no crash has been recorded yet. Sanitizes
+// `assertion_failure_key` (as in `FuzzTestSetPendingAssertionFailureKey()`) and
+// sets the crash signature to `<crash_type>:<sanitized_key>` when the key is
+// non-empty, or to `<crash_type>` when empty. Returns true iff this call
+// claimed the crash state.
+//
+// If `crash_type == NULL` or `crash_type_size == 0`, this is a no-op and
+// returns false. Async-signal-safe (does not allocate).
+bool FuzzTestRecordAssertionFailure(const char* crash_type,
+                                    size_t crash_type_size,
+                                    const char* assertion_failure_key,
+                                    size_t assertion_failure_key_size);
+
+// Writes a snapshot of the currently recorded crash metadata into `*out`.
+// If `out == NULL`, this is a no-op. Async-signal-safe (does not allocate).
+void FuzzTestGetCrashMetadata(FuzzTestCrashMetadata* out);
+
+// Resets the process-wide crash state (pending assertion failure keys across
+// all threads and recorded crash metadata). If another thread is currently
+// recording crash metadata, the recorded metadata is preserved so crash type
+// and signature stay consistent.
+//
+// Callers must not invoke `FuzzTestResetCrashState()` concurrently with
+// threads that are still reading byte slices previously returned by
+// `FuzzTestGetCrashMetadata()`.
+//
+// Async-signal-safe (does not allocate).
+void FuzzTestResetCrashState(void);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -374,6 +374,7 @@ fuzztest_cc_library(
     fuzztest::corpus_database
     fuzztest::coverage
     fuzztest::crash_reporting
+    fuzztest::crash_reporting_internal
     fuzztest::fixture_driver
     fuzztest::flag_name
     fuzztest::io

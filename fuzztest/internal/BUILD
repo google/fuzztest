@@ -448,6 +448,7 @@ cc_library(
         "@com_google_fuzztest//common:crashing_input_filename",
         "@com_google_fuzztest//common:logging",
         "@com_google_fuzztest//framework_shared:crash_reporting",
+        "@com_google_fuzztest//framework_shared/internal:crash_reporting_internal",
         "@com_google_fuzztest//fuzztest/internal/domains:core_domains_impl",
     ],
 )
