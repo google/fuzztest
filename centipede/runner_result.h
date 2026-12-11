@@ -27,7 +27,6 @@
 #include "./centipede/mutation_data.h"
 #include "./centipede/shared_memory_blob_sequence.h"
 #include "./common/defs.h"
-#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 
@@ -72,20 +71,20 @@ class ExecutionResult {
   FeatureVec& mutable_features() { return features_; }
   const Stats& stats() const { return stats_; }
   Stats& stats() { return stats_; }
-  const ExecutionMetadata& metadata() const { return metadata_; }
-  ExecutionMetadata& metadata() { return metadata_; }
+  const ByteArray& metadata() const { return metadata_; }
+  ByteArray& metadata() { return metadata_; }
 
   // Clears the data, but doesn't deallocate the heap storage.
   void clear() {
     features_.clear();
-    metadata_ = {};
+    metadata_.clear();
     stats_ = {};
   }
 
  private:
   FeatureVec features_;  // Features produced by the target on one input.
 
-  ExecutionMetadata metadata_;  // Metadata from executing one input.
+  ByteArray metadata_;  // Opaque serialized metadata from executing one input.
 
   Stats stats_;  // Stats from executing one input.
 };
@@ -129,11 +128,6 @@ class BatchResult {
   // Writes unit execution stats.
   static bool WriteStats(const ExecutionResult::Stats& stats,
                          BlobSequence& blobseq);
-  // Writes the execution `metadata` to `blobseq`.
-  // Returns true iff successful.
-  static bool WriteMetadata(const ExecutionMetadata& metadata,
-                            BlobSequence& blobseq);
-
   // Writes the execution `metadata` to `blobseq` as raw bytes.
   // Returns true iff successful.
   static bool WriteMetadata(ByteSpan bytes, BlobSequence& blobseq);

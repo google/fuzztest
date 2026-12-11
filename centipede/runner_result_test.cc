@@ -67,7 +67,7 @@ TEST(ExecutionResult, WriteThenRead) {
   EXPECT_TRUE(BatchResult::WriteStats(stats2, blobseq));
   EXPECT_TRUE(BatchResult::WriteOneFeatureVec(v2.data(), v2.size(), blobseq));
   // Write CMP traces.
-  EXPECT_TRUE(BatchResult::WriteMetadata(metadata, blobseq));
+  EXPECT_TRUE(BatchResult::WriteMetadata(metadata.raw_bytes, blobseq));
   // Done.
   EXPECT_TRUE(BatchResult::WriteInputEnd(blobseq));
 
@@ -80,11 +80,12 @@ TEST(ExecutionResult, WriteThenRead) {
   EXPECT_EQ(batch_result.results()[0].stats(), stats1);
   EXPECT_EQ(batch_result.results()[1].features(), v2);
   EXPECT_EQ(batch_result.results()[1].stats(), stats2);
-  EXPECT_THAT(batch_result.results()[1].metadata().cmp_data,
-              ElementsAre(3,        // size
-                          1, 2, 3,  // cmp0
-                          4, 5, 6   // cmp1
-                          ));
+  EXPECT_THAT(
+      ExecutionMetadata::GetCmpData(batch_result.results()[1].metadata()),
+      ElementsAre(3,        // size
+                  1, 2, 3,  // cmp0
+                  4, 5, 6   // cmp1
+                  ));
 
   // If there are fewer ExecutionResult-s than expected everything should work.
   blobseq.Reset();
@@ -138,7 +139,7 @@ TEST(ExecutionResult, WriteIntoFileThenRead) {
   ASSERT_TRUE(BatchResult::WriteStats(stats2, blobseq2));
   ASSERT_TRUE(BatchResult::WriteOneFeatureVec(v2.data(), v2.size(), blobseq2));
   // Write CMP traces.
-  EXPECT_TRUE(BatchResult::WriteMetadata(metadata, blobseq2));
+  EXPECT_TRUE(BatchResult::WriteMetadata(metadata.raw_bytes, blobseq2));
   // Done.
   ASSERT_TRUE(BatchResult::WriteInputEnd(blobseq2));
 
@@ -160,11 +161,12 @@ TEST(ExecutionResult, WriteIntoFileThenRead) {
   EXPECT_EQ(batch_result.results()[1].features(), v2);
   EXPECT_EQ(batch_result.results()[0].stats(), stats1);
   EXPECT_EQ(batch_result.results()[1].stats(), stats2);
-  EXPECT_THAT(batch_result.results()[1].metadata().cmp_data,
-              ElementsAre(3,        // size
-                          1, 2, 3,  // cmp0
-                          4, 5, 6   // cmp1
-                          ));
+  EXPECT_THAT(
+      ExecutionMetadata::GetCmpData(batch_result.results()[1].metadata()),
+      ElementsAre(3,        // size
+                  1, 2, 3,  // cmp0
+                  4, 5, 6   // cmp1
+                  ));
 }
 
 TEST(ExecutionResult, IdentifiesIgnoredFailure) {
@@ -264,10 +266,41 @@ TEST(ExecutionResult, KeepArbitraryBytesFromMetadata) {
   EXPECT_TRUE(batch_result.Read(blobseq));
 
   ASSERT_EQ(batch_result.num_outputs_read(), 1);
-  EXPECT_EQ(batch_result.results()[0].metadata().cmp_data, bytes);
-  // `ForEachEntry()` should fail but not crash.
-  EXPECT_FALSE(batch_result.results()[0].metadata().ForEachCmpEntry(
-      [](ByteSpan, ByteSpan) {}));
+  EXPECT_EQ(batch_result.results()[0].metadata(), bytes);
+  // `ForEachCmpEntry()` should fail on arbitrary bytes without crashing.
+  EXPECT_FALSE(ExecutionMetadata::ForEachCmpEntry(
+      batch_result.results()[0].metadata(), [](ByteSpan, ByteSpan) {}));
+}
+
+TEST(ExecutionResult, RoundTripsExecutionMetadataWithCustomData) {
+  auto buffer = std::make_unique<uint8_t[]>(1000);
+  BlobSequence blobseq(buffer.get(), 1000);
+
+  ExecutionMetadata metadata;
+  metadata.SetCmpData({2, 1, 2, 3, 4});
+  metadata.SetCustomData({'p', 0, 'q'});
+  const ByteArray raw_bytes = {5, 6};
+
+  EXPECT_TRUE(BatchResult::WriteInputBegin(blobseq));
+  EXPECT_TRUE(BatchResult::WriteMetadata(metadata.raw_bytes, blobseq));
+  EXPECT_TRUE(BatchResult::WriteInputEnd(blobseq));
+  EXPECT_TRUE(BatchResult::WriteInputBegin(blobseq));
+  EXPECT_TRUE(BatchResult::WriteMetadata(raw_bytes, blobseq));
+  EXPECT_TRUE(BatchResult::WriteInputEnd(blobseq));
+  blobseq.Reset();
+
+  BatchResult batch_result;
+  batch_result.ClearAndResize(2);
+  EXPECT_TRUE(batch_result.Read(blobseq));
+  ASSERT_EQ(batch_result.num_outputs_read(), 2);
+  EXPECT_EQ(batch_result.results()[0].metadata(), metadata.raw_bytes);
+  EXPECT_THAT(
+      ExecutionMetadata::GetCmpData(batch_result.results()[0].metadata()),
+      ElementsAre(2, 1, 2, 3, 4));
+  EXPECT_THAT(
+      ExecutionMetadata::GetCustomData(batch_result.results()[0].metadata()),
+      ElementsAre('p', 0, 'q'));
+  EXPECT_EQ(batch_result.results()[1].metadata(), raw_bytes);
 }
 
 }  // namespace

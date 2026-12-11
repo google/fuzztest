@@ -1280,6 +1280,7 @@ class FlakyCrashCallbacks : public CentipedeCallbacks {
         crash_on_attempt_(crash_on_attempt) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     ++execute_calls_;
     batch_result.ClearAndResize(inputs.size());
@@ -1374,6 +1375,7 @@ class RecordingCrashCallbacks : public CentipedeCallbacks {
         on_stop_(on_stop) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_sizes_.push_back(inputs.size());
     batch_result.ClearAndResize(inputs.size());
@@ -1458,6 +1460,7 @@ class BatchTimeoutCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     batch_result.exit_code() = EXIT_FAILURE;
@@ -1896,6 +1899,7 @@ class SequenceCrashCallbacks : public CentipedeCallbacks {
         crashes_(std::move(crashes)) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     if (next_index_ < crashes_.size()) {

@@ -44,7 +44,6 @@
 #include "./centipede/runner_result.h"
 #include "./centipede/shared_memory_blob_sequence.h"
 #include "./common/defs.h"
-#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 
@@ -503,7 +502,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void WorkerDoMutate(
   for (size_t i = 0; i < num_inputs; ++i) {
     // If inputs_blobseq have overflown in the engine, we still want to
     // handle the first few inputs.
-    ExecutionMetadata metadata;
+    ByteSpan metadata;
     if (!IsExecutionMetadata(inputs_blobseq->Read(), metadata)) {
       break;
     }
@@ -511,8 +510,7 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void WorkerDoMutate(
     if (!IsDataInput(blob)) break;
     emitted_inputs.clear();
     auto input_content = FuzzTestBytesView{blob.data, blob.size};
-    auto input_metadata =
-        FuzzTestBytesView{metadata.cmp_data.data(), metadata.cmp_data.size()};
+    auto input_metadata = FuzzTestBytesView{metadata.data(), metadata.size()};
     adapter.DeserializeInputContent(adapter.ctx, &input_content, &input_sink);
     WORKER_CHECK_FOR_ERROR();
     WorkerCheck(emitted_inputs.size() == 1,
@@ -669,7 +667,13 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void WorkerDoExecute(
     // TODO(xinhaoyuan): Consider improving it. E.g. let user override stats.
     ExecutionResult::Stats stats = {};
     (void)timer.UsecSinceLast();
-    auto blob = inputs_blobseq->Read();
+    const auto first_blob = inputs_blobseq->Read();
+    if (!first_blob.IsValid()) return;  // no more blobs to read.
+    ByteSpan inbound_metadata;
+    const bool has_inbound_metadata =
+        IsExecutionMetadata(first_blob, inbound_metadata);
+    const auto blob =
+        has_inbound_metadata ? inputs_blobseq->Read() : first_blob;
     if (!blob.IsValid()) return;  // no more blobs to read.
     WorkerCheck(IsDataInput(blob), "Must read data input");
 
@@ -685,6 +689,12 @@ ABSL_ATTRIBUTE_NO_SANITIZE_CFI void WorkerDoExecute(
     WorkerCheck(emitted_inputs.size() == 1,
                 "Deserialize must emit exactly one input");
     auto input = emitted_inputs[0];
+    if (has_inbound_metadata && adapter.UpdateInputMetadata != nullptr) {
+      const auto metadata_view =
+          FuzzTestBytesView{inbound_metadata.data(), inbound_metadata.size()};
+      adapter.UpdateInputMetadata(adapter.ctx, &metadata_view, input);
+      WORKER_CHECK_FOR_ERROR();
+    }
 
     features.clear();
     FuzzTestFeedbackSink feedback_sink = {

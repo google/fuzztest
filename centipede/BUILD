@@ -407,7 +407,6 @@ cc_library(
         ":feature",
         ":mutation_data",
         "@com_google_fuzztest//common:defs",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
         ":shared_memory_blob_sequence",
     ],
 )
@@ -423,7 +422,6 @@ cc_library(
         ":mutation_data",
         "@abseil-cpp//absl/types:span",
         "@com_google_fuzztest//common:defs",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
         ":shared_memory_blob_sequence",
     ],
 )
@@ -436,7 +434,6 @@ cc_library(
         # This target must have a minimal set of dependencies since it is
         # used in centipede_runner.
         "@com_google_fuzztest//common:defs",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
     ],
 )
 
@@ -544,7 +541,6 @@ cc_library(
         "@com_google_fuzztest//common:logging",
         "@com_google_fuzztest//common:remote_file",
         "@com_google_fuzztest//common:status_macros",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
     ],
 )
 
@@ -1064,7 +1060,6 @@ cc_library(
         "@abseil-cpp//absl/base:no_destructor",
         "@abseil-cpp//absl/base:nullability",
         "@com_google_fuzztest//common:defs",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
     ],
 )
 
@@ -1328,7 +1323,6 @@ cc_test(
         "@com_google_fuzztest//common:defs",
         "@com_google_fuzztest//common:hash",
         "@com_google_fuzztest//common:temp_dir",
-        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
         "@googletest//:gtest_main",
     ],
 )
@@ -1572,6 +1566,17 @@ cc_test(
     deps = [
         ":shared_memory_blob_sequence",
         "@com_google_fuzztest//common:windows_includes",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "runner_request_test",
+    srcs = ["runner_request_test.cc"],
+    deps = [
+        ":runner_request",
+        ":shared_memory_blob_sequence",
+        "@com_google_fuzztest//common:defs",
         "@googletest//:gtest_main",
     ],
 )
@@ -1951,6 +1956,7 @@ cc_test(
         "@com_google_fuzztest//centipede/testing:async_failing_target",
         "@com_google_fuzztest//centipede/testing:expensive_startup_fuzz_target",
         "@com_google_fuzztest//centipede/testing:fuzz_target_with_config",
+        "@com_google_fuzztest//centipede/testing:fuzz_target_with_custom_metadata",
         "@com_google_fuzztest//centipede/testing:fuzz_target_with_custom_mutator",
         "@com_google_fuzztest//centipede/testing:hanging_fuzz_target",
         "@com_google_fuzztest//centipede/testing:seeded_fuzz_target",
@@ -1979,6 +1985,7 @@ cc_test(
         "@com_google_fuzztest//common:hash",
         "@com_google_fuzztest//common:logging",
         "@com_google_fuzztest//common:test_util",
+        "@com_google_fuzztest//framework_shared/internal:execution_metadata",
         "@googletest//:gtest_main",
     ],
 )

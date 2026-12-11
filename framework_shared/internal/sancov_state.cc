@@ -430,7 +430,7 @@ __attribute__((noinline)) void AppendCmpEntries(CmpTrace& cmp_trace,
 
 void PostProcessSancov(bool reject_input) {
   sancov_state->g_features.clear();
-  sancov_state->metadata.cmp_data.clear();
+  sancov_state->metadata.Clear();
 
   if (sancov_state->flags.use_auto_dictionary && !reject_input) {
     sancov_state->ForEachTls([](ThreadLocalSancovState& tls) {

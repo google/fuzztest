@@ -24,7 +24,6 @@
 #include "./centipede/mutation_data.h"
 #include "./centipede/shared_memory_blob_sequence.h"
 #include "./common/defs.h"
-#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 
@@ -70,11 +69,6 @@ bool BatchResult::WriteStats(const ExecutionResult::Stats &stats,
       {kTagStats, sizeof(stats), reinterpret_cast<const uint8_t *>(&stats)});
 }
 
-bool BatchResult::WriteMetadata(const ExecutionMetadata &metadata,
-                                BlobSequence &blobseq) {
-  return WriteMetadata(metadata.cmp_data, blobseq);
-}
-
 bool BatchResult::WriteMetadata(ByteSpan bytes, BlobSequence &blobseq) {
   return blobseq.Write({kTagMetadata, bytes.size(), bytes.data()});
 }
@@ -109,8 +103,8 @@ bool BatchResult::Read(BlobSequence &blobseq) {
     }
     if (blob.tag == kTagMetadata) {
       if (current_execution_result == nullptr) return false;
-      current_execution_result->metadata().cmp_data.assign(
-          blob.data, blob.data + blob.size);
+      current_execution_result->metadata().assign(blob.data,
+                                                  blob.data + blob.size);
       continue;
     }
     if (blob.tag == kTagStats) {

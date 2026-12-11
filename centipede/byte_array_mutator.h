@@ -64,10 +64,13 @@ class CmpDictionary {
 
   CmpDictionary() = default;
 
-  // Sets the dictionary from execution `metadata`.
+  // Sets the dictionary from serialized execution `metadata`.
   //
   // Returns false on bad metadata, true otherwise.
-  bool SetFromMetadata(const ExecutionMetadata &metadata);
+  bool SetFromMetadata(ByteSpan metadata);
+  bool SetFromMetadata(const ExecutionMetadata& metadata) {
+    return SetFromMetadata(metadata.raw_bytes);
+  }
 
   // Clears `suggestions` on entry.
   // For every observed `A CMP B` such that `A` is a prefix of `bytes`,
@@ -104,6 +107,9 @@ class ByteArrayMutator {
 
   // Populates the internal CmpDictionary using execution `metadata`.
   // Returns false on failure, true otherwise.
+  bool SetMetadata(ByteSpan metadata) {
+    return cmp_dictionary_.SetFromMetadata(metadata);
+  }
   bool SetMetadata(const ExecutionMetadata &metadata) {
     return cmp_dictionary_.SetFromMetadata(metadata);
   }

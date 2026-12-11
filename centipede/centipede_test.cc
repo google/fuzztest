@@ -51,6 +51,7 @@
 #include "./common/hash.h"
 #include "./common/logging.h"
 #include "./common/test_util.h"
+#include "./framework_shared/internal/execution_metadata.h"
 
 namespace fuzztest::internal {
 namespace {
@@ -87,6 +88,7 @@ class CentipedeMock : public CentipedeCallbacks {
   // Sets `batch_result.results()` based on the values of `inputs`:
   // Collects various stats about the inputs, to be checked in tests.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.results().clear();
     // For every input, we create a 256-element array `counters`, where
@@ -368,6 +370,7 @@ class MutateCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_) {}
   // Will not be called.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     FUZZTEST_LOG(FATAL);
     return false;
@@ -520,6 +523,7 @@ class MergeMock : public CentipedeCallbacks {
   // All inputs are 1-byte long.
   // For an input {X}, the feature output is {X}.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.results().resize(inputs.size());
     for (size_t i = 0, n = inputs.size(); i < n; ++i) {
@@ -612,6 +616,7 @@ class FunctionFilterMock : public CentipedeCallbacks {
 
   // Executes the target in the normal way.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     return ExecuteCentipedeSancovBinaryWithShmem(env_.binary, inputs,
                                                  batch_result) == EXIT_SUCCESS;
@@ -724,6 +729,7 @@ class ExtraBinariesMock : public CentipedeCallbacks {
   // Doesn't execute anything.
   // On certain combinations of {binary,input} returns false.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     bool res = true;
     for (const auto& input : inputs) {
@@ -847,6 +853,7 @@ class UndetectedCrashingInputMock : public CentipedeCallbacks {
   // Crash when 0th char of input to binary b1 equals `crashing_input_idx_`, but
   // only on 1st exec.
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     bool res = true;
@@ -979,6 +986,7 @@ class FlakyCrashingInputMock : public CentipedeCallbacks {
         fail_on_triage_attempt_(fail_on_triage_attempt) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     if (first_pass_) {
@@ -1146,6 +1154,7 @@ class CrashWithStopRequestMock : public CentipedeCallbacks {
         crashing_batch_num_(crashing_batch_num) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     ++num_executed_batches_;
@@ -1243,6 +1252,7 @@ class SeedBatchingMock : public CentipedeCallbacks {
         stop_after_num_batches_(stop_after_num_batches) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_sizes_.push_back(inputs.size());
     batch_result.results().clear();
@@ -1339,12 +1349,78 @@ TEST_F(CentipedeWithTemporaryLocalDir, CleansUpMetadataAfterStartup) {
   ASSERT_TRUE(callbacks.Execute(env.binary, AsByteSpans(inputs), batch_result));
   ASSERT_EQ(batch_result.results().size(), 1);
   bool found_startup_cmp_entry = false;
-  batch_result.results()[0].metadata().ForEachCmpEntry(
-      [&](ByteSpan a, ByteSpan b) {
+  ASSERT_TRUE(ExecutionMetadata::ForEachCmpEntry(
+      batch_result.results()[0].metadata(), [&](ByteSpan a, ByteSpan b) {
         if (a == ByteArray{'F', 'u', 'z', 'z'}) found_startup_cmp_entry = true;
         if (b == ByteArray{'F', 'u', 'z', 'z'}) found_startup_cmp_entry = true;
-      });
+      }));
   EXPECT_FALSE(found_startup_cmp_entry);
+}
+
+TEST_F(CentipedeWithTemporaryLocalDir,
+       ExecutesOutOfProcessWithMixedInboundMetadata) {
+  Environment env;
+  env.binary = GetDataDependencyFilepath(
+      "centipede/testing/fuzz_target_with_custom_metadata");
+  CentipedeDefaultCallbacks callbacks(env, stop_condition);
+
+  auto to_bytes = [](std::string_view sv) {
+    return ByteArray(sv.begin(), sv.end());
+  };
+  auto to_string = [](ByteSpan span) {
+    return std::string(reinterpret_cast<const char*>(span.data()), span.size());
+  };
+
+  const std::vector<ByteArray> inputs = {
+      to_bytes("in0"),
+      to_bytes("in1"),
+      to_bytes("in2"),
+      to_bytes("in3"),
+  };
+  ExecutionMetadata meta1;
+  meta1.SetCustomData(to_bytes("meta1"));
+  ExecutionMetadata meta3;
+  ASSERT_TRUE(meta3.AppendCmpEntry({0xaa}, {0xbb}));
+  meta3.SetCustomData(to_bytes("meta3"));
+
+  // Mixed empty and non-empty inbound metadata across shared memory:
+  // empty -> non-empty -> empty (verifies no cross-input leak) -> cmp+custom.
+  const std::vector<ByteSpan> inbound_metadata = {
+      {},
+      meta1.raw_bytes,
+      {},
+      meta3.raw_bytes,
+  };
+
+  BatchResult batch_result;
+  ASSERT_TRUE(callbacks.Execute(env.binary, AsByteSpans(inputs),
+                                inbound_metadata, batch_result));
+  ASSERT_EQ(batch_result.num_outputs_read(), 4);
+  ASSERT_EQ(batch_result.results().size(), 4);
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                batch_result.results()[0].metadata())),
+            "none:in0");
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                batch_result.results()[1].metadata())),
+            "echo:meta1:in1");
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                batch_result.results()[2].metadata())),
+            "none:in2");
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                batch_result.results()[3].metadata())),
+            "echo:meta3:in3");
+
+  // Also verify the 3-argument Execute overload sends no inbound metadata.
+  BatchResult no_metadata_result;
+  ASSERT_TRUE(
+      callbacks.Execute(env.binary, AsByteSpans(inputs), no_metadata_result));
+  ASSERT_EQ(no_metadata_result.num_outputs_read(), 4);
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                no_metadata_result.results()[0].metadata())),
+            "none:in0");
+  EXPECT_EQ(to_string(ExecutionMetadata::GetCustomData(
+                no_metadata_result.results()[1].metadata())),
+            "none:in1");
 }
 
 class FakeCentipedeCallbacksForThreadChecking : public CentipedeCallbacks {
@@ -1355,6 +1431,7 @@ class FakeCentipedeCallbacksForThreadChecking : public CentipedeCallbacks {
         execute_thread_id_(execute_thread_id) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.ClearAndResize(inputs.size());
     batch_result.num_outputs_read() = inputs.size();
@@ -1425,6 +1502,7 @@ class FakeTailRerunCallbacks : public CentipedeCallbacks {
         zero_outputs_first_call_(zero_outputs_first_call) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     if (binary != env_.binary) {
       batch_result.ClearAndResize(inputs.size());
@@ -1873,6 +1951,7 @@ class SetupFailureCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     ++execute_count_;
     batch_result.ClearAndResize(inputs.size());
@@ -1913,6 +1992,7 @@ class SkippedTestCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     ++execute_count_;
     batch_result.ClearAndResize(inputs.size());
@@ -1954,6 +2034,7 @@ class IgnoredFailureCallbacks : public CentipedeCallbacks {
       : CentipedeCallbacks(env, internal_stop_condition_) {}
 
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     ++execute_count_;
     batch_result.ClearAndResize(inputs.size());
@@ -1999,6 +2080,7 @@ class CentipedeMockForInputReduction : public CentipedeCallbacks {
   // Doesn't execute anything
   // Sets `batch_result.results()` based on the first 4 bits of `inputs`:
   bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
                BatchResult& batch_result) override {
     batch_result.results().clear();
     for (auto& input : inputs) {
