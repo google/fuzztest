@@ -172,11 +172,6 @@ bool IsSilenceTargetEnabled() { return false; }
 
 #endif  // defined(__linux) || defined(__APPLE__)
 
-void Abort(const char* file, int line, const std::string& message) {
-  fprintf(GetStderr(), "%s:%d: %s\n", file, line, message.c_str());
-  std::abort();
-}
-
 const std::string* volatile test_abort_message = nullptr;
 void AbortInTest(const std::string& message) {
   // When we are within a test, we set the message here and call abort().
