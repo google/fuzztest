@@ -63,6 +63,7 @@
 #include "absl/base/attributes.h"
 #include "absl/base/const_init.h"  // NOLINT
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/strings/ascii.h"
@@ -144,10 +145,12 @@ void SaveReproducer(const WorkDir& wd, std::string_view log_prefix,
 
 }  // namespace
 
-Centipede::Centipede(const Environment& env, CentipedeCallbacks& user_callbacks,
-                     const BinaryInfo& binary_info,
-                     CoverageLogger& coverage_logger, std::atomic<Stats>& stats,
-                     StopCondition& stop_condition)
+Centipede::Centipede(
+    const Environment& env, CentipedeCallbacks& user_callbacks,
+    const BinaryInfo& binary_info, CoverageLogger& coverage_logger,
+    std::atomic<Stats>& stats, StopCondition& stop_condition,
+    const absl::flat_hash_map<std::string, ByteArray>* absl_nullable
+        initial_input_metadata)
     : env_(env),
       stop_condition_(stop_condition),
       user_callbacks_(user_callbacks),
@@ -179,6 +182,7 @@ Centipede::Centipede(const Environment& env, CentipedeCallbacks& user_callbacks,
         cmd_options.stderr_file_prefix = cmd_options.stdout_file_prefix;
         return Command{env_.input_filter, std::move(cmd_options)};
       }()},
+      initial_input_metadata_(initial_input_metadata),
       rusage_profiler_(
           /*scope=*/RUsageScope::ThisProcess(),
           /*metrics=*/env.DumpRUsageTelemetryInThisShard()
@@ -417,10 +421,11 @@ bool Centipede::InputPassesFilter(ByteSpan input) {
   return result;
 }
 
-bool Centipede::ExecuteAndReportCrash(std::string_view binary,
-                                      absl::Span<const ByteSpan> input_vec,
-                                      BatchResult& batch_result) {
-  bool success = user_callbacks_.Execute(binary, input_vec, batch_result);
+bool Centipede::ExecuteAndReportCrash(
+    std::string_view binary, absl::Span<const ByteSpan> input_vec,
+    BatchResult& batch_result, absl::Span<const ByteSpan> input_metadata) {
+  bool success =
+      user_callbacks_.Execute(binary, input_vec, input_metadata, batch_result);
   if (success) return true;
   if (batch_result.IsIgnoredFailure()) {
     FUZZTEST_LOG(INFO) << "Skip reporting "
@@ -439,7 +444,7 @@ bool Centipede::ExecuteAndReportCrash(std::string_view binary,
            "possibly related crashes.";
     return true;
   }
-  ReportCrash(binary, input_vec, batch_result);
+  ReportCrash(binary, input_vec, batch_result, input_metadata);
   return false;
 }
 
@@ -484,20 +489,30 @@ size_t Centipede::AddPcPairFeatures(FeatureVec &fv) {
   return num_added_pairs;
 }
 
-bool Centipede::RunBatch(
-    absl::Span<const MutantRef> mutants,
-    BlobFileWriter* absl_nullable corpus_file,
-    BlobFileWriter* absl_nullable features_file,
-    BlobFileWriter* absl_nullable unconditional_features_file,
-    size_t* absl_nullable num_processed) {
+bool Centipede::RunBatch(absl::Span<const MutantRef> mutants,
+                         const BatchOutputFiles& outputs,
+                         size_t* absl_nullable num_processed,
+                         absl::Span<const ByteSpan> input_metadata) {
+  FUZZTEST_CHECK(input_metadata.empty() ||
+                 input_metadata.size() == mutants.size());
   BatchResult batch_result;
   std::vector<ByteSpan> inputs;
   inputs.reserve(mutants.size());
   for (auto mutant : mutants) {
     inputs.push_back(mutant.data);
   }
-  bool success = ExecuteAndReportCrash(env_.binary, inputs, batch_result);
+  bool success =
+      ExecuteAndReportCrash(env_.binary, inputs, batch_result, input_metadata);
   FUZZTEST_CHECK_EQ(mutants.size(), batch_result.results().size());
+  if (outputs.unconditional_metadata != nullptr) {
+    for (size_t i = 0; i < batch_result.num_outputs_read(); ++i) {
+      const ByteArray& metadata = batch_result.results()[i].metadata();
+      if (!metadata.empty()) {
+        FUZZTEST_CHECK_OK(outputs.unconditional_metadata->Write(
+            PackInputMetadataAndHash(inputs[i], metadata)));
+      }
+    }
+  }
   size_t processed = 0;
   if (!mutants.empty()) {
     // On failure (including ignored failures, where ExecuteAndReportCrash
@@ -524,11 +539,14 @@ bool Centipede::RunBatch(
 
   const auto processed_inputs =
       absl::MakeConstSpan(inputs).subspan(0, processed);
+  const auto processed_metadata = input_metadata.empty()
+                                      ? absl::Span<const ByteSpan>{}
+                                      : input_metadata.subspan(0, processed);
   for (const auto& extra_binary : env_.extra_binaries) {
     if (stop_condition_.ShouldStop()) break;
     BatchResult extra_batch_result;
     success = ExecuteAndReportCrash(extra_binary, processed_inputs,
-                                    extra_batch_result) &&
+                                    extra_batch_result, processed_metadata) &&
               success;
   }
   if (stop_condition_.StopRequested()) return false;
@@ -548,10 +566,10 @@ bool Centipede::RunBatch(
     if (env_.use_pcpair_features && AddPcPairFeatures(fv) != 0)
       input_gained_new_coverage = true;
     bool canonicalized = false;
-    if (unconditional_features_file != nullptr) {
+    if (outputs.unconditional_features != nullptr) {
       fs_.CanonicalizeFeatures(fv);
       canonicalized = true;
-      FUZZTEST_CHECK_OK(unconditional_features_file->Write(
+      FUZZTEST_CHECK_OK(outputs.unconditional_features->Write(
           PackFeaturesAndHash(inputs[i], fv)));
     }
 
@@ -577,8 +595,16 @@ bool Centipede::RunBatch(
       batch_gained_new_coverage = true;
       FUZZTEST_CHECK_GT(fv.size(), 0UL);
       if (function_filter_passed) {
-        corpus_.Add(inputs[i], fv, result.metadata(), result.stats(), fs_,
-                    coverage_frontier_);
+        if (!result.metadata().empty() || i >= input_metadata.size() ||
+            input_metadata[i].empty()) {
+          corpus_.Add(inputs[i], fv, result.metadata(), result.stats(), fs_,
+                      coverage_frontier_);
+        } else {
+          corpus_.Add(
+              inputs[i], fv,
+              ByteArray(input_metadata[i].begin(), input_metadata[i].end()),
+              result.stats(), fs_, coverage_frontier_);
+        }
       }
       write_to_files = true;
     } else if (may_reduce &&
@@ -587,12 +613,16 @@ bool Centipede::RunBatch(
       write_to_files = true;
     }
     if (write_to_files) {
-      if (corpus_file != nullptr) {
-        FUZZTEST_CHECK_OK(corpus_file->Write(inputs[i]));
+      if (outputs.corpus != nullptr) {
+        FUZZTEST_CHECK_OK(outputs.corpus->Write(inputs[i]));
       }
-      if (features_file != nullptr) {
+      if (outputs.features != nullptr) {
         FUZZTEST_CHECK_OK(
-            features_file->Write(PackFeaturesAndHash(inputs[i], fv)));
+            outputs.features->Write(PackFeaturesAndHash(inputs[i], fv)));
+      }
+      if (outputs.metadata != nullptr && !result.metadata().empty()) {
+        FUZZTEST_CHECK_OK(outputs.metadata->Write(
+            PackInputMetadataAndHash(inputs[i], result.metadata())));
       }
       if (!env_.corpus_dir.empty() && !env_.corpus_dir[0].empty()) {
         WriteToLocalHashedFileInDir(env_.corpus_dir[0], inputs[i]);
@@ -614,18 +644,33 @@ bool Centipede::RunBatch(
 }
 
 // TODO(kcc): [impl] don't reread the same corpus twice.
-void Centipede::LoadShard(const Environment &load_env, size_t shard_index,
-                          bool rerun) {
+void Centipede::LoadShard(const Environment& load_env, size_t shard_index,
+                          bool rerun, bool load_metadata) {
   FUZZTEST_VLOG(1) << "Loading shard " << shard_index
                    << (rerun ? " with rerunning" : " without rerunning");
+  const WorkDir wd{load_env};
+  const std::string corpus_path = wd.CorpusFilePaths().Shard(shard_index);
+  const std::string features_path = wd.FeaturesFilePaths().Shard(shard_index);
+  const std::string metadata_path =
+      wd.InputMetadataFilePaths().Shard(shard_index);
+  absl::flat_hash_map<std::string, ByteArray> loaded_metadata;
+
   size_t num_added_inputs = 0;
   size_t num_skipped_inputs = 0;
   std::vector<ByteArray> inputs_to_rerun;
+  std::vector<ByteArray> inputs_to_rerun_metadata;
   auto input_features_callback = [&](ByteArray input,
                                      FeatureVec input_features) {
     if (stop_condition_.ShouldStop()) return;
     if (input_features.empty()) {
       if (rerun) {
+        if (!loaded_metadata.empty()) {
+          if (auto it = loaded_metadata.find(Hash(input));
+              it != loaded_metadata.end() && !it->second.empty()) {
+            inputs_to_rerun_metadata.resize(inputs_to_rerun.size());
+            inputs_to_rerun_metadata.push_back(it->second);
+          }
+        }
         inputs_to_rerun.emplace_back(std::move(input));
       }
     } else {
@@ -636,9 +681,25 @@ void Centipede::LoadShard(const Environment &load_env, size_t shard_index,
         FUZZTEST_VLOG(10) << "Adding input " << Hash(input)
                           << "; new features: " << num_new_features;
         fs_.MergeFeatures(input_features);
-        // TODO(xinhaoyuan): metadata and stats are currently not saved to disk
-        // and not reloaded.
-        corpus_.Add(input, input_features, {}, {}, fs_, coverage_frontier_);
+        ByteArray metadata;
+        if (load_metadata &&
+            (!loaded_metadata.empty() || (initial_input_metadata_ != nullptr &&
+                                          !initial_input_metadata_->empty()))) {
+          const std::string hash = Hash(input);
+          if (auto it = loaded_metadata.find(hash);
+              it != loaded_metadata.end()) {
+            metadata = it->second;
+          } else if (initial_input_metadata_ != nullptr) {
+            if (auto init_it = initial_input_metadata_->find(hash);
+                init_it != initial_input_metadata_->end()) {
+              metadata = init_it->second;
+            }
+          }
+        }
+        // TODO(xinhaoyuan): stats are currently not saved to disk and not
+        // reloaded.
+        corpus_.Add(input, input_features, metadata, {}, fs_,
+                    coverage_frontier_);
         ++num_added_inputs;
       } else {
         FUZZTEST_VLOG(10) << "Skipping input: " << Hash(input);
@@ -647,17 +708,29 @@ void Centipede::LoadShard(const Environment &load_env, size_t shard_index,
     }
   };
 
+  auto read_shard = [&] {
+    // Metadata loading for cross-shard reads is best-effort: another shard may
+    // append corpus, features, and metadata concurrently between reads, in
+    // which case newly appended inputs are loaded with empty metadata.
+    if (load_metadata && RemotePathExists(corpus_path) &&
+        (RemotePathExists(features_path) || rerun)) {
+      loaded_metadata = ReadInputMetadata({metadata_path});
+    }
+    ReadShard(corpus_path, features_path, input_features_callback);
+    if (!inputs_to_rerun_metadata.empty()) {
+      inputs_to_rerun_metadata.resize(inputs_to_rerun.size());
+    }
+    loaded_metadata = {};
+  };
+
   // See serialize_shard_loads on why we may want to serialize shard loads.
   // TODO(kcc): remove serialize_shard_loads when LoadShards() uses less RAM.
-  const WorkDir wd{load_env};
-  const std::string corpus_path = wd.CorpusFilePaths().Shard(shard_index);
-  const std::string features_path = wd.FeaturesFilePaths().Shard(shard_index);
   if (env_.serialize_shard_loads) {
     ABSL_CONST_INIT static absl::Mutex load_shard_mu{absl::kConstInit};
     absl::MutexLock lock(load_shard_mu);
-    ReadShard(corpus_path, features_path, input_features_callback);
+    read_shard();
   } else {
-    ReadShard(corpus_path, features_path, input_features_callback);
+    read_shard();
   }
 
   FUZZTEST_VLOG(1) << "Loaded shard " << shard_index << ": added "
@@ -665,11 +738,14 @@ void Centipede::LoadShard(const Environment &load_env, size_t shard_index,
                    << " inputs";
 
   if (num_added_inputs > 0) UpdateAndMaybeLogStats("load-shard", 1);
-  if (!inputs_to_rerun.empty()) Rerun(inputs_to_rerun);
+  if (!inputs_to_rerun.empty()) {
+    Rerun(inputs_to_rerun, inputs_to_rerun_metadata);
+  }
 }
 
-void Centipede::LoadAllShardsInRandomOrder(const Environment &load_env,
-                                           bool rerun_my_shard) {
+void Centipede::LoadAllShardsInRandomOrder(const Environment& load_env,
+                                           bool rerun_my_shard,
+                                           bool load_metadata) {
   // TODO(ussuri): It seems logical to reset `corpus_` before this, but
   //  that broke `ShardsAndDistillTest` in testing/centipede_test.cc.
   //  Investigate.
@@ -679,17 +755,52 @@ void Centipede::LoadAllShardsInRandomOrder(const Environment &load_env,
   size_t num_shards_loaded = 0;
   for (size_t shard_idx : shard_idxs) {
     const bool rerun = rerun_my_shard && shard_idx == env_.my_shard_index;
-    LoadShard(load_env, shard_idx, rerun);
+    LoadShard(load_env, shard_idx, rerun, load_metadata);
     FUZZTEST_LOG_IF(INFO, (++num_shards_loaded % 100) == 0)
         << VV(num_shards_loaded);
   }
 }
 
-void Centipede::Rerun(std::vector<ByteArray> &to_rerun) {
+void Centipede::Rerun(std::vector<ByteArray>& to_rerun,
+                      absl::Span<const ByteArray> workdir_metadata) {
   if (to_rerun.empty()) return;
+  FUZZTEST_CHECK(workdir_metadata.empty() ||
+                 workdir_metadata.size() == to_rerun.size());
   auto features_file_path = wd_.FeaturesFilePaths().Shard(env_.my_shard_index);
   auto features_file = DefaultBlobFileWriterFactory(env_.riegeli);
   FUZZTEST_CHECK_OK(features_file->Open(features_file_path, "a"));
+  auto metadata_file_path =
+      wd_.InputMetadataFilePaths().Shard(env_.my_shard_index);
+  auto metadata_file = DefaultBlobFileWriterFactory(env_.riegeli);
+  FUZZTEST_CHECK_OK(metadata_file->Open(metadata_file_path, "a"));
+
+  // Binaries using `@@` input wildcards do not support inbound input metadata.
+  const bool has_initial_metadata = !env_.has_input_wildcards &&
+                                    initial_input_metadata_ != nullptr &&
+                                    !initial_input_metadata_->empty();
+  const bool has_inbound_metadata =
+      !env_.has_input_wildcards &&
+      (!workdir_metadata.empty() || has_initial_metadata);
+  std::vector<ByteSpan> all_inbound_metadata;
+  if (has_inbound_metadata) {
+    all_inbound_metadata.resize(to_rerun.size());
+    bool any_non_empty = false;
+    for (size_t idx = 0; idx < to_rerun.size(); ++idx) {
+      if (!workdir_metadata.empty() && !workdir_metadata[idx].empty()) {
+        all_inbound_metadata[idx] = workdir_metadata[idx];
+        any_non_empty = true;
+      } else if (has_initial_metadata) {
+        if (auto it = initial_input_metadata_->find(Hash(to_rerun[idx]));
+            it != initial_input_metadata_->end() && !it->second.empty()) {
+          all_inbound_metadata[idx] = it->second;
+          any_non_empty = true;
+        }
+      }
+    }
+    if (!any_non_empty) {
+      all_inbound_metadata.clear();
+    }
+  }
 
   const int num_attempts = std::max(1, env_.replay_coverage_attempts);
   FUZZTEST_LOG(INFO) << to_rerun.size() << " inputs to rerun across "
@@ -698,14 +809,27 @@ void Centipede::Rerun(std::vector<ByteArray> &to_rerun) {
   // Run in batches of at most env_.batch_size inputs each.
   for (int attempt = 0; attempt < num_attempts; ++attempt) {
     if (stop_condition_.ShouldStop()) break;
-    BlobFileWriter* writer = (attempt == 0) ? features_file.get() : nullptr;
+    BatchOutputFiles output_files;
+    if (attempt == 0) {
+      output_files.unconditional_features = features_file.get();
+      output_files.unconditional_metadata = metadata_file.get();
+    }
     for (size_t i = 0; i < to_rerun.size();) {
       if (stop_condition_.ShouldStop()) break;
       const size_t batch_size = std::min(to_rerun.size() - i, env_.batch_size);
+      absl::Span<const ByteSpan> batch_metadata =
+          all_inbound_metadata.empty()
+              ? absl::Span<const ByteSpan>{}
+              : absl::MakeConstSpan(all_inbound_metadata)
+                    .subspan(i, batch_size);
+      if (!std::any_of(batch_metadata.begin(), batch_metadata.end(),
+                       [](ByteSpan m) { return !m.empty(); })) {
+        batch_metadata = {};
+      }
       size_t processed = batch_size;
       if (RunBatch(InputsToMutantRefs({to_rerun.begin() + i,
                                        to_rerun.begin() + i + batch_size}),
-                   nullptr, nullptr, writer, &processed)) {
+                   output_files, &processed, batch_metadata)) {
         UpdateAndMaybeLogStats("rerun-old", 1);
       }
       FUZZTEST_CHECK_GT(processed, 0UL);
@@ -851,8 +975,20 @@ void Centipede::MergeFromOtherCorpus(std::string_view merge_from_dir,
     auto appender = DefaultBlobFileWriterFactory(env_.riegeli);
     FUZZTEST_CHECK_OK(
         appender->Open(wd_.CorpusFilePaths().Shard(env_.my_shard_index), "a"));
+    std::unique_ptr<BlobFileWriter> metadata_appender;
     for (size_t idx = initial_corpus_size; idx < new_corpus_size; ++idx) {
-      FUZZTEST_CHECK_OK(appender->Write(corpus_.Get(idx)));
+      const ByteArray& input = corpus_.Get(idx);
+      FUZZTEST_CHECK_OK(appender->Write(input));
+      const ByteArray& metadata = corpus_.GetMetadata(idx);
+      if (!metadata.empty()) {
+        if (metadata_appender == nullptr) {
+          metadata_appender = DefaultBlobFileWriterFactory(env_.riegeli);
+          FUZZTEST_CHECK_OK(metadata_appender->Open(
+              wd_.InputMetadataFilePaths().Shard(env_.my_shard_index), "a"));
+        }
+        FUZZTEST_CHECK_OK(metadata_appender->Write(
+            PackInputMetadataAndHash(input, metadata)));
+      }
     }
     FUZZTEST_LOG(INFO) << "Merge: " << (new_corpus_size - initial_corpus_size)
                        << " new inputs added";
@@ -865,7 +1001,8 @@ void Centipede::ReloadAllShardsAndWriteDistilledCorpus() {
   // randomly leaves random winners from such sets of duplicates in the
   // distilled output: so multiple distilling shards will produce different
   // outputs from the same inputs (the property that we want).
-  LoadAllShardsInRandomOrder(env_, /*rerun_my_shard=*/false);
+  LoadAllShardsInRandomOrder(env_, /*rerun_my_shard=*/false,
+                             /*load_metadata=*/false);
 
   // Save the distilled corpus to a file in workdir and possibly to a hashed
   // file in the first corpus dir passed in `--corpus_dir`.
@@ -886,8 +1023,9 @@ void Centipede::ReloadAllShardsAndWriteDistilledCorpus() {
   }
 }
 
-void Centipede::LoadSeedInputs(BlobFileWriter *absl_nonnull corpus_file,
-                               BlobFileWriter *absl_nonnull features_file) {
+void Centipede::LoadSeedInputs(BlobFileWriter* absl_nonnull corpus_file,
+                               BlobFileWriter* absl_nonnull features_file,
+                               BlobFileWriter* absl_nullable metadata_file) {
   std::vector<ByteArray> seed_inputs;
   const size_t num_seeds_available =
       user_callbacks_.GetSeeds(env_.max_seed_inputs, seed_inputs);
@@ -905,14 +1043,17 @@ void Centipede::LoadSeedInputs(BlobFileWriter *absl_nonnull corpus_file,
   }
 
   // Run the seed inputs in batches of at most env_.batch_size inputs each.
+  BatchOutputFiles output_files;
+  output_files.corpus = corpus_file;
+  output_files.features = features_file;
+  output_files.metadata = metadata_file;
   for (size_t i = 0; i < seed_inputs.size(); i += env_.batch_size) {
     if (stop_condition_.ShouldStop()) break;
     const size_t batch_size = std::min(seed_inputs.size() - i, env_.batch_size);
     RunBatch(
         InputsToMutantRefs(std::vector<ByteSpan>(
             seed_inputs.begin() + i, seed_inputs.begin() + i + batch_size)),
-        corpus_file, features_file,
-        /*unconditional_features_file=*/nullptr);
+        output_files);
   }
   FUZZTEST_LOG(INFO) << "Number of input seeds available: "
                      << num_seeds_available
@@ -964,8 +1105,11 @@ void Centipede::FuzzingLoop() {
   auto features_path = wd_.FeaturesFilePaths().Shard(env_.my_shard_index);
   auto features_file = DefaultBlobFileWriterFactory(env_.riegeli);
   FUZZTEST_CHECK_OK(features_file->Open(features_path, "a"));
+  auto metadata_path = wd_.InputMetadataFilePaths().Shard(env_.my_shard_index);
+  auto metadata_file = DefaultBlobFileWriterFactory(env_.riegeli);
+  FUZZTEST_CHECK_OK(metadata_file->Open(metadata_path, "a"));
 
-  LoadSeedInputs(corpus_file.get(), features_file.get());
+  LoadSeedInputs(corpus_file.get(), features_file.get(), metadata_file.get());
 
   UpdateAndMaybeLogStats("init-done", 0);
 
@@ -1022,8 +1166,11 @@ void Centipede::FuzzingLoop() {
             MutantRef{mutant.data, mutate_input_to_corpus_idx[mutant.origin]});
       }
     }
-    bool gained_new_coverage =
-        RunBatch(mutant_refs, corpus_file.get(), features_file.get(), nullptr);
+    BatchOutputFiles output_files;
+    output_files.corpus = corpus_file.get();
+    output_files.features = features_file.get();
+    output_files.metadata = metadata_file.get();
+    bool gained_new_coverage = RunBatch(mutant_refs, output_files);
 
     if (gained_new_coverage) {
       UpdateAndMaybeLogStats("new-feature", 1);
@@ -1067,8 +1214,11 @@ void Centipede::FuzzingLoop() {
 
 void Centipede::ReportCrash(std::string_view binary,
                             absl::Span<const ByteSpan> input_vec,
-                            const BatchResult& batch_result) {
+                            const BatchResult& batch_result,
+                            absl::Span<const ByteSpan> input_metadata) {
   FUZZTEST_CHECK_EQ(input_vec.size(), batch_result.results().size());
+  FUZZTEST_CHECK(input_metadata.empty() ||
+                 input_metadata.size() == input_vec.size());
 
   if (batch_result.IsIgnoredFailure()) return;
 
@@ -1180,12 +1330,18 @@ void Centipede::ReportCrash(std::string_view binary,
   for (auto input_idx : input_idxs_to_try) {
     if (stop_condition_.ShouldStop()) break;
     const auto one_input = input_vec[input_idx];
+    const ByteSpan one_metadata = input_idx < input_metadata.size()
+                                      ? input_metadata[input_idx]
+                                      : ByteSpan{};
     for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
       if (stop_condition_.ShouldStop()) break;
       BatchResult one_input_batch_result;
-      if (!user_callbacks_.Execute(binary, {one_input},
-                                   one_input_batch_result) &&
-          one_input_batch_result.IsInputFailure() &&
+      const absl::Span<const ByteSpan> one_metadata_span =
+          one_metadata.empty() ? absl::Span<const ByteSpan>{}
+                               : absl::MakeConstSpan(&one_metadata, 1);
+      const bool one_success = user_callbacks_.Execute(
+          binary, {one_input}, one_metadata_span, one_input_batch_result);
+      if (!one_success && one_input_batch_result.IsInputFailure() &&
           one_input_batch_result.failure_signature() ==
               batch_result.failure_signature() &&
           !stop_condition_.ShouldStop()) {

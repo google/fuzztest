@@ -47,6 +47,7 @@
 #include "./centipede/centipede.h"
 #include "./centipede/centipede_callbacks.h"
 #include "./centipede/command.h"
+#include "./centipede/corpus_io.h"
 #include "./centipede/coverage.h"
 #include "./centipede/crash_deduplication.h"
 #include "./centipede/crash_summary.h"
@@ -270,10 +271,27 @@ void Fuzz(const Environment& env, const BinaryInfo& binary_info,
         });
   }
 
+  absl::flat_hash_map<std::string, ByteArray> initial_input_metadata;
+  if (!env.read_only_input_metadata_dir.empty()) {
+    if (!RemotePathIsDirectory(env.read_only_input_metadata_dir)) {
+      FUZZTEST_LOG(WARNING)
+          << "--read_only_input_metadata_dir does not exist or is not a "
+             "directory: "
+          << env.read_only_input_metadata_dir;
+    } else {
+      initial_input_metadata =
+          ReadInputMetadataFromDir(env.read_only_input_metadata_dir);
+      FUZZTEST_LOG(INFO) << "Loaded " << initial_input_metadata.size()
+                         << " input metadata entries from "
+                         << env.read_only_input_metadata_dir;
+    }
+  }
+
   auto fuzzing_worker = [&env, &callbacks_factory, &binary_info,
-                         &coverage_logger, &stop_condition](
-                            Environment& my_env, std::atomic<Stats>& stats,
-                            bool create_tmpdir) {
+                         &coverage_logger, &stop_condition,
+                         &initial_input_metadata](Environment& my_env,
+                                                  std::atomic<Stats>& stats,
+                                                  bool create_tmpdir) {
     if (create_tmpdir) CreateLocalDirRemovedAtExit(TemporaryLocalDirPath());
     // Uses TID, call in this thread.
     my_env.seed = GetRandomSeed(env.seed);
@@ -282,8 +300,10 @@ void Fuzz(const Environment& env, const BinaryInfo& binary_info,
 
     ScopedCentipedeCallbacks scoped_callbacks(callbacks_factory, my_env,
                                               stop_condition);
-    Centipede centipede(my_env, *scoped_callbacks.callbacks(), binary_info,
-                        coverage_logger, stats, stop_condition);
+    Centipede centipede(
+        my_env, *scoped_callbacks.callbacks(), binary_info, coverage_logger,
+        stats, stop_condition,
+        initial_input_metadata.empty() ? nullptr : &initial_input_metadata);
     centipede.FuzzingLoop();
   };
 
@@ -835,6 +855,10 @@ int ExportCrash(const Environment& env) {
 int CentipedeMain(const Environment& env,
                   CentipedeCallbacksFactory& callbacks_factory,
                   StopCondition* stop_condition) {
+  FUZZTEST_QCHECK(!env.has_input_wildcards ||
+                  env.read_only_input_metadata_dir.empty())
+      << "--read_only_input_metadata_dir is not supported when --binary "
+         "contains input wildcards ('@@').";
   StopCondition default_stop_condition;
   if (stop_condition == nullptr) {
     stop_condition = &default_stop_condition;

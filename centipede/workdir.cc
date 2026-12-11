@@ -141,6 +141,10 @@ WorkDir::PathShards WorkDir::CorpusFilePaths() const {
   return {workdir_, absl::StrCat(kCorpusShardStem, "."), my_shard_index_};
 }
 
+WorkDir::PathShards WorkDir::InputMetadataFilePaths() const {
+  return {workdir_, "input-metadata.", my_shard_index_};
+}
+
 std::string WorkDir::CoverageDirPath() const {
   return std::filesystem::path(workdir_) /
          absl::StrCat(binary_name_, "-", binary_hash_);
