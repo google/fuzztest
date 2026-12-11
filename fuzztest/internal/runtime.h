@@ -19,7 +19,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <iostream>
@@ -47,7 +46,6 @@
 #include "./fuzztest/internal/coverage.h"
 #include "./fuzztest/internal/domains/domain.h"
 #include "./fuzztest/internal/fixture_driver.h"
-#include "./fuzztest/internal/logging.h"
 #include "./fuzztest/internal/registration.h"
 #include "./fuzztest/internal/seed_seq.h"
 
@@ -110,7 +108,7 @@ struct RuntimeStats {
   size_t max_stack_used;
 };
 
-void InstallSignalHandlers(FILE* report_out);
+void InstallSignalHandlers();
 
 // Returns true if FuzzTest should not install its handler for `signame` (e.g.
 // "SIGSEGV"), as requested by the comma-separated list of signal names in the
@@ -207,7 +205,7 @@ class Runtime {
     stats_ = stats;
     clock_fn_ = clock_fn;
     // In case we have not installed them yet, do so now.
-    InstallSignalHandlers(GetStderr());
+    InstallSignalHandlers();
     InstallUnexpectedExitHandler();
     ResetCrashType();
   }

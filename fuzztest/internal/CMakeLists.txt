@@ -267,7 +267,6 @@ fuzztest_cc_library(
   DEPS
     absl::core_headers
     absl::strings
-    absl::synchronization
     fuzztest::common_logging
 )
 
@@ -415,6 +414,7 @@ fuzztest_cc_test(
     "runtime_test.cc"
   DEPS
     fuzztest::configuration
+    fuzztest::logging
     fuzztest::runtime
     fuzztest::crash_reporting
     fuzztest::test_protobuf_cc_proto
