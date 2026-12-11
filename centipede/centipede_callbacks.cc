@@ -699,7 +699,7 @@ bool CentipedeCallbacks::GetSeedsViaExternalBinary(
 
   std::vector<std::string> seed_input_filenames;
   for (const auto& dir_ent : std::filesystem::directory_iterator(output_dir)) {
-    seed_input_filenames.push_back(dir_ent.path().filename());
+    seed_input_filenames.push_back(dir_ent.path().filename().string());
   }
   std::sort(seed_input_filenames.begin(), seed_input_filenames.end());
   num_avail_seeds = seed_input_filenames.size();
@@ -723,11 +723,11 @@ bool CentipedeCallbacks::GetSeedsViaExternalBinary(
 // See also: `DumpSerializedTargetConfigToFile()`.
 bool CentipedeCallbacks::GetSerializedTargetConfigViaExternalBinary(
     std::string_view binary, std::string& serialized_config) {
-  const auto config_file_path =
-      std::filesystem::path{temp_dir_} / "configuration";
+  const std::string config_file_path =
+      (std::filesystem::path{temp_dir_} / "configuration").string();
   std::string centipede_runner_flags =
       absl::StrCat("CENTIPEDE_RUNNER_FLAGS=:dump_configuration:arg1=",
-                   EscapeEngineFlag(config_file_path.string()), ":");
+                   EscapeEngineFlag(config_file_path), ":");
   if (!env_.runner_dl_path_suffix.empty()) {
     absl::StrAppend(&centipede_runner_flags, "dl_path_suffix=",
                     EscapeEngineFlag(env_.runner_dl_path_suffix), ":");
@@ -744,7 +744,7 @@ bool CentipedeCallbacks::GetSerializedTargetConfigViaExternalBinary(
 
   if (is_success) {
     if (std::filesystem::exists(config_file_path)) {
-      ReadFromLocalFile(config_file_path.string(), serialized_config);
+      ReadFromLocalFile(config_file_path, serialized_config);
     } else {
       serialized_config = "";
     }

@@ -144,7 +144,7 @@ TEST(SeedCorpusMakerProtoLibTest, MakesSeedUsingConfigProto) {
 
     ASSERT_OK(GenerateSeedCorpusFromConfigProto(  //
         config_str, kCovBin, kCovHash, ""));
-    const std::string workdir = (test_dir / kRelDir2).c_str();
+    const std::string workdir = (test_dir / kRelDir2).string();
     ASSERT_NO_FATAL_FAILURE(VerifyDumpedConfig(workdir, kCovBin, kCovHash));
     ASSERT_NO_FATAL_FAILURE(VerifyShardsExist(  //
         workdir, kCovBin, kCovHash, kNumShards, ShardType::kNormal));

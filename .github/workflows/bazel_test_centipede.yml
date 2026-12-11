@@ -198,9 +198,32 @@ jobs:
           <# Temporary workaround for Clang version mismatch with MSVC STL #> `
           --copt=-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH `
           --extra_toolchains=@local_config_cc//:cc-toolchain-x64_windows-clang-cl `
-          --extra_execution_platforms=//:x64_windows-clang-cl --enable_runfiles `
-          -- centipede:util_test centipede:command_test centipede:shared_memory_blob_sequence_test `
-          centipede:rusage_stats_test
+          --extra_execution_platforms=//:x64_windows-clang-cl --enable_runfiles -- `
+          centipede:call_graph_test `
+          centipede:command_test `
+          centipede:concurrent_bitset_test `
+          centipede:concurrent_byteset_test `
+          centipede:config_file_test `
+          centipede:crash_summary_test `
+          centipede:feature_set_test `
+          centipede:feature_test `
+          centipede:hashed_ring_buffer_test `
+          centipede:knobs_test `
+          centipede:mutation_data_test `
+          centipede:pc_info_test `
+          centipede:periodic_action_test `
+          centipede:runner_flags_test `
+          centipede:runner_result_test `
+          centipede:rusage_stats_test `
+          centipede:shared_memory_blob_sequence_test `
+          centipede:stop_test `
+          centipede:util_test `
+          framework_shared/internal:callstack_test `
+          framework_shared/internal:execution_metadata_test `
+          framework_shared/internal:foreach_nonzero_test `
+          framework_shared/internal:int_utils_test `
+          framework_shared/internal:reverse_pc_table_test `
+          framework_shared/internal:rolling_hash_test
       - name: Save new cache based on main
         # Save a new cache on nightly scheduled runs (or manual dispatch on
         # main), or on a push to main when no previous cache exists for this

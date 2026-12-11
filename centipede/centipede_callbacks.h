@@ -200,18 +200,18 @@ class CentipedeCallbacks {
   // They are computed in CTOR, to avoid extra computation in the hot loop.
   std::string temp_dir_ = TemporaryLocalDirPath();
   std::string temp_input_file_path_ =
-      std::filesystem::path(temp_dir_).append("temp_input_file");
+      std::filesystem::path(temp_dir_).append("temp_input_file").string();
   const std::string execute_log_prefix_ =
-      std::filesystem::path(temp_dir_).append("log");
+      std::filesystem::path(temp_dir_).append("log").string();
   // An owned file path to save the last execution log before it goes out of
   // scope.
   const std::string saved_execute_log_path_ =
-      std::filesystem::path(temp_dir_).append("saved_log");
+      std::filesystem::path(temp_dir_).append("saved_log").string();
   std::string last_execute_log_path_;
   std::string failure_description_path_ =
-      std::filesystem::path(temp_dir_).append("failure_description");
+      std::filesystem::path(temp_dir_).append("failure_description").string();
   std::string failure_signature_path_ =
-      std::filesystem::path(temp_dir_).append("failure_signature");
+      std::filesystem::path(temp_dir_).append("failure_signature").string();
   const std::string shmem_name1_ = ProcessAndThreadUniqueID("/ctpd-shm1-");
   const std::string shmem_name2_ = ProcessAndThreadUniqueID("/ctpd-shm2-");
 
