@@ -14,6 +14,14 @@
 
 """Utilities for applying or removing instrumentation to binary targets."""
 
+# `cc_uninstrumented_binary` exists so that the Centipede binary can be built
+# next to instrumented fuzz tests. It is not a general-purpose rule: the
+# transition has to list every flag that carries instrumentation and goes stale
+# when the toolchain adds one. Do not add packages here.
+visibility([
+    "//centipede/...",
+])
+
 def _strip_instrumentation_transition_impl(settings, _):
     return {
         "//command_line_option:compilation_mode": "opt",
