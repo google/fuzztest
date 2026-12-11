@@ -14,6 +14,7 @@
 
 // Tests of domains Map, ReversibleMap, FlatMap, and Filter.
 
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -39,7 +40,39 @@ using ::testing::Each;
 using ::testing::Eq;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
+
+template <typename Domain>
+void VerifyMutatesOneInnerDomainPerCall(Domain& domain,
+                                        const Value<Domain>& initial) {
+  absl::BitGen bitgen;
+  for (bool only_shrink : {false, true}) {
+    Set<size_t> mutated_fields;
+    for (int i = 0;
+         i < IterationsToHitAll(/*num_cases=*/4, /*hit_probability=*/1.0 / 4);
+         ++i) {
+      Value value = initial;
+      value.Mutate(domain, bitgen, {}, only_shrink);
+      std::vector<size_t> changed;
+      for (size_t j = 0; j < 4; ++j) {
+        if (value.user_value[j] != initial.user_value[j]) {
+          changed.push_back(j);
+        }
+      }
+      ASSERT_THAT(changed, SizeIs(1))
+          << "only_shrink=" << only_shrink
+          << " prev=" << testing::PrintToString(initial.user_value)
+          << " next=" << testing::PrintToString(value.user_value);
+      if (only_shrink) {
+        ASSERT_LT(value.user_value[changed[0]], initial.user_value[changed[0]]);
+      }
+      mutated_fields.insert(changed[0]);
+    }
+    EXPECT_THAT(mutated_fields, UnorderedElementsAre(0, 1, 2, 3))
+        << "only_shrink=" << only_shrink;
+  }
+}
 
 TEST(Map, WorksWhenMapFunctionHasSameDomainAndRange) {
   auto domain = Map([](int a) { return ~a; }, Arbitrary<int>());
@@ -107,6 +140,35 @@ TEST(Map, MapperWorksWithMoveOnlyTypes) {
       Map([](std::unique_ptr<int> n) -> int { return n == nullptr ? 0 : *n; },
           UniquePtrOf(Just(1)));
   EXPECT_THAT(MutateUntilFoundN(domain, /*n=*/2), UnorderedElementsAre(0, 1));
+}
+
+TEST(Map, MutatesOneInnerDomainPerCall) {
+  auto domain = Map(
+      [](int a, int b, int c, int d) { return std::array{a, b, c, d}; },
+      InRange(0, 1000), InRange(0, 1000), InRange(0, 1000), InRange(0, 1000));
+  absl::BitGen bitgen;
+  Value initial(domain, bitgen);
+  while (absl::c_linear_search(initial.user_value, 0)) {
+    initial = Value(domain, bitgen);
+  }
+  ASSERT_NO_FATAL_FAILURE(VerifyMutatesOneInnerDomainPerCall(domain, initial));
+}
+
+TEST(Map, MutateWorksWithZeroAndSingleInnerDomain) {
+  absl::BitGen bitgen;
+
+  auto zero_arg = Map([]() { return 42; });
+  Value zero_val(zero_arg, bitgen);
+  for (bool only_shrink : {false, true}) {
+    zero_val.Mutate(zero_arg, bitgen, {}, only_shrink);
+    EXPECT_EQ(zero_val.user_value, 42);
+  }
+
+  auto one_arg = Map([](int x) { return x + 1; }, InRange(0, 100));
+  Value one_val(one_arg, bitgen);
+  const int prev = one_val.user_value;
+  one_val.Mutate(one_arg, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_NE(one_val.user_value, prev);
 }
 
 TEST(ReversibleMap, WorksWhenMapFunctionHasSameDomainAndRange) {
@@ -185,6 +247,78 @@ TEST(ReversibleMap, MapperWorksWithMoveOnlyTypes) {
       },
       UniquePtrOf(Just(1)));
   EXPECT_THAT(MutateUntilFoundN(domain, /*n=*/2), UnorderedElementsAre(0, 1));
+}
+
+TEST(ReversibleMap, MutatesOneInnerDomainPerCall) {
+  auto domain = ReversibleMap(
+      [](int a, int b, int c, int d) { return std::array{a, b, c, d}; },
+      [](const std::array<int, 4>& a) {
+        return std::optional{std::tuple{a[0], a[1], a[2], a[3]}};
+      },
+      InRange(0, 1000), InRange(0, 1000), InRange(0, 1000), InRange(0, 1000));
+  Value initial(domain, std::array{100, 200, 300, 400});
+  ASSERT_NO_FATAL_FAILURE(VerifyMutatesOneInnerDomainPerCall(domain, initial));
+}
+
+TEST(ReversibleMap, MutateWorksWithZeroAndSingleInnerDomain) {
+  absl::BitGen bitgen;
+
+  auto zero_arg = ReversibleMap([]() { return 42; },
+                                [](int v) -> std::optional<std::tuple<>> {
+                                  if (v != 42) return std::nullopt;
+                                  return std::tuple<>{};
+                                });
+  Value zero_val(zero_arg, 42);
+  for (bool only_shrink : {false, true}) {
+    zero_val.Mutate(zero_arg, bitgen, {}, only_shrink);
+    EXPECT_EQ(zero_val.user_value, 42);
+  }
+
+  auto one_arg = ReversibleMap(
+      [](int x) { return x + 1; },
+      [](int y) { return std::optional{std::tuple{y - 1}}; }, InRange(0, 100));
+  Value one_val(one_arg, 51);
+  one_val.Mutate(one_arg, bitgen, {}, /*only_shrink=*/true);
+  EXPECT_LT(one_val.user_value, 51);
+  EXPECT_GE(one_val.user_value, 1);
+}
+
+TEST(ReversibleMap,
+     ShrinksMonotonicallyToMinimumWhenSomeInnerDomainsAreMinimal) {
+  auto domain = ReversibleMap(
+      [](int a, int b, int c) { return std::tuple{a, b, c}; },
+      [](const std::tuple<int, int, int>& t) { return std::optional{t}; },
+      InRange(0, 1000), InRange(0, 1000), InRange(0, 1000));
+  ASSERT_OK(TestShrink(
+      domain, {Value(domain, std::tuple{0, 500, 0})},
+      [](const std::tuple<int, int, int>& v) {
+        return v == std::tuple{0, 0, 0};
+      },
+      [](const std::tuple<int, int, int>& prev,
+         const std::tuple<int, int, int>& next) {
+        return std::get<0>(next) == 0 && std::get<2>(next) == 0 &&
+               std::get<1>(next) >= 0 && std::get<1>(next) < std::get<1>(prev);
+      },
+      /*metadata=*/{}, /*max_consecutive_no_ops=*/1000));
+}
+
+TEST(ReversibleMap, ShrinksUnconstrainedFieldsWhilePreservingPinnedField) {
+  auto domain = ReversibleMap(
+      [](int a, int b, int c) { return std::tuple{a, b, c}; },
+      [](const std::tuple<int, int, int>& t) { return std::optional{t}; },
+      InRange(0, 1000), InRange(0, 1000), InRange(0, 1000));
+  ASSERT_OK(TestShrinkWithInvariant(
+      domain, Value(domain, std::tuple{100, 500, 500}),
+      [](const std::tuple<int, int, int>& v) {
+        return v == std::tuple{100, 0, 0};
+      },
+      [](const std::tuple<int, int, int>& v) { return std::get<0>(v) >= 100; },
+      [](const std::tuple<int, int, int>& prev,
+         const std::tuple<int, int, int>& next) {
+        return std::get<0>(next) <= std::get<0>(prev) &&
+               std::get<1>(next) <= std::get<1>(prev) &&
+               std::get<2>(next) <= std::get<2>(prev);
+      }));
 }
 
 TEST(FlatMap, WorksWithSameCorpusType) {

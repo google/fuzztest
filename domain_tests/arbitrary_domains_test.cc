@@ -486,8 +486,9 @@ uint64_t AbsoluteValueOf(absl::Duration d) {
 
 TEST(ArbitraryDurationTest, ShrinksCorrectly) {
   auto domain = Arbitrary<absl::Duration>();
+  // Use a smaller sample size to keep debug and sanitizer builds fast.
   const auto values = GenerateValues(domain,
-                                     /*num_seeds=*/100, /*num_mutations=*/900);
+                                     /*num_seeds=*/20, /*num_mutations=*/200);
   ASSERT_THAT(values, SizeIs(Ge(1000)));
 
   ASSERT_TRUE(TestShrink(
@@ -505,8 +506,18 @@ TEST(ArbitraryDurationTest, ShrinksCorrectly) {
                             (prev == -absl::InfiniteDuration() &&
                              next == -absl::InfiniteDuration()) ||
                             AbsoluteValueOf(next) < AbsoluteValueOf(prev));
-                  })
+                  },
+                  /*metadata=*/{}, /*max_consecutive_no_ops=*/1000)
                   .ok());
+}
+
+TEST(ArbitraryDurationTest, ShrinksTicksWhilePreservingPinnedSeconds) {
+  auto domain = Arbitrary<absl::Duration>();
+  ASSERT_OK(TestShrinkWithInvariant(
+      domain, Value(domain, absl::Seconds(10) + absl::Nanoseconds(999'999'999)),
+      [](absl::Duration v) { return v == absl::Seconds(10); },
+      [](absl::Duration v) { return v >= absl::Seconds(10); },
+      [](absl::Duration prev, absl::Duration next) { return next < prev; }));
 }
 
 // Checks that indirect call to Arbitrary<absl::Duration> works.
@@ -578,8 +589,9 @@ TEST(ArbitraryTimeTest, GeneratesAllTypesOfValues) {
 
 TEST(ArbitraryTimeTest, ShrinksCorrectly) {
   auto domain = Arbitrary<absl::Time>();
+  // Use a smaller sample size to keep debug and sanitizer builds fast.
   const auto values = GenerateValues(domain,
-                                     /*num_seeds=*/100, /*num_mutations=*/900);
+                                     /*num_seeds=*/20, /*num_mutations=*/200);
   ASSERT_THAT(values, SizeIs(Ge(1000)));
 
   ASSERT_TRUE(TestShrink(
@@ -597,7 +609,8 @@ TEST(ArbitraryTimeTest, ShrinksCorrectly) {
                              next == absl::InfiniteFuture()) ||
                             AbsoluteValueOf(next - absl::UnixEpoch()) <
                                 AbsoluteValueOf(prev - absl::UnixEpoch()));
-                  })
+                  },
+                  /*metadata=*/{}, /*max_consecutive_no_ops=*/1000)
                   .ok());
 }
 

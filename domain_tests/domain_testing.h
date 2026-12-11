@@ -378,18 +378,24 @@ template <typename Domain, typename IsTerminal, typename IsCloser,
 absl::Status TestShrink(
     Domain domain, const absl::flat_hash_set<Value<Domain>>& values,
     IsTerminal is_terminal, IsCloser is_closer_to_zero,
-    const domain_implementor::MutationMetadata& metadata = {}) {
+    const domain_implementor::MutationMetadata& metadata = {},
+    int max_consecutive_no_ops = 0) {
   absl::BitGen bitgen;
 
   for (auto value : values) {
+    int consecutive_no_ops = 0;
     while (!is_terminal(value.user_value)) {
       auto previous_value = value;
       value.Mutate(domain, bitgen, metadata, true);
       if (value == previous_value) {
-        return absl::InternalError(
-            absl::StrCat("Mutate failed to produce a new value starting from ",
-                         testing::PrintToString(previous_value.user_value)));
+        if (++consecutive_no_ops > max_consecutive_no_ops) {
+          return absl::InternalError(absl::StrCat(
+              "Mutate failed to produce a new value starting from ",
+              testing::PrintToString(previous_value.user_value)));
+        }
+        continue;
       }
+      consecutive_no_ops = 0;
       if (!is_terminal(value.user_value)) {
         if (!is_closer_to_zero(previous_value.user_value, value.user_value)) {
           return absl::InternalError(absl::StrCat(
@@ -399,6 +405,39 @@ absl::Status TestShrink(
               testing::PrintToString(previous_value.user_value)));
         }
       }
+    }
+  }
+  return absl::OkStatus();
+}
+
+template <typename Domain, typename IsTerminal, typename KeepValue,
+          typename IsCloser>
+absl::Status TestShrinkWithInvariant(
+    Domain domain, Value<Domain> value, IsTerminal is_terminal,
+    KeepValue keep_value, IsCloser is_closer,
+    const domain_implementor::MutationMetadata& metadata = {},
+    int max_consecutive_rejections = 1000) {
+  FUZZTEST_PRECONDITION(keep_value(value.user_value))
+      << "Initial value does not satisfy invariant: " << value;
+  absl::BitGen bitgen;
+  int consecutive_rejections = 0;
+  while (!is_terminal(value.user_value)) {
+    auto candidate = value;
+    candidate.Mutate(domain, bitgen, metadata, /*only_shrink=*/true);
+    if (keep_value(candidate.user_value) && candidate != value) {
+      if (!is_closer(value.user_value, candidate.user_value)) {
+        return absl::InternalError(absl::StrCat(
+            "While shrinking, the value of ",
+            testing::PrintToString(candidate.user_value),
+            " was not closer to target than the previous value of ",
+            testing::PrintToString(value.user_value)));
+      }
+      value = std::move(candidate);
+      consecutive_rejections = 0;
+    } else if (++consecutive_rejections > max_consecutive_rejections) {
+      return absl::InternalError(absl::StrCat(
+          "Mutate failed to shrink while preserving invariant starting from ",
+          testing::PrintToString(value.user_value)));
     }
   }
   return absl::OkStatus();

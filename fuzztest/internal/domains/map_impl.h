@@ -15,12 +15,14 @@
 #ifndef FUZZTEST_FUZZTEST_INTERNAL_DOMAINS_MAP_IMPL_H_
 #define FUZZTEST_FUZZTEST_INTERNAL_DOMAINS_MAP_IMPL_H_
 
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <tuple>
 #include <type_traits>
 
 #include "absl/random/bit_gen_ref.h"
+#include "absl/random/distributions.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "./fuzztest/internal/domains/domain_base.h"
@@ -61,11 +63,17 @@ class MapImpl
   void Mutate(corpus_type& val, absl::BitGenRef prng,
               const domain_implementor::MutationMetadata& metadata,
               bool only_shrink) {
-    return ApplyIndex<sizeof...(Inner)>([&](auto... I) {
-      (std::get<I>(inner_).Mutate(std::get<I>(val), prng, metadata,
-                                  only_shrink),
-       ...);
-    });
+    if constexpr (sizeof...(Inner) == 1) {
+      std::get<0>(inner_).Mutate(std::get<0>(val), prng, metadata, only_shrink);
+    } else if constexpr (sizeof...(Inner) > 1) {
+      // TODO(b/191368509): Avoid wasting mutations on constant inner domains
+      // (e.g., Just(x)) by skipping them or weighting by domain cardinality.
+      size_t offset = absl::Uniform<size_t>(prng, 0, sizeof...(Inner));
+      Switch<sizeof...(Inner)>(offset, [&](auto I) {
+        std::get<I>(inner_).Mutate(std::get<I>(val), prng, metadata,
+                                   only_shrink);
+      });
+    }
   }
 
   value_type GetValue(const corpus_type& v) const {
@@ -142,11 +150,17 @@ class ReversibleMapImpl
   void Mutate(corpus_type& val, absl::BitGenRef prng,
               const domain_implementor::MutationMetadata& metadata,
               bool only_shrink) {
-    return ApplyIndex<sizeof...(Inner)>([&](auto... I) {
-      (std::get<I>(inner_).Mutate(std::get<I>(val), prng, metadata,
-                                  only_shrink),
-       ...);
-    });
+    if constexpr (sizeof...(Inner) == 1) {
+      std::get<0>(inner_).Mutate(std::get<0>(val), prng, metadata, only_shrink);
+    } else if constexpr (sizeof...(Inner) > 1) {
+      // TODO(b/191368509): Avoid wasting mutations on constant inner domains
+      // (e.g., Just(x)) by skipping them or weighting by domain cardinality.
+      size_t offset = absl::Uniform<size_t>(prng, 0, sizeof...(Inner));
+      Switch<sizeof...(Inner)>(offset, [&](auto I) {
+        std::get<I>(inner_).Mutate(std::get<I>(val), prng, metadata,
+                                   only_shrink);
+      });
+    }
   }
 
   value_type GetValue(const corpus_type& v) const {
