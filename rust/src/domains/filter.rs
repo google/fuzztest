@@ -436,6 +436,13 @@ mod tests {
                 anyhow::ensure!(!self.fail_user_value, "inner corpus_to_user_value error");
                 Ok(*corpus_value)
             }
+
+            fn validate_corpus_value(
+                &self,
+                _corpus_value: &Self::CorpusValue,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
         }
 
         let mut init_fail_domain = FailingDomain { fail_init: true, fail_user_value: false }
@@ -490,6 +497,13 @@ mod tests {
                 corpus_value: &'a Self::CorpusValue,
             ) -> anyhow::Result<Self::UserValue<'a>> {
                 Ok(*corpus_value)
+            }
+
+            fn validate_corpus_value(
+                &self,
+                _corpus_value: &Self::CorpusValue,
+            ) -> anyhow::Result<()> {
+                Ok(())
             }
         }
 
@@ -546,6 +560,13 @@ mod tests {
                 corpus_value: &'a Self::CorpusValue,
             ) -> anyhow::Result<Self::UserValue<'a>> {
                 Ok(corpus_value.as_str())
+            }
+
+            fn validate_corpus_value(
+                &self,
+                _corpus_value: &Self::CorpusValue,
+            ) -> anyhow::Result<()> {
+                Ok(())
             }
         }
 

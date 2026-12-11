@@ -325,6 +325,13 @@ mod tests {
             ) -> anyhow::Result<Self::UserValue<'a>> {
                 Ok(corpus_value.as_str())
             }
+
+            fn validate_corpus_value(
+                &self,
+                _corpus_value: &Self::CorpusValue,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
         }
 
         let mut rng = get_rng();
@@ -374,6 +381,13 @@ mod tests {
             ) -> anyhow::Result<Self::UserValue<'a>> {
                 anyhow::ensure!(!self.fail_user_value, "inner corpus_to_user_value error");
                 Ok(*corpus_value)
+            }
+
+            fn validate_corpus_value(
+                &self,
+                _corpus_value: &Self::CorpusValue,
+            ) -> anyhow::Result<()> {
+                Ok(())
             }
         }
 

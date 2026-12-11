@@ -59,6 +59,10 @@ impl Domain for () {
     ) -> Result<Self::UserValue<'a>> {
         Ok(())
     }
+
+    fn validate_corpus_value(&self, _corpus_value: &Self::CorpusValue) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl ReversibleDomain<()> for () {
@@ -323,6 +327,10 @@ mod tests {
             corpus_value: &'a Self::CorpusValue,
         ) -> anyhow::Result<Self::UserValue<'a>> {
             Ok(corpus_value.as_str())
+        }
+
+        fn validate_corpus_value(&self, _corpus_value: &Self::CorpusValue) -> anyhow::Result<()> {
+            Ok(())
         }
     }
 
