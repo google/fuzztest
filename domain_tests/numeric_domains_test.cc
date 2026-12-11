@@ -49,6 +49,7 @@ using ::testing::Le;
 using ::testing::Lt;
 using ::testing::Ne;
 using ::testing::SizeIs;
+using ::testing::UnorderedElementsAre;
 
 template <typename T>
 class NumericTest : public testing::Test {};
@@ -371,6 +372,140 @@ TEST(InRange, GetRandomValueYieldsEveryValue) {
   }
 
   EXPECT_THAT(values, SizeIs(64));
+}
+
+template <typename T>
+class FloatingPointTest : public testing::Test {};
+using FloatingPointTypes = testing::Types<float, double>;
+TYPED_TEST_SUITE(FloatingPointTest, FloatingPointTypes, );
+
+TYPED_TEST(FloatingPointTest, InRangeAdjacentExtremeValuesToggle) {
+  using T = TypeParam;
+  absl::BitGen bitgen;
+  const T max_val = std::numeric_limits<T>::max();
+  const T prev_val = std::nextafter(max_val, T{0});
+
+  auto pos_domain = InRange(prev_val, max_val);
+  T x = prev_val;
+  pos_domain.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_EQ(x, max_val);
+  pos_domain.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_EQ(x, prev_val);
+  x = max_val;
+  pos_domain.Mutate(x, bitgen, {}, /*only_shrink=*/true);
+  EXPECT_EQ(x, prev_val);
+
+  auto neg_domain = InRange(-max_val, -prev_val);
+  x = -max_val;
+  neg_domain.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_EQ(x, -prev_val);
+  neg_domain.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_EQ(x, -max_val);
+  x = -max_val;
+  neg_domain.Mutate(x, bitgen, {}, /*only_shrink=*/true);
+  EXPECT_EQ(x, -prev_val);
+}
+
+TYPED_TEST(FloatingPointTest, InRangeFullWidthRangeInitializesAndMutates) {
+  using T = TypeParam;
+  absl::BitGen bitgen;
+  const T half_max = std::numeric_limits<T>::max() / T{2};
+  // max - min == MAX is finite, while nextafter(max, MAX) - min overflows.
+  auto domain = InRange(-half_max, half_max);
+
+  const int init_iterations =
+      IterationsToHitAll(/*num_cases=*/1, /*hit_probability=*/1.0 / 8);
+  bool init_hit_non_special_interior = false;
+  for (int i = 0; !init_hit_non_special_interior && i < init_iterations; ++i) {
+    T v = domain.Init(bitgen);
+    ASSERT_THAT(v, IsInClosedRange(-half_max, half_max)) << "iteration=" << i;
+    init_hit_non_special_interior =
+        (std::abs(v) > T{1} && std::abs(v) < half_max);
+  }
+  EXPECT_TRUE(init_hit_non_special_interior);
+
+  T x = -half_max;
+  int non_min_count = 0;
+  for (int i = 0; i < 200; ++i) {
+    T prev = x;
+    domain.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+    ASSERT_THAT(x, IsInClosedRange(-half_max, half_max)) << "iteration=" << i;
+    ASSERT_NE(x, prev) << "iteration=" << i;
+    if (x != -half_max) ++non_min_count;
+  }
+  EXPECT_GT(non_min_count, 190);
+}
+
+TYPED_TEST(FloatingPointTest, InRangeSignedZeroAndSubnormalBoundaries) {
+  using T = TypeParam;
+  absl::BitGen bitgen;
+  const T denorm = std::numeric_limits<T>::denorm_min();
+
+  auto neg_zero_singleton = InRange(-T{0}, T{0});
+  EXPECT_EQ(neg_zero_singleton.Init(bitgen), T{0});
+  T z = -T{0};
+  neg_zero_singleton.Mutate(z, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_EQ(z, T{0});
+
+  auto pos_subnormal = InRange(-T{0}, denorm);
+  T x = -T{0};
+  pos_subnormal.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_EQ(x, denorm);
+  pos_subnormal.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_EQ(x, T{0});
+
+  auto neg_subnormal = InRange(-denorm, -T{0});
+  x = -T{0};
+  neg_subnormal.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_EQ(x, -denorm);
+  neg_subnormal.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+  EXPECT_EQ(x, T{0});
+
+  auto symmetric = InRange(-denorm, denorm);
+  absl::flat_hash_set<T> seen;
+  x = -T{0};
+  const int iterations =
+      IterationsToHitAll(/*num_cases=*/3, /*hit_probability=*/1.0 / 4);
+  for (int i = 0; seen.size() < 3 && i < iterations; ++i) {
+    T prev = x;
+    symmetric.Mutate(x, bitgen, {}, /*only_shrink=*/false);
+    ASSERT_THAT(x, IsInClosedRange(-denorm, denorm)) << "iteration=" << i;
+    ASSERT_NE(x, prev) << "iteration=" << i;
+    seen.insert(x);
+  }
+  EXPECT_THAT(seen, UnorderedElementsAre(-denorm, T{0}, denorm));
+}
+
+TYPED_TEST(FloatingPointTest, InRangeIllegalInputsResetToValidRange) {
+  using T = TypeParam;
+  absl::BitGen bitgen;
+  auto domain = InRange(T{0}, T{1});
+  const T illegal_values[] = {
+      std::numeric_limits<T>::quiet_NaN(),
+      -std::numeric_limits<T>::quiet_NaN(),
+      std::numeric_limits<T>::infinity(),
+      -std::numeric_limits<T>::infinity(),
+      T{-1},
+      T{2},
+  };
+  const int iterations =
+      IterationsToHitAll(/*num_cases=*/1, /*hit_probability=*/1.0 / 4);
+  for (bool only_shrink : {false, true}) {
+    for (T initial : illegal_values) {
+      bool saw_nonzero = false;
+      for (int i = 0; i < iterations; ++i) {
+        T value = initial;
+        domain.Mutate(value, bitgen, {}, only_shrink);
+        ASSERT_THAT(value, IsInClosedRange(T{0}, T{1}))
+            << "initial=" << initial << " only_shrink=" << only_shrink
+            << " iteration=" << i;
+        if (value > T{0}) saw_nonzero = true;
+      }
+      // Illegal inputs must reset via Init rather than collapsing to 0.
+      EXPECT_TRUE(saw_nonzero)
+          << "initial=" << initial << " only_shrink=" << only_shrink;
+    }
+  }
 }
 
 TEST(IllegalInputs, Numeric) {
