@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//build_defs:rust_fuzztest_library.bzl", "rust_fuzztest_library")
 
 licenses(["notice"])
 
 exports_files(["BUILD"])
 
-rust_library(
+rust_fuzztest_library(
     name = "fuzztest_options",
     srcs = glob([
         "src/**/*.rs",
