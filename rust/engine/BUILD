@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//build_defs:rust_fuzztest_library.bzl", "rust_fuzztest_library")
 
 licenses(["notice"])
 
-rust_library(
+rust_fuzztest_library(
     name = "engine",
     srcs = [
         "src/adapter.rs",
@@ -36,7 +37,7 @@ rust_library(
     ],
 )
 
-rust_library(
+rust_fuzztest_library(
     name = "engine_for_test",
     testonly = True,
     srcs = [
