@@ -122,6 +122,15 @@ struct Configuration {
   // - $TEST_FILTER: for replaying only a subset of the tests in a binary.
   std::optional<std::string> reproduction_command_template;
 
+  // If set, save sharded input metadata produced during execution under
+  // `<workdir_root>/<binary_id>/input-metadata/<test_name>/`.
+  bool save_input_metadata = false;
+
+  // If set, load previously saved sharded input metadata (read-only) from
+  // `<workdir_root>/<binary_id>/input-metadata/<test_name>/` and pass it back
+  // before executing matching inputs.
+  bool load_input_metadata = false;
+
   // Preprocessing step for reproducing crashing input.
   // Note: This field is not serialized and deserialized.
   // TODO(b/329709054): Consider eliminating the field.

@@ -271,7 +271,9 @@ ByteArray PackFeaturesAndHashAsRawBytes(ByteSpan data, ByteSpan features) {
   ByteArray feature_bytes_with_hash(features.size() + kHashLen);
   auto hash = Hash(data);
   FUZZTEST_CHECK_EQ(hash.size(), kHashLen);
-  memcpy(feature_bytes_with_hash.data(), features.data(), features.size());
+  if (!features.empty()) {
+    memcpy(feature_bytes_with_hash.data(), features.data(), features.size());
+  }
   memcpy(feature_bytes_with_hash.data() + features.size(), hash.data(),
          kHashLen);
   return feature_bytes_with_hash;
@@ -286,6 +288,19 @@ std::string UnpackFeaturesAndHash(ByteSpan blob,
   std::string hash;
   hash.insert(hash.end(), blob.end() - kHashLen, blob.end());
   return hash;
+}
+
+ByteArray PackInputMetadataAndHash(ByteSpan data, ByteSpan metadata) {
+  return PackFeaturesAndHashAsRawBytes(data, metadata);
+}
+
+std::string UnpackInputMetadataAndHash(ByteSpan blob,
+                                       ByteArray* absl_nonnull metadata) {
+  FUZZTEST_CHECK_GE(blob.size(), kHashLen);
+  const size_t metadata_len = blob.size() - kHashLen;
+  metadata->assign(blob.data(), blob.data() + metadata_len);
+  return std::string(reinterpret_cast<const char*>(blob.data() + metadata_len),
+                     kHashLen);
 }
 
 // Returns a vector of string pairs that are used to replace special characters

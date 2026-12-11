@@ -104,6 +104,21 @@ TEST(UtilTest, PackAndUnpackFeaturesAsRawBytes) {
   EXPECT_EQ(hash, unpacked_hash);
 }
 
+TEST(UtilTest, PackAndUnpackInputMetadata) {
+  const ByteArray kData{1, 2, 3, 4};
+  const ByteArray kMetadata{10, 20, 30, 40, 50};
+  const std::string hash = Hash(kData);
+
+  const ByteArray packed = PackInputMetadataAndHash(kData, kMetadata);
+  ByteArray unpacked_metadata;
+  EXPECT_EQ(UnpackInputMetadataAndHash(packed, &unpacked_metadata), hash);
+  EXPECT_EQ(unpacked_metadata, kMetadata);
+
+  const ByteArray empty_packed = PackInputMetadataAndHash(kData, {});
+  EXPECT_EQ(UnpackInputMetadataAndHash(empty_packed, &unpacked_metadata), hash);
+  EXPECT_TRUE(unpacked_metadata.empty());
+}
+
 // Tests TemporaryLocalDirPath from several threads.
 TEST(UtilTest, TemporaryLocalDirPath) {
   {

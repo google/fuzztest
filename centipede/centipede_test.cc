@@ -39,6 +39,7 @@
 #include "./centipede/centipede_callbacks.h"
 #include "./centipede/centipede_default_callbacks.h"
 #include "./centipede/centipede_interface.h"
+#include "./centipede/corpus_io.h"
 #include "./centipede/environment.h"
 #include "./centipede/feature.h"
 #include "./centipede/mutation_data.h"
@@ -2324,6 +2325,565 @@ TEST_F(CentipedeWithTemporaryLocalDir, EngineWorksInStandaloneMode) {
         std::exit(WEXITSTATUS(status));
       }(),
       ContainsRegex("Failure *: some_failure_description"));
+}
+
+// Callbacks that attach per-input metadata during Execute and record the
+// metadata passed to Mutate and Execute.
+class InputMetadataCallbacks : public CentipedeCallbacks {
+ public:
+  explicit InputMetadataCallbacks(const Environment& env)
+      : CentipedeCallbacks(env, internal_stop_condition_) {}
+
+  bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+               absl::Span<const ByteSpan> metadata,
+               BatchResult& batch_result) override {
+    batch_result.ClearAndResize(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      const ByteArray input(inputs[i].begin(), inputs[i].end());
+      const ByteArray in_meta =
+          i < metadata.size()
+              ? ByteArray(metadata[i].begin(), metadata[i].end())
+              : ByteArray{};
+      received_metadata_.emplace_back(input, in_meta);
+
+      if (crash_input_.has_value() && input == *crash_input_ &&
+          (!crash_requires_metadata_.has_value() ||
+           in_meta == *crash_requires_metadata_)) {
+        batch_result.exit_code() = EXIT_FAILURE;
+        batch_result.failure_description() = "metadata-triggered crash";
+        batch_result.failure_signature() = "meta_crash_sig";
+        return false;
+      }
+
+      auto& res = batch_result.results()[i];
+      if (!input.empty()) {
+        res.mutable_features().push_back(feature_domains::kPCs.ConvertToMe(
+            constant_feature_ ? 1 : input[0]));
+      }
+      if (emit_metadata_) {
+        res.metadata() = ByteArray{'m', input.empty() ? uint8_t{0} : input[0]};
+      }
+      batch_result.num_outputs_read() = i + 1;
+    }
+    return true;
+  }
+
+  std::vector<Mutant> Mutate(absl::Span<const MutationInputRef> inputs,
+                             size_t num_mutants) override {
+    for (const auto& input : inputs) {
+      const ByteArray data(input.data.begin(), input.data.end());
+      if (input.metadata != nullptr && !input.metadata->empty()) {
+        mutated_metadata_[data] = *input.metadata;
+      } else {
+        mutated_empty_metadata_.insert(data);
+      }
+    }
+    std::vector<Mutant> mutants;
+    mutants.reserve(num_mutants);
+    for (size_t i = 0; i < num_mutants; ++i) {
+      ++next_mutant_;
+      mutants.push_back({{next_mutant_}, Mutant::kOriginNone});
+    }
+    return mutants;
+  }
+
+  bool emit_metadata_ = true;
+  bool constant_feature_ = false;
+  std::optional<ByteArray> crash_input_;
+  std::optional<ByteArray> crash_requires_metadata_;
+  std::vector<std::pair<ByteArray, ByteArray>> received_metadata_;
+  absl::flat_hash_map<ByteArray, ByteArray> mutated_metadata_;
+  absl::flat_hash_set<ByteArray> mutated_empty_metadata_;
+
+ private:
+  uint8_t next_mutant_ = 0;
+  StopCondition internal_stop_condition_;
+};
+
+TEST(Centipede, PersistsAndReloadsInputMetadataAcrossRuns) {
+  TempDir tmp_dir{test_info_->name()};
+  Environment env;
+  env.log_level = 0;
+  env.workdir = tmp_dir.path();
+  env.num_runs = 4;
+  env.batch_size = 2;
+  env.require_pc_table = false;
+
+  {
+    InputMetadataCallbacks callbacks(env);
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  }
+
+  // Verify input-metadata.000000 was persisted in workdir.
+  const auto persisted = ReadInputMetadataFromDir(env.workdir);
+  EXPECT_THAT(persisted,
+              IsSupersetOf({Pair(Hash(ByteArray{0}), ByteArray{'m', 0}),
+                            Pair(Hash(ByteArray{1}), ByteArray{'m', 1}),
+                            Pair(Hash(ByteArray{2}), ByteArray{'m', 2})}));
+
+  // Resume from the same workdir and verify reloaded metadata reaches Mutate().
+  {
+    env.num_runs = 2;
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+    EXPECT_FALSE(callbacks.mutated_metadata_.empty());
+    for (const auto& [input, meta] : callbacks.mutated_metadata_) {
+      ASSERT_EQ(input.size(), 1);
+      EXPECT_EQ(meta, (ByteArray{'m', input[0]}));
+    }
+  }
+}
+
+TEST(Centipede, RerunPersistsMetadataAndForwardsReadOnlyMetadata) {
+  TempDir record_dir{test_info_->name(), "record"};
+  TempDir replay_dir{test_info_->name(), "replay"};
+
+  auto write_corpus_shard = [](std::string_view workdir_path) {
+    const WorkDir wd{workdir_path, "", "", 0};
+    auto writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(writer->Open(wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(writer->Write(ByteArray{1}));
+    FUZZTEST_CHECK_OK(writer->Write(ByteArray{2}));
+    FUZZTEST_CHECK_OK(writer->Write(ByteArray{3}));
+    FUZZTEST_CHECK_OK(writer->Close());
+  };
+
+  // Phase 1: Rerun with {2} crashing mid-batch. Verify metadata is persisted
+  // for completing inputs {1} and {3}, and NOT for crashing input {2}.
+  write_corpus_shard(record_dir.path().c_str());
+  {
+    Environment env;
+    env.log_level = 0;
+    env.workdir = record_dir.path();
+    env.load_shards_only = true;
+    env.fuzztest_only_replay = true;
+    env.batch_size = 3;
+    env.require_pc_table = false;
+    InputMetadataCallbacks callbacks(env);
+    callbacks.crash_input_ = ByteArray{2};
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  }
+  const auto recorded = ReadInputMetadataFromDir(record_dir.path().c_str());
+  EXPECT_THAT(recorded, UnorderedElementsAre(
+                            Pair(Hash(ByteArray{1}), ByteArray{'m', 1}),
+                            Pair(Hash(ByteArray{3}), ByteArray{'m', 3})));
+
+  // Phase 2: Replay from a separate workdir with read_only_input_metadata_dir
+  // pointing to record_dir. Input {3} crashes ONLY when it receives its
+  // recorded metadata {'m', 3} (testing both batch execution and 1-by-1 crash
+  // triage in ReportCrash).
+  write_corpus_shard(replay_dir.path().c_str());
+  {
+    Environment env;
+    env.log_level = 0;
+    env.workdir = replay_dir.path();
+    env.read_only_input_metadata_dir = record_dir.path();
+    env.load_shards_only = true;
+    env.fuzztest_only_replay = true;
+    env.batch_size = 3;
+    env.require_pc_table = false;
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    callbacks.crash_input_ = ByteArray{3};
+    callbacks.crash_requires_metadata_ = ByteArray{'m', 3};
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+    // Batch run saw {1}->m1, {2}->empty, {3}->m3 (crashed), and 1-by-1 triage
+    // re-ran {3} with m3.
+    EXPECT_THAT(callbacks.received_metadata_,
+                Contains(Pair(ByteArray{1}, ByteArray{'m', 1})));
+    EXPECT_THAT(callbacks.received_metadata_,
+                Contains(Pair(ByteArray{2}, ByteArray{})));
+    EXPECT_GE(std::count(callbacks.received_metadata_.begin(),
+                         callbacks.received_metadata_.end(),
+                         std::make_pair(ByteArray{3}, ByteArray{'m', 3})),
+              2);
+  }
+
+  // Verify the crash was saved (proving 1-by-1 triage reproduced the crash
+  // with inbound metadata).
+  const WorkDir replay_wd{replay_dir.path().c_str(), "", "", 0};
+  EXPECT_TRUE(
+      std::filesystem::exists(replay_wd.CrashReproducerDirPaths().Shard(0)));
+  EXPECT_EQ(CountFilesInDir(replay_wd.CrashReproducerDirPaths().Shard(0)), 1);
+
+  // Verify read_only_input_metadata_dir was not modified.
+  EXPECT_EQ(ReadInputMetadataFromDir(record_dir.path().c_str()), recorded);
+}
+
+TEST(Centipede, LoadShardPreservesMetadataForDuplicateCorpusInputs) {
+  TempDir tmp_dir{test_info_->name()};
+  Environment env;
+  env.log_level = 0;
+  env.workdir = tmp_dir.path();
+  env.num_runs = 20;
+  env.batch_size = 2;
+  env.mutate_batch_size = 10;
+  env.seed = 1;
+  env.require_pc_table = false;
+
+  const WorkDir wd{env};
+  const ByteArray dup_input = {42};
+  const ByteArray expected_meta = {'m', 42};
+  {
+    auto corpus_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(corpus_writer->Open(wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(corpus_writer->Write(dup_input));
+    FUZZTEST_CHECK_OK(corpus_writer->Write(dup_input));
+    FUZZTEST_CHECK_OK(corpus_writer->Close());
+
+    std::filesystem::create_directories(
+        std::filesystem::path(wd.FeaturesFilePaths().Shard(0)).parent_path());
+    auto features_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        features_writer->Open(wd.FeaturesFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(features_writer->Write(PackFeaturesAndHash(
+        dup_input, {feature_domains::kPCs.ConvertToMe(1)})));
+    FUZZTEST_CHECK_OK(features_writer->Write(PackFeaturesAndHash(
+        dup_input, {feature_domains::kPCs.ConvertToMe(2)})));
+    FUZZTEST_CHECK_OK(features_writer->Close());
+
+    auto metadata_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        metadata_writer->Open(wd.InputMetadataFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(metadata_writer->Write(
+        PackInputMetadataAndHash(dup_input, expected_meta)));
+    FUZZTEST_CHECK_OK(metadata_writer->Close());
+  }
+
+  InputMetadataCallbacks callbacks(env);
+  callbacks.emit_metadata_ = false;
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  EXPECT_THAT(callbacks.mutated_metadata_,
+              Contains(Pair(dup_input, expected_meta)));
+  EXPECT_FALSE(callbacks.mutated_empty_metadata_.contains(dup_input));
+}
+
+TEST(Centipede, InputWildcardsWithReadOnlyInputMetadataFailsFast) {
+  TempDir tmp_dir{test_info_->name()};
+  Environment env;
+  env.workdir = tmp_dir.path();
+  env.has_input_wildcards = true;
+  env.read_only_input_metadata_dir = tmp_dir.path();
+  InputMetadataCallbacks callbacks(env);
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_DEATH(CentipedeMain(env, factory),
+               "read_only_input_metadata_dir is not supported");
+}
+
+TEST(Centipede, RerunPersistsMetadataForInputsWithIdenticalFeatures) {
+  TempDir tmp_dir{test_info_->name()};
+  const WorkDir wd{tmp_dir.path().c_str(), "", "", 0};
+  {
+    auto writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(writer->Open(wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(writer->Write(ByteArray{1}));
+    FUZZTEST_CHECK_OK(writer->Write(ByteArray{2}));
+    FUZZTEST_CHECK_OK(writer->Close());
+  }
+
+  Environment env;
+  env.log_level = 0;
+  env.workdir = tmp_dir.path();
+  env.load_shards_only = true;
+  env.fuzztest_only_replay = true;
+  env.batch_size = 2;
+  env.require_pc_table = false;
+  InputMetadataCallbacks callbacks(env);
+  callbacks.constant_feature_ = true;
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+  // Both inputs share the exact same feature, so the second input does not gain
+  // new coverage, yet Rerun must still persist metadata for both inputs.
+  EXPECT_THAT(
+      ReadInputMetadataFromDir(tmp_dir.path().c_str()),
+      UnorderedElementsAre(Pair(Hash(ByteArray{1}), ByteArray{'m', 1}),
+                           Pair(Hash(ByteArray{2}), ByteArray{'m', 2})));
+}
+
+TEST(Centipede,
+     RerunPrefersWorkdirMetadataAndFuzzingDoesNotUseInitialMetadata) {
+  TempDir readonly_dir{test_info_->name(), "readonly"};
+  TempDir rerun_dir{test_info_->name(), "rerun"};
+  TempDir fuzz_dir{test_info_->name(), "fuzz"};
+
+  const ByteArray workdir_meta1 = {'w', '1'};
+  const ByteArray readonly_meta1 = {'r', '1'};
+  const ByteArray readonly_meta2 = {'r', '2'};
+
+  {
+    const WorkDir readonly_wd{readonly_dir.path().c_str(), "", "", 0};
+    auto writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        writer->Open(readonly_wd.InputMetadataFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(
+        writer->Write(PackInputMetadataAndHash(ByteArray{1}, readonly_meta1)));
+    FUZZTEST_CHECK_OK(
+        writer->Write(PackInputMetadataAndHash(ByteArray{2}, readonly_meta2)));
+    FUZZTEST_CHECK_OK(writer->Close());
+  }
+
+  // Phase 1: Rerun with both workdir metadata (for {1}) and read-only metadata
+  // (for {1} and {2}). Workdir metadata must take precedence for {1}, while {2}
+  // falls back to read-only metadata.
+  {
+    const WorkDir rerun_wd{rerun_dir.path().c_str(), "", "", 0};
+    auto corpus_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        corpus_writer->Open(rerun_wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(corpus_writer->Write(ByteArray{1}));
+    FUZZTEST_CHECK_OK(corpus_writer->Write(ByteArray{2}));
+    FUZZTEST_CHECK_OK(corpus_writer->Close());
+
+    auto meta_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        meta_writer->Open(rerun_wd.InputMetadataFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(meta_writer->Write(
+        PackInputMetadataAndHash(ByteArray{1}, workdir_meta1)));
+    FUZZTEST_CHECK_OK(meta_writer->Close());
+
+    Environment env;
+    env.log_level = 0;
+    env.workdir = rerun_dir.path();
+    env.read_only_input_metadata_dir = readonly_dir.path();
+    env.load_shards_only = true;
+    env.fuzztest_only_replay = true;
+    env.batch_size = 2;
+    env.require_pc_table = false;
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+    EXPECT_THAT(callbacks.received_metadata_,
+                UnorderedElementsAre(Pair(ByteArray{1}, workdir_meta1),
+                                     Pair(ByteArray{2}, readonly_meta2)));
+  }
+
+  // Phase 2: Fresh fuzzing run with read_only_input_metadata_dir set. Newly
+  // generated mutants ({1}, {2}) must NOT receive initial_input_metadata during
+  // fuzzing execution.
+  {
+    Environment env;
+    env.log_level = 0;
+    env.workdir = fuzz_dir.path();
+    env.read_only_input_metadata_dir = readonly_dir.path();
+    env.num_runs = 2;
+    env.batch_size = 2;
+    env.require_pc_table = false;
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+    EXPECT_THAT(callbacks.received_metadata_,
+                Contains(Pair(ByteArray{1}, ByteArray{})));
+    EXPECT_THAT(callbacks.received_metadata_,
+                Contains(Pair(ByteArray{2}, ByteArray{})));
+  }
+}
+
+TEST(Centipede, RerunDropsWorkdirMetadataWhenInputWildcardsSet) {
+  TempDir tmp_dir{test_info_->name()};
+  const WorkDir wd{tmp_dir.path().c_str(), "", "", 0};
+  {
+    auto corpus_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(corpus_writer->Open(wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(corpus_writer->Write(ByteArray{1}));
+    FUZZTEST_CHECK_OK(corpus_writer->Close());
+
+    auto meta_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        meta_writer->Open(wd.InputMetadataFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(meta_writer->Write(
+        PackInputMetadataAndHash(ByteArray{1}, ByteArray{'w', '1'})));
+    FUZZTEST_CHECK_OK(meta_writer->Close());
+  }
+
+  Environment env;
+  env.log_level = 0;
+  env.workdir = tmp_dir.path();
+  env.has_input_wildcards = true;
+  env.load_shards_only = true;
+  env.fuzztest_only_replay = true;
+  env.batch_size = 1;
+  env.require_pc_table = false;
+  InputMetadataCallbacks callbacks(env);
+  callbacks.emit_metadata_ = false;
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  EXPECT_THAT(callbacks.received_metadata_,
+              UnorderedElementsAre(Pair(ByteArray{1}, ByteArray{})));
+}
+
+TEST(Centipede, MergeFromOtherCorpusPersistsInputMetadata) {
+  TempDir source_dir{test_info_->name(), "source"};
+  TempDir target_dir{test_info_->name(), "target"};
+  const ByteArray source_input = {9};
+  const ByteArray source_meta = {'s', '9'};
+
+  // Populate source_dir with corpus, features, and input-metadata shards.
+  {
+    const WorkDir source_wd{source_dir.path().c_str(), "", "", 0};
+    auto corpus_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        corpus_writer->Open(source_wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(corpus_writer->Write(source_input));
+    FUZZTEST_CHECK_OK(corpus_writer->Close());
+
+    std::filesystem::create_directories(
+        std::filesystem::path(source_wd.FeaturesFilePaths().Shard(0))
+            .parent_path());
+    auto features_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        features_writer->Open(source_wd.FeaturesFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(features_writer->Write(PackFeaturesAndHash(
+        source_input, {feature_domains::kPCs.ConvertToMe(9)})));
+    FUZZTEST_CHECK_OK(features_writer->Close());
+
+    auto meta_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        meta_writer->Open(source_wd.InputMetadataFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(meta_writer->Write(
+        PackInputMetadataAndHash(source_input, source_meta)));
+    FUZZTEST_CHECK_OK(meta_writer->Close());
+  }
+
+  Environment env;
+  env.log_level = 0;
+  env.workdir = target_dir.path();
+  env.merge_from = source_dir.path();
+  env.num_runs = 0;
+  env.require_pc_table = false;
+  InputMetadataCallbacks callbacks(env);
+  callbacks.emit_metadata_ = false;
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+  EXPECT_THAT(ReadInputMetadataFromDir(target_dir.path().c_str()),
+              Contains(Pair(Hash(source_input), source_meta)));
+}
+
+TEST(Centipede, RerunFallsBackToInboundMetadataInCorpus) {
+  TempDir readonly_dir{test_info_->name(), "readonly"};
+  TempDir work_dir{test_info_->name(), "work"};
+  const ByteArray input = {5};
+  const ByteArray inbound_meta = {'i', '5'};
+
+  {
+    const WorkDir readonly_wd{readonly_dir.path().c_str(), "", "", 0};
+    auto writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        writer->Open(readonly_wd.InputMetadataFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(
+        writer->Write(PackInputMetadataAndHash(input, inbound_meta)));
+    FUZZTEST_CHECK_OK(writer->Close());
+  }
+  {
+    const WorkDir work_wd{work_dir.path().c_str(), "", "", 0};
+    auto writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(writer->Open(work_wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(writer->Write(input));
+    FUZZTEST_CHECK_OK(writer->Close());
+  }
+
+  Environment env;
+  env.log_level = 0;
+  env.workdir = work_dir.path();
+  env.read_only_input_metadata_dir = readonly_dir.path();
+  env.num_runs = 20;
+  env.batch_size = 2;
+  env.mutate_batch_size = 10;
+  env.seed = 1;
+  env.require_pc_table = false;
+  InputMetadataCallbacks callbacks(env);
+  callbacks.emit_metadata_ = false;
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+  EXPECT_THAT(callbacks.mutated_metadata_, Contains(Pair(input, inbound_meta)));
+  EXPECT_FALSE(callbacks.mutated_empty_metadata_.contains(input));
+}
+
+TEST(Centipede, SaveInputMetadataCopiesFromCallerWorkdirAndPreservesOnTimeout) {
+  TempDir db_dir{test_info_->name(), "db"};
+  TempDir caller_workdir{test_info_->name(), "workdir"};
+
+  const std::filesystem::path test_db_dir =
+      db_dir.path() / "bin_id" / "Suite.Test";
+  const std::filesystem::path regression_dir = test_db_dir / "regression";
+  std::filesystem::create_directories(regression_dir);
+  const ByteArray seed_input = {7};
+  WriteToLocalFile((regression_dir / "seed").string(), seed_input);
+
+  Environment env;
+  env.log_level = 0;
+  env.binary = "fake_binary";
+  // Include non-normalized path segments to verify shard matching uses
+  // basenames rather than a raw prefix match against `env.workdir`.
+  env.workdir = caller_workdir.path().string() + "/./";
+  env.fuzztest_corpus_database = db_dir.path().string();
+  env.fuzztest_binary_identifier = "bin_id";
+  env.test_name = "Suite.Test";
+  env.fuzztest_configuration = "(null)";
+  env.fuzztest_time_limit_per_test = absl::Seconds(10);
+  env.fuzztest_only_replay = true;
+  env.fuzztest_save_input_metadata = true;
+  env.load_shards_only = true;
+  env.populate_binary_info = false;
+  env.require_pc_table = false;
+
+  {
+    InputMetadataCallbacks callbacks(env);
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  }
+
+  const std::filesystem::path saved_dir =
+      db_dir.path() / "bin_id" / "input-metadata" / "Suite.Test";
+  const auto expected_metadata =
+      UnorderedElementsAre(Pair(Hash(seed_input), ByteArray{'m', 7}));
+  EXPECT_THAT(ReadInputMetadataFromDir(saved_dir.string()), expected_metadata);
+  // Caller-supplied --workdir must keep its input-metadata shards (copied, not
+  // renamed away).
+  EXPECT_THAT(ReadInputMetadataFromDir(caller_workdir.path().string()),
+              expected_metadata);
+
+  // If a subsequent replay times out before finishing, Centipede must fail and
+  // preserve the prior complete baseline in `saved_dir`.
+  class TimeoutCallbacks : public InputMetadataCallbacks {
+   public:
+    TimeoutCallbacks(const Environment& env, StopCondition& stop_condition)
+        : InputMetadataCallbacks(env),
+          external_stop_condition_(stop_condition) {}
+
+    bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+                 absl::Span<const ByteSpan> metadata,
+                 BatchResult& batch_result) override {
+      external_stop_condition_.SetStopTime(absl::InfinitePast());
+      return InputMetadataCallbacks::Execute(binary, inputs, metadata,
+                                             batch_result);
+    }
+
+   private:
+    StopCondition& external_stop_condition_;
+  };
+
+  TempDir timeout_workdir{test_info_->name(), "timeout_workdir"};
+  env.workdir = timeout_workdir.path().string();
+  StopCondition stop_condition;
+  TimeoutCallbacks timeout_callbacks(env, stop_condition);
+  timeout_callbacks.emit_metadata_ = false;
+  NonOwningCallbacksFactory timeout_factory(timeout_callbacks);
+  EXPECT_EQ(CentipedeMain(env, timeout_factory, &stop_condition), EXIT_FAILURE);
+  EXPECT_THAT(ReadInputMetadataFromDir(saved_dir.string()), expected_metadata);
 }
 
 }  // namespace
