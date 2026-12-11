@@ -78,13 +78,13 @@ bool CheckASTCorpusStructure(const IRObject& obj) {
     return false;
   }
 
+  constexpr size_t kNumChildASTType =
+      std::variant_size_v<decltype(ASTNode::children)>;
   auto children_type = (*subs)[1].ToCorpus<size_t>();
-  if (!children_type.has_value()) {
+  if (!children_type.has_value() || *children_type >= kNumChildASTType) {
     return false;
   }
 
-  constexpr size_t kNumChildASTType =
-      std::variant_size_v<decltype(ASTNode::children)>;
   return Switch<kNumChildASTType>(*children_type, [](auto I) {
     return std::is_same_v<
         T, std::variant_alternative_t<I, decltype(ASTNode::children)>>;
