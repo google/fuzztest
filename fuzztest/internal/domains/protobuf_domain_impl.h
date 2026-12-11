@@ -2086,8 +2086,12 @@ class ProtobufDomainImpl
     return inner_.CountNumberOfFields(val);
   }
 
-  uint64_t MutateNumberOfProtoFields(corpus_type& val) {
-    return inner_.MutateNumberOfProtoFields(val);
+  uint64_t MutateSelectedField(
+      corpus_type& val, absl::BitGenRef prng,
+      const domain_implementor::MutationMetadata& metadata, bool only_shrink,
+      uint64_t selected_field_index) {
+    return inner_.MutateSelectedField(val, prng, metadata, only_shrink,
+                                      selected_field_index);
   }
 
   void Mutate(corpus_type& val, absl::BitGenRef prng,
