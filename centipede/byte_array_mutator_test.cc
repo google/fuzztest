@@ -355,6 +355,32 @@ TEST(ByteArrayMutator, InsertBytesWithMaxLen) {
                 /*max_len=*/4);
 }
 
+// Tests that InsertBytes() stays within its internal fixed-size buffer when the
+// size alignment is larger than the number of bytes it is willing to insert. In
+// that case rounding up to the alignment yields a length above the limit but
+// below the alignment, and stepping back one alignment unit from it underflows.
+TEST(ByteArrayMutator, InsertBytesWithAlignmentLargerThanMaxInsertSize) {
+  // The number of bytes ByteArrayMutator::InsertBytes() inserts at most.
+  constexpr size_t kMaxInsertSize = 20;
+  constexpr size_t kNumIter = 100;
+  Knobs knobs;
+  for (size_t alignment = kMaxInsertSize + 2; alignment <= 40; ++alignment) {
+    ByteArrayMutator mutator(knobs, /*seed=*/1);
+    ASSERT_TRUE(mutator.set_size_alignment(alignment));
+    for (size_t size = 1; size <= 64; ++size) {
+      for (size_t iter = 0; iter < kNumIter; ++iter) {
+        ByteArray data(size, 0);
+        if (!mutator.InsertBytes(data)) {
+          EXPECT_EQ(data.size(), size);
+          continue;
+        }
+        EXPECT_LE(data.size() - size, kMaxInsertSize);
+        EXPECT_EQ(data.size() % alignment, 0);
+      }
+    }
+  }
+}
+
 // Currently, same as for InsertBytes. Will change in future as we add more
 // mutators.
 TEST(ByteArrayMutator, MutateIncreaseSize) {
