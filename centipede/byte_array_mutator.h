@@ -15,9 +15,10 @@
 #ifndef THIRD_PARTY_CENTIPEDE_BYTE_ARRAY_MUTATOR_H_
 #define THIRD_PARTY_CENTIPEDE_BYTE_ARRAY_MUTATOR_H_
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -36,22 +37,24 @@ class DictEntry {
  public:
   static constexpr uint8_t kMaxEntrySize = 128;
 
-  explicit DictEntry(ByteSpan bytes)
-      : bytes_{},  // initialize bytes_ to all zeros
-        size_(bytes.size()) {
-    if (size_ > kMaxEntrySize) __builtin_trap();
-    memcpy(bytes_, bytes.data(), bytes.size());
+  explicit DictEntry(ByteSpan bytes) : bytes_{}, size_(0) {
+    if (bytes.size() > kMaxEntrySize) __builtin_trap();
+    size_ = static_cast<uint8_t>(bytes.size());
+    std::copy(bytes.begin(), bytes.end(), bytes_.begin());
   }
-  const uint8_t *absl_nonnull begin() const { return bytes_; }
-  const uint8_t *end() const { return bytes_ + size_; }
+  ByteSpan bytes() const { return absl::MakeConstSpan(bytes_).first(size_); }
+  const uint8_t* absl_nonnull begin() const { return bytes_.data(); }
+  const uint8_t* end() const { return bytes().end(); }
   size_t size() const { return size_; }
   bool operator<(const DictEntry &other) const {
-    return memcmp(this, &other, sizeof(*this)) < 0;
+    const ByteSpan lhs = bytes();
+    const ByteSpan rhs = other.bytes();
+    return std::lexicographical_compare(lhs.begin(), lhs.end(), rhs.begin(),
+                                        rhs.end());
   }
 
  private:
-  // bytes_ must go first so that operator < is lexicographic.
-  uint8_t bytes_[kMaxEntrySize];
+  std::array<uint8_t, kMaxEntrySize> bytes_;
   uint8_t size_;  // between kMinEntrySize and kMaxEntrySize.
 };
 
