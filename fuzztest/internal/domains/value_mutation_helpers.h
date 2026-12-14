@@ -15,9 +15,11 @@
 #ifndef FUZZTEST_FUZZTEST_INTERNAL_DOMAINS_VALUE_MUTATION_HELPERS_H_
 #define FUZZTEST_FUZZTEST_INTERNAL_DOMAINS_VALUE_MUTATION_HELPERS_H_
 
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <optional>
+#include <type_traits>
 
 #include "absl/numeric/bits.h"
 #include "absl/numeric/int128.h"
@@ -78,6 +80,16 @@ auto ChooseOneOr(const C& values, absl::BitGenRef prng, F f) {
 
 template <typename T>
 T SampleFromUniformRange(absl::BitGenRef prng, T min, T max) {
+  if constexpr (std::is_floating_point_v<T>) {
+    // IntervalClosedClosed widens `max` to nextafter(max, MAX). When that
+    // overflows `nextafter(max, MAX) - min` (e.g. [-MAX/2, MAX/2]),
+    // absl::Uniform treats the range as invalid and always returns `min`.
+    if (min < max &&
+        !std::isfinite(std::nextafter(max, std::numeric_limits<T>::max()) -
+                       min)) {
+      return absl::Uniform(absl::IntervalClosedOpen, prng, min, max);
+    }
+  }
   return absl::Uniform(absl::IntervalClosedClosed, prng, min, max);
 }
 

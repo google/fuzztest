@@ -99,7 +99,7 @@ class InRangeImpl : public domain_implementor::DomainBase<InRangeImpl<T>> {
                  });
 
     return ChooseOneOr(special, prng, [&] {
-      return absl::Uniform(absl::IntervalClosedClosed, prng, min_, max_);
+      return SampleFromUniformRange(prng, min_, max_);
     });
   }
 
@@ -111,7 +111,7 @@ class InRangeImpl : public domain_implementor::DomainBase<InRangeImpl<T>> {
       return;
     }
     permanent_dict_candidate_ = std::nullopt;
-    if (val < min_ || val > max_) {
+    if (!(min_ <= val && val <= max_)) {
       val = Init(prng);
       return;
     }
@@ -128,6 +128,15 @@ class InRangeImpl : public domain_implementor::DomainBase<InRangeImpl<T>> {
       if (val == limit) return;
       val = ShrinkTowards(prng, val, limit);
       return;
+    }
+    if constexpr (!T_is_integer) {
+      // Adjacent finite floats have only two distinct values in [min_, max_].
+      // Toggling directly avoids hanging when max_ == numeric_limits<T>::max()
+      // (where IntervalClosedClosed collapses to [min_, max_)).
+      if (std::nextafter(min_, max_) == max_) {
+        val = (val == min_) ? max_ : min_;
+        return;
+      }
     }
     const T prev = val;
     do {
