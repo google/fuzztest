@@ -89,7 +89,7 @@ FUZZTEST_DEFINE_FLAG(
     absl::Duration, fuzz_for, absl::InfiniteDuration(),
     "Runs all fuzz tests in fuzzing mode up to the specified duration. Can "
     "be combined with --" FUZZTEST_FLAG_PREFIX
-    "fuzz to select a single fuzz tests, or with --" GTEST_FLAG_PREFIX_
+    "fuzz to select a single fuzz test, or with --" GTEST_FLAG_PREFIX_
     "filter to select a subset of fuzz tests. It's recommended to run the "
     "tests in the binary in parallel (e.g., "
     "https://bazel.build/reference/test-encyclopedia#test-sharding). This flag "
