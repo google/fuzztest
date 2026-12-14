@@ -104,9 +104,11 @@
 //! assert!(value <= 100);
 //! ```
 
+use super::CharDomain;
 use super::Domain;
 
 use anyhow::Context;
+use rand::Rng;
 use rand::RngExt;
 
 use std::fmt;
@@ -316,8 +318,9 @@ impl<D: Domain> Seeded<D> {
     ///
     /// # Panics
     ///
-    /// Panics on the first call to [`Domain::init`](super::Domain::init) if the provider yields
-    /// a seed that fails conversion or validation.
+    /// Panics on the first call to [`Domain::init`](super::Domain::init) (or
+    /// [`CharDomain::init_with_max_width`](super::CharDomain::init_with_max_width) when `max_width > 0`)
+    /// if the provider yields a seed that fails conversion or validation.
     pub fn with_seed_provider<T, F, I>(mut self, seed_provider: F) -> Self
     where
         D: ReversibleDomain<T>,
@@ -326,6 +329,16 @@ impl<D: Domain> Seeded<D> {
     {
         self.seed_providers.push(OnceSeedProvider::new(seed_provider));
         self
+    }
+
+    /// Resolves all pending lazy seed providers and appends their validated seeds.
+    fn resolve_pending_seed_providers(&mut self) {
+        for provider in mem::take(&mut self.seed_providers) {
+            let seeds = provider
+                .resolve(&self.domain)
+                .unwrap_or_else(|e| panic!("Failed to retrieve seeds from seed provider: {e:#}"));
+            self.seeds.extend_from_slice(seeds);
+        }
     }
 }
 
@@ -381,13 +394,8 @@ impl<D: Domain> Domain for Seeded<D> {
     /// # Panics
     ///
     /// Panics if any seed provider yields a seed that fails conversion or validation.
-    fn init(&mut self, rng: &mut dyn rand::Rng) -> anyhow::Result<Self::CorpusValue> {
-        for provider in mem::take(&mut self.seed_providers) {
-            let seeds = provider
-                .resolve(&self.domain)
-                .unwrap_or_else(|e| panic!("Failed to retrieve seeds from seed provider: {e:#}"));
-            self.seeds.extend_from_slice(seeds);
-        }
+    fn init(&mut self, rng: &mut dyn Rng) -> anyhow::Result<Self::CorpusValue> {
+        self.resolve_pending_seed_providers();
 
         if !self.seeds.is_empty() && rng.random_bool(0.5) {
             let idx = rng.random_range(0..self.seeds.len());
@@ -446,6 +454,57 @@ where
 {
     fn to_unvalidated_corpus_value(&self, value: T) -> anyhow::Result<D::CorpusValue> {
         self.domain.to_unvalidated_corpus_value(value)
+    }
+}
+
+impl<D: CharDomain> CharDomain for Seeded<D> {
+    /// Initializes a character from fitting seeds or the inner domain within `max_width` bytes.
+    ///
+    /// For `max_width >= 4`, delegates directly to [`Domain::init`] in O(1) time. For
+    /// `max_width in 1..=3`, performs a 1-pass zero-allocation reservoir sample over fitting
+    /// seeds and preserves the 50/50 split between fitting seeds and fitting inner samples
+    /// (falling back to the chosen fitting seed if the inner domain returns `Ok(None)`), rather
+    /// than computing exact conditional Bayes weights from unexposed inner acceptance rates.
+    ///
+    /// # Panics
+    ///
+    /// Panics on the first call with `max_width > 0` if any pending lazy seed provider yields a
+    /// seed that fails conversion or validation.
+    fn init_with_max_width(
+        &mut self,
+        rng: &mut dyn Rng,
+        max_width: usize,
+    ) -> anyhow::Result<Option<char>> {
+        if max_width == 0 {
+            return Ok(None);
+        }
+        if max_width >= 4 {
+            let corpus_val = self.init(rng)?;
+            return self.domain.corpus_to_user_value(&corpus_val).map(Some);
+        }
+        self.resolve_pending_seed_providers();
+
+        // Uniform 1-pass reservoir sample over fitting seeds without heap allocation.
+        let mut chosen_seed = None;
+        let mut fitting_count = 0usize;
+        for seed in &self.seeds {
+            let ch = self.domain.corpus_to_user_value(seed)?;
+            if ch.len_utf8() <= max_width {
+                fitting_count += 1;
+                if fitting_count == 1 || rng.random_range(0..fitting_count) == 0 {
+                    chosen_seed = Some(ch);
+                }
+            }
+        }
+
+        if let Some(seed_ch) = chosen_seed {
+            if rng.random_bool(0.5) {
+                return Ok(Some(seed_ch));
+            }
+            Ok(Some(self.domain.init_with_max_width(rng, max_width)?.unwrap_or(seed_ch)))
+        } else {
+            self.domain.init_with_max_width(rng, max_width)
+        }
     }
 }
 
@@ -926,5 +985,112 @@ mod tests {
         }
         expect_that!(observed, contains(eq("borrowed_local")));
         expect_that!(observed, contains(eq("owned_from_provider")));
+    }
+
+    #[gtest]
+    fn test_seeded_char_domain_init_with_max_width() {
+        use crate::domains::range::InRange;
+        use crate::domains::utility::iterations_to_hit_all;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let provider_calls_clone = Arc::clone(&provider_calls);
+        let mut domain = InRange::new('a', '\u{10FFFF}')
+            .with_seeds(['a', 'é', '🦀'])
+            .with_seed_provider(move || {
+                provider_calls_clone.fetch_add(1, Ordering::SeqCst);
+                ['b']
+            });
+        let mut rng = get_rng();
+
+        expect_that!(domain.init_with_max_width(&mut rng, 0), ok(eq(&None)));
+        expect_that!(provider_calls.load(Ordering::SeqCst), eq(0));
+
+        // At max_width = 1, fitting seeds ('a', 'b') have prob 1/4 each (0.5 / 2), while
+        // the remaining 1/2 draws from the inner domain.
+        let mut observed = HashSet::new();
+        let mut saw_non_seed = false;
+        for _ in 0..iterations_to_hit_all(3, 0.25) {
+            let ch = domain
+                .init_with_max_width(&mut rng, 1)
+                .expect("init_with_max_width should succeed")
+                .expect("max_width = 1 should yield a char");
+            expect_that!(ch.len_utf8(), eq(1));
+            if ch != 'a' && ch != 'b' {
+                saw_non_seed = true;
+            }
+            observed.insert(ch);
+            if observed.contains(&'a') && observed.contains(&'b') && saw_non_seed {
+                break;
+            }
+        }
+        expect_that!(provider_calls.load(Ordering::SeqCst), eq(1));
+        expect_that!(observed, contains(eq(&'a')));
+        expect_that!(observed, contains(eq(&'b')));
+        expect_true!(saw_non_seed, "Seeded should also draw from inner domain");
+
+        // At max_width >= 4 fast path, wide seeds like '🦀' are also reachable.
+        let mut saw_emoji_seed = false;
+        for _ in 0..iterations_to_hit_all(4, 0.125) {
+            let ch = domain
+                .init_with_max_width(&mut rng, 4)
+                .expect("init_with_max_width should succeed")
+                .expect("max_width = 4 should yield a char");
+            if ch == '🦀' {
+                saw_emoji_seed = true;
+                break;
+            }
+        }
+        expect_true!(saw_emoji_seed, "max_width >= 4 should sample 4-byte seeds");
+
+        // When no seed fits (only 4-byte seed), falls back to inner domain (which returns
+        // None for 1 byte on an emoji-only range).
+        let mut only_wide = InRange::new('\u{1F600}', '\u{1F64F}').with_seeds(['😀']);
+        expect_that!(only_wide.init_with_max_width(&mut rng, 1), ok(eq(&None)));
+
+        // When a seed fits ('b') but the inner domain only produces wider chars ('🦀' -> Ok(None)
+        // at max_width = 1), Seeded falls back to the fitting seed instead of returning Ok(None).
+        #[derive(Clone, Debug)]
+        struct AlwaysEmojiChar;
+
+        impl Domain for AlwaysEmojiChar {
+            type CorpusValue = char;
+            type UserValue<'user> = char;
+
+            fn init(&mut self, _rng: &mut dyn Rng) -> anyhow::Result<char> {
+                Ok('🦀')
+            }
+
+            fn mutate(
+                &mut self,
+                _val: &mut char,
+                _rng: &mut dyn Rng,
+                _only_shrink: bool,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn corpus_to_user_value(&self, cv: &char) -> anyhow::Result<char> {
+                Ok(*cv)
+            }
+
+            fn validate_corpus_value(&self, _cv: &char) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl ReversibleDomain<char> for AlwaysEmojiChar {
+            fn to_unvalidated_corpus_value(&self, value: char) -> anyhow::Result<char> {
+                Ok(value)
+            }
+        }
+
+        impl CharDomain for AlwaysEmojiChar {}
+
+        let mut fallback_seed = AlwaysEmojiChar.with_seeds(['b']);
+        for _ in 0..20 {
+            expect_that!(fallback_seed.init_with_max_width(&mut rng, 1), ok(some(eq(&'b'))));
+        }
     }
 }

@@ -166,6 +166,35 @@ const SURROGATE_END: u32 = 0xDFFF;
 const MAX_VALID_CODEPOINT: u32 = 0x10FFFF;
 pub(crate) const NUM_VALID_CODEPOINTS: u32 =
     MAX_VALID_CODEPOINT - (SURROGATE_END - SURROGATE_START);
+const UTF8_MAX_1_BYTE_COUNT: u32 = 0x80;
+const UTF8_MAX_2_BYTE_COUNT: u32 = 0x800;
+const UTF8_MAX_3_BYTE_COUNT: u32 = 0x10000 - (SURROGATE_END - SURROGATE_START + 1);
+
+/// Returns the largest Unicode scalar value whose UTF-8 encoding occupies at most `max_width`
+/// bytes, or `None` if `max_width == 0`.
+#[must_use]
+pub(crate) fn max_char_for_utf8_width(max_width: usize) -> Option<char> {
+    match max_width {
+        0 => None,
+        1 => Some('\u{007F}'),
+        2 => Some('\u{07FF}'),
+        3 => Some('\u{FFFF}'),
+        _ => Some('\u{10FFFF}'),
+    }
+}
+
+/// Returns the number of Unicode scalar values whose UTF-8 encoding occupies at most `max_width`
+/// bytes.
+#[must_use]
+pub(crate) fn utf8_width_prefix_count(max_width: usize) -> u32 {
+    match max_width {
+        0 => 0,
+        1 => UTF8_MAX_1_BYTE_COUNT,
+        2 => UTF8_MAX_2_BYTE_COUNT,
+        3 => UTF8_MAX_3_BYTE_COUNT,
+        _ => NUM_VALID_CODEPOINTS,
+    }
+}
 
 /// Maps a `char` to a `u32` in a contiguous range `[0, NUM_VALID_CODEPOINTS)` by
 /// shifting down code points above the UTF-16 surrogate range (`0xD800..=0xDFFF`).
@@ -395,6 +424,7 @@ pub(crate) fn iterations_to_hit_all(num_cases: usize, hit_probability: f64) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use googletest::prelude::*;
     use rand::{
         rngs::{SmallRng, SysRng},
         SeedableRng,
@@ -604,6 +634,25 @@ mod tests {
 
         assert_eq!(map_char_to_int('\u{10FFFF}'), NUM_VALID_CODEPOINTS - 1);
         assert_eq!(map_int_to_char(NUM_VALID_CODEPOINTS - 1), '\u{10FFFF}');
+    }
+
+    #[gtest]
+    fn test_utf8_width_helpers() {
+        expect_that!(max_char_for_utf8_width(0), none());
+        expect_that!(utf8_width_prefix_count(0), eq(0));
+
+        for width in 1..=4 {
+            let max_ch = max_char_for_utf8_width(width)
+                .expect("max_char_for_utf8_width(width) should be Some for width >= 1");
+            expect_that!(max_ch.len_utf8(), eq(width));
+            let prefix_count = utf8_width_prefix_count(width);
+            expect_that!(map_int_to_char(prefix_count - 1), eq(max_ch));
+            if width < 4 {
+                expect_that!(map_int_to_char(prefix_count).len_utf8(), eq(width + 1));
+            }
+        }
+        expect_that!(max_char_for_utf8_width(10), some(eq('\u{10FFFF}')));
+        expect_that!(utf8_width_prefix_count(10), eq(NUM_VALID_CODEPOINTS));
     }
 
     #[test]

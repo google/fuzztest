@@ -14,15 +14,18 @@
 
 use super::utility::map_char_to_int;
 use super::utility::map_int_to_char;
+use super::utility::max_char_for_utf8_width;
 use super::utility::mutate_float;
 use super::utility::mutate_integer;
 use super::utility::shrink_towards;
 use super::utility::SpecialValues;
+use super::CharDomain;
 use super::Domain;
 use super::ReversibleDomain;
 use std::fmt::Display;
 
 use anyhow;
+use rand::Rng;
 use rand::RngExt;
 
 /// Generates values of type `T` in a given range.
@@ -383,6 +386,62 @@ impl Domain for InRange<char> {
             );
         }
         Ok(())
+    }
+}
+
+impl CharDomain for InRange<char> {
+    fn init_with_max_width(
+        &mut self,
+        rng: &mut dyn Rng,
+        max_width: usize,
+    ) -> anyhow::Result<Option<char>> {
+        let Some(max_width_char) = max_char_for_utf8_width(max_width) else {
+            return Ok(None);
+        };
+        if self.lower > max_width_char {
+            return Ok(None);
+        }
+        if max_width >= 4 || self.upper <= max_width_char {
+            return self.init(rng).map(Some);
+        }
+
+        // Here `max_width` is in `1..=3` and `self.lower <= max_width_char < self.upper`, so
+        // `effective_upper = max_width_char` strictly satisfies `self.lower <= effective_upper < self.upper`.
+        let effective_upper = max_width_char;
+
+        let default_specials = <char as SpecialValues>::get();
+        let all_specials_count =
+            2usize + default_specials.iter().filter(|&&v| v > self.lower && v < self.upper).count();
+        // `self.lower` always fits (`<= effective_upper`) and `self.upper` never fits.
+        let fitting_specials_count = 1usize
+            + default_specials.iter().filter(|&&v| v > self.lower && v <= effective_upper).count();
+
+        let total_range_size =
+            u64::from(map_char_to_int(self.upper) - map_char_to_int(self.lower)) + 1;
+        let fitting_range_size =
+            u64::from(map_char_to_int(effective_upper) - map_char_to_int(self.lower)) + 1;
+
+        // Exact conditional of InRange<char>::init (1/5 specials, 4/5 uniform) scaled by
+        // `5 * all_specials_count * total_range_size`.
+        let weight_specials = (fitting_specials_count as u64) * total_range_size;
+        let weight_uniform = 4 * (all_specials_count as u64) * fitting_range_size;
+        let draw = rng.random_range(0..(weight_specials + weight_uniform));
+        if draw < weight_specials {
+            let idx = (draw / total_range_size) as usize;
+            let ch = if idx == 0 {
+                self.lower
+            } else {
+                default_specials
+                    .iter()
+                    .copied()
+                    .filter(|&v| v > self.lower && v <= effective_upper)
+                    .nth(idx - 1)
+                    .expect("idx < fitting_specials_count guarantees a matching special")
+            };
+            Ok(Some(ch))
+        } else {
+            Ok(Some(rng.random_range(self.lower..=effective_upper)))
+        }
     }
 }
 
@@ -776,5 +835,100 @@ mod tests {
     fn test_in_range_seed_provider_out_of_bounds_panics_on_init() {
         let mut domain = InRange::<i32>::new(10, 20).with_seed_provider(|| vec![25]);
         let _ = domain.init(&mut get_rng());
+    }
+
+    #[gtest]
+    fn test_in_range_char_init_with_max_width() {
+        let mut rng = get_rng();
+
+        // Singleton ASCII and singleton emoji edge cases across widths 0..=4.
+        let mut singleton_ascii = InRange::new('a', 'a');
+        expect_that!(singleton_ascii.init_with_max_width(&mut rng, 0), ok(eq(&None)));
+        for width in 1..=4 {
+            expect_that!(singleton_ascii.init_with_max_width(&mut rng, width), ok(eq(&Some('a'))));
+        }
+
+        let mut singleton_emoji = InRange::new('🦀', '🦀');
+        for width in 0..=3 {
+            expect_that!(singleton_emoji.init_with_max_width(&mut rng, width), ok(eq(&None)));
+        }
+        expect_that!(singleton_emoji.init_with_max_width(&mut rng, 4), ok(eq(&Some('🦀'))));
+
+        // Fast path when upper already fits (['a', 'z'] with max_width = 2).
+        let mut ascii_fast = InRange::new('a', 'z');
+        for _ in 0..50 {
+            let ch = ascii_fast
+                .init_with_max_width(&mut rng, 2)
+                .expect("init_with_max_width should succeed")
+                .expect("ASCII range should yield a char for max_width=2");
+            expect_that!(ch, all!(ge('a'), le('z')));
+        }
+
+        // Single 1-byte endpoint '\u{007F}' inside ['\u{007F}', '\u{10FFFF}']: must always
+        // succeed in one O(1) call and return Some('\u{007F}').
+        let mut single_ascii = InRange::new('\u{007F}', '\u{10FFFF}');
+        expect_that!(single_ascii.init_with_max_width(&mut rng, 0), ok(eq(&None)));
+        for _ in 0..100 {
+            expect_that!(single_ascii.init_with_max_width(&mut rng, 1), ok(eq(&Some('\u{007F}'))));
+        }
+
+        // 4-byte emoji range returns None immediately for max_width <= 3 and Some for >= 4.
+        let mut emojis = InRange::new('\u{1F600}', '\u{1F64F}');
+        for width in 0..=3 {
+            expect_that!(emojis.init_with_max_width(&mut rng, width), ok(eq(&None)));
+        }
+        for _ in 0..20 {
+            let ch = emojis
+                .init_with_max_width(&mut rng, 4)
+                .expect("init_with_max_width should succeed")
+                .expect("emoji range should yield a char for max_width=4");
+            expect_that!(ch, all!(ge('\u{1F600}'), le('\u{1F64F}')));
+        }
+
+        // Cross-width range ['a', '\u{07FF}'] with max_width = 1 hits both specials ('a', '~')
+        // and non-special ASCII, never returning 2-byte chars.
+        let mut cross = InRange::new('a', '\u{07FF}');
+        let mut saw_a = false;
+        let mut saw_tilde = false;
+        let mut saw_other = false;
+        for _ in 0..iterations_to_hit_all(3, 0.1) {
+            let ch = cross
+                .init_with_max_width(&mut rng, 1)
+                .expect("init_with_max_width should succeed")
+                .expect("cross range should yield a char for max_width=1");
+            expect_that!(ch.len_utf8(), eq(1));
+            expect_that!(ch, all!(ge('a'), le('\u{007F}')));
+            if ch == 'a' {
+                saw_a = true;
+            } else if ch == '~' {
+                saw_tilde = true;
+            } else {
+                saw_other = true;
+            }
+        }
+        expect_true!(saw_a, "cross range should hit lower special 'a'");
+        expect_true!(saw_tilde, "cross range should hit fitting default special '~'");
+        expect_true!(saw_other, "cross range should hit non-special ASCII chars");
+
+        // Surrogate-gap straddling range ['\u{D700}', '\u{10FFFF}'] at max_width = 3 exercises
+        // surrogate compaction (`0xD800..=0xDFFF`) and `effective_upper = '\u{FFFF}'`.
+        let mut surrogate_cross = InRange::new('\u{D700}', '\u{10FFFF}');
+        let mut saw_lower = false;
+        let mut saw_non_lower = false;
+        for _ in 0..iterations_to_hit_all(2, 0.1) {
+            let ch = surrogate_cross
+                .init_with_max_width(&mut rng, 3)
+                .expect("init_with_max_width should succeed")
+                .expect("surrogate-crossing range should yield a char for max_width=3");
+            expect_that!(ch.len_utf8(), le(3));
+            expect_that!(ch, all!(ge('\u{D700}'), le('\u{FFFF}')));
+            if ch == '\u{D700}' {
+                saw_lower = true;
+            } else {
+                saw_non_lower = true;
+            }
+        }
+        expect_true!(saw_lower, "surrogate-crossing range should hit lower special U+D700");
+        expect_true!(saw_non_lower, "surrogate-crossing range should hit chars above U+D700");
     }
 }

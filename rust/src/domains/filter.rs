@@ -16,8 +16,9 @@ use std::fmt;
 
 use anyhow;
 use anyhow::Context;
+use rand::Rng;
 
-use super::{Domain, ReversibleDomain};
+use super::{CharDomain, Domain, ReversibleDomain};
 
 /// Maximum number of rejection-sampling attempts in [`Filter::init`] and [`Filter::mutate`]
 /// before returning an error.
@@ -179,6 +180,35 @@ where
 {
     fn to_unvalidated_corpus_value(&self, value: T) -> anyhow::Result<Self::CorpusValue> {
         self.inner.to_unvalidated_corpus_value(value)
+    }
+}
+
+impl<D, P> CharDomain for Filter<D, P>
+where
+    D: CharDomain,
+    P: Fn(&char) -> bool,
+{
+    fn init_with_max_width(
+        &mut self,
+        rng: &mut dyn Rng,
+        max_width: usize,
+    ) -> anyhow::Result<Option<char>> {
+        if max_width == 0 {
+            return Ok(None);
+        }
+        if max_width >= 4 {
+            let corpus_val = self.init(rng)?;
+            return self.corpus_to_user_value(&corpus_val).map(Some);
+        }
+        for _ in 0..MAX_FILTER_ATTEMPTS {
+            let Some(ch) = self.inner.init_with_max_width(rng, max_width)? else {
+                return Ok(None);
+            };
+            if (self.predicate)(&ch) {
+                return Ok(Some(ch));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -578,5 +608,44 @@ mod tests {
         expect_that!(domain.corpus_to_user_value(&corpus_val).unwrap(), eq("hello!"));
         expect_that!(domain.validate_corpus_value(&String::from("ok")), ok(anything()));
         expect_that!(domain.validate_corpus_value(&String::new()), err(anything()));
+    }
+
+    #[gtest]
+    fn test_filter_char_domain_init_with_max_width() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut rng = get_rng();
+
+        let mut no_a = InRange::new('a', 'c').filter(|c| *c != 'a');
+        expect_that!(no_a.init_with_max_width(&mut rng, 0), ok(eq(&None)));
+        for _ in 0..50 {
+            let ch = no_a
+                .init_with_max_width(&mut rng, 1)
+                .expect("init_with_max_width should succeed")
+                .expect("filtered range should yield 'b' or 'c'");
+            expect_that!(ch, any!(eq('b'), eq('c')));
+        }
+
+        // Filtering out all 1-byte chars exhausts MAX_FILTER_ATTEMPTS at max_width = 1 and
+        // returns Ok(None) so StrOf can backtrack to wider characters.
+        let mut non_ascii = Arbitrary::<char>::default().filter(|c| !c.is_ascii());
+        expect_that!(non_ascii.init_with_max_width(&mut rng, 1), ok(eq(&None)));
+
+        // When the inner domain returns Ok(None) directly (emoji-only at max_width = 1),
+        // Filter short-circuits in 1 attempt with 0 predicate invocations.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let mut short_circuit = InRange::new('\u{1F600}', '\u{1F64F}').filter(move |_| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            true
+        });
+        expect_that!(short_circuit.init_with_max_width(&mut rng, 1), ok(eq(&None)));
+        expect_that!(calls.load(Ordering::SeqCst), eq(0));
+
+        // When max_width >= 4, an unsatisfiable predicate propagates Filter::init's Err instead
+        // of returning Ok(None).
+        let mut impossible = InRange::new('a', 'z').filter(|_| false);
+        expect_that!(impossible.init_with_max_width(&mut rng, 4), err(anything()));
     }
 }
