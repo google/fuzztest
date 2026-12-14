@@ -48,6 +48,7 @@ namespace fuzztest {
 namespace {
 
 using ::fuzztest::internal::ProtoExtender;
+using ::fuzztest::internal::SingleInt32Field;
 using ::fuzztest::internal::TestProtobuf;
 using ::fuzztest::internal::TestProtobuf_Enum;
 using ::fuzztest::internal::TestProtobufWithExtension;
@@ -683,6 +684,106 @@ TEST(ProtocolBuffer, CountNumberOfFieldsCorrect) {
   EXPECT_EQ(domain.CountNumberOfFields(
                 corpus_v_initizalize_one_repeated_proto_2.value()),
             32);
+}
+
+TEST(ProtocolBuffer, MutateSelectedFieldMutatesDirectDomain) {
+  absl::BitGen bitgen;
+  TestProtobuf proto;
+  auto domain = Arbitrary<TestProtobuf>();
+  auto corpus = domain.FromValue(proto);
+  ASSERT_TRUE(corpus.has_value());
+
+  const uint64_t n_fields = domain.CountNumberOfFields(*corpus);
+  ASSERT_GT(n_fields, 0);
+  int mutated_fields = 0;
+  for (uint64_t k = 1; k <= n_fields; ++k) {
+    auto v = *corpus;
+    EXPECT_EQ(
+        domain.MutateSelectedField(v, bitgen, {}, /*only_shrink=*/false, k), k)
+        << "k=" << k;
+    if (!google::protobuf::util::MessageDifferencer::Equals(domain.GetValue(v), proto)) {
+      ++mutated_fields;
+    }
+  }
+  EXPECT_GT(mutated_fields, 0);
+}
+
+TEST(ProtocolBuffer, MutateSelectedFieldPropagatesOnlyShrink) {
+  absl::BitGen bitgen;
+  Domain<SingleInt32Field> domain =
+      Arbitrary<SingleInt32Field>().WithFieldAlwaysSet("i32");
+
+  SingleInt32Field nonzero;
+  nonzero.set_i32(42);
+  auto nonzero_corpus = domain.FromValue(nonzero);
+  ASSERT_TRUE(nonzero_corpus.has_value());
+  EXPECT_EQ(domain.MutateSelectedField(*nonzero_corpus, bitgen, {},
+                                       /*only_shrink=*/true,
+                                       /*selected_field_index=*/1),
+            1);
+  const SingleInt32Field shrunk = domain.GetValue(*nonzero_corpus);
+  EXPECT_TRUE(shrunk.has_i32());
+  EXPECT_THAT(shrunk.i32(), IsInClosedRange(0, 41));
+
+  SingleInt32Field zero;
+  zero.set_i32(0);
+  auto zero_corpus = domain.FromValue(zero);
+  ASSERT_TRUE(zero_corpus.has_value());
+  EXPECT_EQ(domain.MutateSelectedField(*zero_corpus, bitgen, {},
+                                       /*only_shrink=*/true,
+                                       /*selected_field_index=*/1),
+            1);
+  const SingleInt32Field after_shrink = domain.GetValue(*zero_corpus);
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(after_shrink, zero))
+      << after_shrink.DebugString();
+
+  EXPECT_EQ(domain.MutateSelectedField(*zero_corpus, bitgen, {},
+                                       /*only_shrink=*/false,
+                                       /*selected_field_index=*/1),
+            1);
+  const SingleInt32Field mutated = domain.GetValue(*zero_corpus);
+  EXPECT_FALSE(google::protobuf::util::MessageDifferencer::Equals(mutated, zero))
+      << mutated.DebugString();
+}
+
+TEST(ProtocolBuffer, MutateSelectedFieldWorksThroughOptionalOf) {
+  absl::BitGen bitgen;
+  SingleInt32Field proto;
+  proto.set_i32(42);
+  auto domain = OptionalOf(Arbitrary<SingleInt32Field>());
+  auto corpus = domain.FromValue(proto);
+  ASSERT_TRUE(corpus.has_value());
+
+  EXPECT_EQ(domain.MutateSelectedField(*corpus, bitgen, {},
+                                       /*only_shrink=*/false,
+                                       /*selected_field_index=*/1),
+            1);
+
+  const std::optional<SingleInt32Field> mutated = domain.GetValue(*corpus);
+  ASSERT_TRUE(mutated.has_value());
+  EXPECT_FALSE(google::protobuf::util::MessageDifferencer::Equals(*mutated, proto))
+      << mutated->DebugString();
+}
+
+TEST(ProtocolBuffer, MutateSelectedFieldWorksThroughVectorOf) {
+  absl::BitGen bitgen;
+  SingleInt32Field proto;
+  proto.set_i32(42);
+  auto domain = VectorOf(Arbitrary<SingleInt32Field>()).WithSize(2);
+  auto corpus = domain.FromValue({proto, proto});
+  ASSERT_TRUE(corpus.has_value());
+
+  EXPECT_EQ(domain.MutateSelectedField(*corpus, bitgen, {},
+                                       /*only_shrink=*/false,
+                                       /*selected_field_index=*/2),
+            2);
+
+  const std::vector<SingleInt32Field> mutated = domain.GetValue(*corpus);
+  ASSERT_THAT(mutated, SizeIs(2));
+  EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(mutated[0], proto))
+      << mutated[0].DebugString();
+  EXPECT_FALSE(google::protobuf::util::MessageDifferencer::Equals(mutated[1], proto))
+      << mutated[1].DebugString();
 }
 
 auto FieldNameHasSubstr(absl::string_view field_name) {
