@@ -71,6 +71,9 @@ class Centipede {
   // Main loop.
   void FuzzingLoop();
 
+  // Returns the number of input metadata entries written by this instance.
+  size_t num_saved_input_metadata() const { return num_saved_input_metadata_; }
+
   // Saves the sharded corpus into `dir`, one file per input.
   static void CorpusToFiles(const Environment &env, std::string_view dir);
   // Exports the corpus from `dir` (one file per input) into the sharded corpus.
@@ -271,6 +274,9 @@ class Centipede {
   // owned.
   const absl::flat_hash_map<std::string, ByteArray>* absl_nullable
       initial_input_metadata_ = nullptr;
+
+  // Number of input metadata entries written by this instance.
+  size_t num_saved_input_metadata_ = 0;
 
   // Resource usage stats collection & reporting.
   RUsageProfiler rusage_profiler_;

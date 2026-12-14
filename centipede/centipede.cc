@@ -514,6 +514,7 @@ bool Centipede::RunBatch(absl::Span<const MutantRef> mutants,
       if (!metadata.empty()) {
         FUZZTEST_CHECK_OK(outputs.unconditional_metadata->Write(
             PackInputMetadataAndHash(inputs[i], metadata)));
+        ++num_saved_input_metadata_;
       }
     }
   }
@@ -627,6 +628,7 @@ bool Centipede::RunBatch(absl::Span<const MutantRef> mutants,
       if (outputs.metadata != nullptr && !result.metadata().empty()) {
         FUZZTEST_CHECK_OK(outputs.metadata->Write(
             PackInputMetadataAndHash(inputs[i], result.metadata())));
+        ++num_saved_input_metadata_;
       }
       if (!env_.corpus_dir.empty() && !env_.corpus_dir[0].empty()) {
         WriteToLocalHashedFileInDir(env_.corpus_dir[0], inputs[i]);
@@ -992,6 +994,7 @@ void Centipede::MergeFromOtherCorpus(std::string_view merge_from_dir,
         }
         FUZZTEST_CHECK_OK(metadata_appender->Write(
             PackInputMetadataAndHash(input, metadata)));
+        ++num_saved_input_metadata_;
       }
     }
     FUZZTEST_LOG(INFO) << "Merge: " << (new_corpus_size - initial_corpus_size)

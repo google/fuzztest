@@ -520,6 +520,18 @@ CENTIPEDE_FLAG(std::string, fuzztest_workdir_root, "",
                "The root directory for Centipede workdirs for working on the "
                "corpus database.")
 CENTIPEDE_FLAG(
+    bool, fuzztest_save_input_metadata, false,
+    "If set, save sharded input-metadata.* files from workdir under "
+    "<workdir_root>/<fuzztest_binary_identifier>/input-metadata/<test_name>/ "
+    "(where <workdir_root> falls back to <fuzztest_corpus_database> when "
+    "empty).")
+CENTIPEDE_FLAG(
+    bool, fuzztest_load_input_metadata, false,
+    "If set, load sharded input-metadata.* files (read-only) from "
+    "<workdir_root>/<fuzztest_binary_identifier>/input-metadata/<test_name>/ "
+    "(where <workdir_root> falls back to <fuzztest_corpus_database> when "
+    "empty) and pass matching metadata back before execution.")
+CENTIPEDE_FLAG(
     std::string, read_only_input_metadata_dir, "",
     "If non-empty, load sharded input-metadata.* files (read-only) from this "
     "directory and pass matching metadata back before execution.")

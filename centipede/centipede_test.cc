@@ -2824,5 +2824,267 @@ TEST(Centipede, RerunFallsBackToInboundMetadataInCorpus) {
   EXPECT_FALSE(callbacks.mutated_empty_metadata_.contains(input));
 }
 
+TEST(Centipede, SaveInputMetadataCopiesFromCallerWorkdirAndPreservesOnTimeout) {
+  TempDir db_dir{test_info_->name(), "db"};
+  TempDir caller_workdir{test_info_->name(), "workdir"};
+
+  const std::filesystem::path test_db_dir =
+      db_dir.path() / "bin_id" / "Suite.Test";
+  const std::filesystem::path regression_dir = test_db_dir / "regression";
+  std::filesystem::create_directories(regression_dir);
+  const ByteArray seed_input1 = {7};
+  const ByteArray seed_input2 = {8};
+  WriteToLocalFile((regression_dir / "seed1").string(), seed_input1);
+  WriteToLocalFile((regression_dir / "seed2").string(), seed_input2);
+
+  Environment env;
+  env.log_level = 0;
+  env.binary = "fake_binary";
+  // Include non-normalized path segments to verify shard matching uses
+  // basenames rather than a raw prefix match against `env.workdir`.
+  env.workdir = caller_workdir.path().string() + "/./";
+  env.fuzztest_corpus_database = db_dir.path().string();
+  env.fuzztest_binary_identifier = "bin_id";
+  env.test_name = "Suite.Test";
+  env.fuzztest_configuration = "(null)";
+  env.fuzztest_time_limit_per_test = absl::Seconds(10);
+  env.fuzztest_only_replay = true;
+  env.fuzztest_save_input_metadata = true;
+  env.load_shards_only = true;
+  env.batch_size = 1;
+  env.populate_binary_info = false;
+  env.require_pc_table = false;
+
+  {
+    InputMetadataCallbacks callbacks(env);
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  }
+
+  const std::filesystem::path saved_dir =
+      db_dir.path() / "bin_id" / "input-metadata" / "Suite.Test";
+  const auto expected_metadata =
+      UnorderedElementsAre(Pair(Hash(seed_input1), ByteArray{'m', 7}),
+                           Pair(Hash(seed_input2), ByteArray{'m', 8}));
+  EXPECT_THAT(ReadInputMetadataFromDir(saved_dir.string()), expected_metadata);
+  // Caller-supplied --workdir must keep its input-metadata shards (copied, not
+  // renamed away).
+  EXPECT_THAT(ReadInputMetadataFromDir(caller_workdir.path().string()),
+              expected_metadata);
+
+  // If a subsequent replay times out mid-way (after 1 of 2 inputs with
+  // batch_size=1), Centipede must fail and preserve the prior complete baseline
+  // in `saved_dir`.
+  class TimeoutCallbacks : public InputMetadataCallbacks {
+   public:
+    TimeoutCallbacks(const Environment& env, StopCondition& stop_condition)
+        : InputMetadataCallbacks(env),
+          external_stop_condition_(stop_condition) {}
+
+    bool Execute(std::string_view binary, absl::Span<const ByteSpan> inputs,
+                 absl::Span<const ByteSpan> metadata,
+                 BatchResult& batch_result) override {
+      external_stop_condition_.SetStopTime(absl::InfinitePast());
+      return InputMetadataCallbacks::Execute(binary, inputs, metadata,
+                                             batch_result);
+    }
+
+   private:
+    StopCondition& external_stop_condition_;
+  };
+
+  TempDir timeout_workdir{test_info_->name(), "timeout_workdir"};
+  env.workdir = timeout_workdir.path().string();
+  StopCondition stop_condition;
+  TimeoutCallbacks timeout_callbacks(env, stop_condition);
+  timeout_callbacks.emit_metadata_ = false;
+  NonOwningCallbacksFactory timeout_factory(timeout_callbacks);
+  EXPECT_EQ(CentipedeMain(env, timeout_factory, &stop_condition), EXIT_FAILURE);
+  EXPECT_EQ(timeout_callbacks.received_metadata_.size(), 1);
+  EXPECT_THAT(ReadInputMetadataFromDir(saved_dir.string()), expected_metadata);
+}
+
+TEST(Centipede,
+     LoadInputMetadataResolvesWorkdirRootAndPreservesExplicitOverride) {
+  TempDir db_dir{test_info_->name(), "db"};
+  TempDir workdir_root{test_info_->name(), "workdir_root"};
+  TempDir override_dir{test_info_->name(), "override"};
+
+  const ByteArray seed_input = {7};
+  const ByteArray workdir_root_meta = {'w', 'r'};
+  const ByteArray override_meta = {'o', 'v'};
+
+  const std::filesystem::path test_db_dir =
+      db_dir.path() / "bin_id" / "Suite.Test";
+  std::filesystem::create_directories(test_db_dir / "regression");
+  std::filesystem::create_directories(test_db_dir / "crashing");
+  WriteToLocalFile((test_db_dir / "regression" / "seed").string(), seed_input);
+  WriteToLocalFile((test_db_dir / "crashing" / "crash_id").string(),
+                   seed_input);
+
+  // Populate default input-metadata dir under non-empty `fuzztest_workdir_root`
+  // and a distinct explicit `read_only_input_metadata_dir`.
+  const std::filesystem::path default_meta_dir =
+      workdir_root.path() / "bin_id" / "input-metadata" / "Suite.Test";
+  std::filesystem::create_directories(default_meta_dir);
+  {
+    const WorkDir wd{default_meta_dir.string(), "", "", 0};
+    auto writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(writer->Open(wd.InputMetadataFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(
+        writer->Write(PackInputMetadataAndHash(seed_input, workdir_root_meta)));
+    FUZZTEST_CHECK_OK(writer->Close());
+  }
+  {
+    const WorkDir wd{override_dir.path().string(), "", "", 0};
+    auto writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(writer->Open(wd.InputMetadataFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(
+        writer->Write(PackInputMetadataAndHash(seed_input, override_meta)));
+    FUZZTEST_CHECK_OK(writer->Close());
+  }
+
+  auto make_base_env = [&](std::string workdir) {
+    Environment env;
+    env.log_level = 0;
+    env.binary = "fake_binary";
+    env.workdir = std::move(workdir);
+    env.fuzztest_corpus_database = db_dir.path().string();
+    env.fuzztest_workdir_root = workdir_root.path().string();
+    env.fuzztest_binary_identifier = "bin_id";
+    env.test_name = "Suite.Test";
+    env.fuzztest_configuration = "(null)";
+    env.fuzztest_time_limit_per_test = absl::Seconds(10);
+    env.fuzztest_only_replay = true;
+    env.fuzztest_load_input_metadata = true;
+    env.load_shards_only = true;
+    env.populate_binary_info = false;
+    env.require_pc_table = false;
+    return env;
+  };
+
+  // UpdateCorpusDatabase(): default resolution uses `fuzztest_workdir_root`.
+  {
+    TempDir run_workdir{test_info_->name(), "update_default"};
+    Environment env = make_base_env(run_workdir.path().string());
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+    EXPECT_THAT(callbacks.received_metadata_,
+                UnorderedElementsAre(Pair(seed_input, workdir_root_meta)));
+  }
+
+  // UpdateCorpusDatabase(): explicit `read_only_input_metadata_dir` wins.
+  {
+    TempDir run_workdir{test_info_->name(), "update_override"};
+    Environment env = make_base_env(run_workdir.path().string());
+    env.read_only_input_metadata_dir = override_dir.path().string();
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+    EXPECT_THAT(callbacks.received_metadata_,
+                UnorderedElementsAre(Pair(seed_input, override_meta)));
+  }
+
+  // ReplayCrash(): default resolution uses `fuzztest_workdir_root`.
+  {
+    TempDir run_workdir{test_info_->name(), "replay_default"};
+    Environment env = make_base_env(run_workdir.path().string());
+    env.replay_crash = true;
+    env.crash_id = "crash_id";
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+    EXPECT_THAT(callbacks.received_metadata_,
+                UnorderedElementsAre(Pair(seed_input, workdir_root_meta)));
+  }
+
+  // ReplayCrash(): explicit `read_only_input_metadata_dir` wins.
+  {
+    TempDir run_workdir{test_info_->name(), "replay_override"};
+    Environment env = make_base_env(run_workdir.path().string());
+    env.replay_crash = true;
+    env.crash_id = "crash_id";
+    env.read_only_input_metadata_dir = override_dir.path().string();
+    InputMetadataCallbacks callbacks(env);
+    callbacks.emit_metadata_ = false;
+    NonOwningCallbacksFactory factory(callbacks);
+    EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+    EXPECT_THAT(callbacks.received_metadata_,
+                UnorderedElementsAre(Pair(seed_input, override_meta)));
+  }
+}
+
+TEST(Centipede, SaveInputMetadataRestartsFromScratchOnMatchingExecutionId) {
+  TempDir db_dir{test_info_->name(), "db"};
+  TempDir workdir_root{test_info_->name(), "workdir_root"};
+
+  const ByteArray seed_input = {7};
+  const std::filesystem::path regression_dir =
+      db_dir.path() / "bin_id" / "Suite.Test" / "regression";
+  std::filesystem::create_directories(regression_dir);
+  WriteToLocalFile((regression_dir / "seed").string(), seed_input);
+
+  Environment env;
+  env.log_level = 0;
+  env.binary = "fake_binary";
+  env.binary_name = "fake_binary";
+  env.binary_hash = "fake_hash";
+  env.fuzztest_corpus_database = db_dir.path().string();
+  env.fuzztest_workdir_root = workdir_root.path().string();
+  env.fuzztest_binary_identifier = "bin_id";
+  env.test_name = "Suite.Test";
+  env.fuzztest_configuration = "(null)";
+  env.fuzztest_execution_id = "exec-1";
+  env.fuzztest_time_limit_per_test = absl::Seconds(10);
+  env.fuzztest_only_replay = true;
+  env.fuzztest_save_input_metadata = true;
+  env.load_shards_only = true;
+  env.populate_binary_info = false;
+  env.require_pc_table = false;
+
+  // Simulate an interrupted run with matching execution_id and pre-existing
+  // corpus + features (without input-metadata.*). If Centipede resumed instead
+  // of restarting from scratch, `LoadShard()` would skip `Rerun()` and save no
+  // metadata.
+  const std::filesystem::path base_workdir =
+      workdir_root.path() / "bin_id" / "workdir-replay.000";
+  const std::filesystem::path test_workdir = base_workdir / "Suite.Test";
+  const WorkDir stale_wd{test_workdir.string(), env.binary_name,
+                         env.binary_hash, 0};
+  std::filesystem::create_directories(stale_wd.CoverageDirPath());
+  WriteToLocalFile((base_workdir / "Suite.Test.execution_id").string(),
+                   env.fuzztest_execution_id);
+  {
+    auto corpus_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        corpus_writer->Open(stale_wd.CorpusFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(corpus_writer->Write(seed_input));
+    FUZZTEST_CHECK_OK(corpus_writer->Close());
+
+    auto features_writer = DefaultBlobFileWriterFactory();
+    FUZZTEST_CHECK_OK(
+        features_writer->Open(stale_wd.FeaturesFilePaths().Shard(0), "w"));
+    FUZZTEST_CHECK_OK(features_writer->Write(PackFeaturesAndHash(
+        seed_input, {feature_domains::kPCs.ConvertToMe(7)})));
+    FUZZTEST_CHECK_OK(features_writer->Close());
+  }
+
+  InputMetadataCallbacks callbacks(env);
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+
+  const std::filesystem::path saved_dir =
+      workdir_root.path() / "bin_id" / "input-metadata" / "Suite.Test";
+  EXPECT_THAT(ReadInputMetadataFromDir(saved_dir.string()),
+              UnorderedElementsAre(Pair(Hash(seed_input), ByteArray{'m', 7})));
+  EXPECT_FALSE(std::filesystem::exists(test_workdir));
+  EXPECT_TRUE(
+      std::filesystem::exists(base_workdir / "Suite.Test.execution_id"));
+}
+
 }  // namespace
 }  // namespace fuzztest::internal

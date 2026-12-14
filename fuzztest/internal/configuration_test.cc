@@ -43,7 +43,9 @@ MATCHER_P(IsOkAndEquals, config, "") {
              other->crashing_input_to_reproduce &&
          config.replay_crash_attempts == other->replay_crash_attempts &&
          config.reproduction_command_template ==
-             other->reproduction_command_template;
+             other->reproduction_command_template &&
+         config.save_input_metadata == other->save_input_metadata &&
+         config.load_input_metadata == other->load_input_metadata;
 }
 
 TEST(ConfigurationTest,
@@ -106,7 +108,9 @@ TEST(ConfigurationTest,
                               "centipede_command",
                               "crashing_input_to_reproduce",
                               /*replay_crash_attempts=*/20,
-                              "reproduction_command_template"};
+                              "reproduction_command_template",
+                              /*save_input_metadata=*/true,
+                              /*load_input_metadata=*/true};
 
   EXPECT_THAT(Configuration::Deserialize(configuration.Serialize()),
               IsOkAndEquals(configuration));
