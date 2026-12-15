@@ -20,6 +20,7 @@
 #include <deque>
 #include <list>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -34,6 +35,8 @@
 #include "absl/random/random.h"
 #include "./fuzztest/domain_core.h"
 #include "./domain_tests/domain_testing.h"
+#include "./fuzztest/internal/domains/container_mutation_helpers.h"
+#include "./fuzztest/internal/domains/in_range_impl.h"
 #include "./fuzztest/internal/domains/traversal_context.h"
 #include "./fuzztest/internal/table_of_recent_compares.h"
 
@@ -41,7 +44,10 @@ namespace fuzztest {
 namespace {
 
 using ::testing::Contains;
+using ::testing::Each;
 using ::testing::Gt;
+using ::testing::HasSubstr;
+using ::testing::Le;
 using ::testing::Not;
 using ::testing::SizeIs;
 using ::testing::UnorderedElementsAre;
@@ -367,6 +373,198 @@ TEST(Container, ValidatesMemoryDictionaryMutationForInnerDomain) {
 
   EXPECT_THAT(mutants, Contains(std::vector<uint8_t>{17, 31, 113, 71}));
   EXPECT_THAT(mutants, Not(Contains(std::vector<uint8_t>{129, 129, 129, 129})));
+}
+
+template <typename Domain>
+std::vector<std::string> MutateStringRepeatedly(
+    Domain& domain, const std::string& initial,
+    domain_implementor::MutationMetadata metadata, double hit_probability,
+    absl::BitGen& bitgen) {
+  const int iterations = IterationsToHitAll(/*num_cases=*/1, hit_probability);
+  std::vector<std::string> mutants;
+  mutants.reserve(iterations);
+  for (int i = 0; i < iterations; ++i) {
+    std::string mutant = initial;
+    domain.Mutate(mutant, bitgen, metadata, /*only_shrink=*/false);
+    mutants.push_back(std::move(mutant));
+  }
+  return mutants;
+}
+
+TEST(Container, ManualDictionaryWorksWithoutCmpTablesAndOnEmptyContainer) {
+  internal::TablesOfRecentCompares cmp_tables(/*compact=*/true);
+  absl::BitGen bitgen;
+  auto domain = Arbitrary<std::string>().WithDictionary({"MAGIC_TOKEN"});
+
+  EXPECT_THAT(MutateStringRepeatedly(domain, "abcd", {/*cmp_tables=*/nullptr},
+                                     /*hit_probability=*/1.0 / 8, bitgen),
+              Contains(HasSubstr("MAGIC_TOKEN")));
+  EXPECT_THAT(MutateStringRepeatedly(domain, "", {/*cmp_tables=*/nullptr},
+                                     /*hit_probability=*/1.0 / 8, bitgen),
+              Contains(HasSubstr("MAGIC_TOKEN")));
+  EXPECT_THAT(MutateStringRepeatedly(domain, "", {/*cmp_tables=*/&cmp_tables},
+                                     /*hit_probability=*/1.0 / 8, bitgen),
+              Contains(HasSubstr("MAGIC_TOKEN")));
+}
+
+TEST(Container, ManualDictionaryProviderIsDeferredUntilNonShrinkMutation) {
+  absl::BitGen bitgen;
+  int provider_calls = 0;
+  auto domain = Arbitrary<std::string>().WithDictionary([&]() {
+    ++provider_calls;
+    return std::vector<std::string>{"MAGIC_TOKEN"};
+  });
+  std::string shrink_val = "abcdef";
+  domain.Mutate(shrink_val, bitgen, /*metadata=*/{/*cmp_tables=*/nullptr},
+                /*only_shrink=*/true);
+  EXPECT_EQ(provider_calls, 0);
+
+  auto mutants = MutateStringRepeatedly(domain, "abcd",
+                                        /*metadata=*/{/*cmp_tables=*/nullptr},
+                                        /*hit_probability=*/1.0 / 4, bitgen);
+  EXPECT_EQ(provider_calls, 1);
+  EXPECT_THAT(mutants, Contains(HasSubstr("MAGIC_TOKEN")));
+}
+
+TEST(Container, ManualDictionaryIsSkippedWhenMaxSizeIsZero) {
+  absl::BitGen bitgen;
+  auto zero_domain = Arbitrary<std::string>().WithSize(0).WithDictionary({""});
+  std::string val;
+  for (int i = 0; i < 50; ++i) {
+    zero_domain.Mutate(val, bitgen, /*metadata=*/{/*cmp_tables=*/nullptr},
+                       /*only_shrink=*/false);
+    ASSERT_TRUE(val.empty()) << "iteration " << i;
+  }
+
+  // Lazy providers are not evaluated when max_size is 0, including under
+  // WithSoftMaxSize(0) with a non-empty value.
+  int provider_calls = 0;
+  auto provider = [&]() {
+    ++provider_calls;
+    return std::vector<std::string>{"NONEMPTY"};
+  };
+  auto zero_lazy_domain =
+      Arbitrary<std::string>().WithSize(0).WithDictionary(provider);
+  std::string lazy_val;
+  zero_lazy_domain.Mutate(lazy_val, bitgen,
+                          /*metadata=*/{/*cmp_tables=*/nullptr},
+                          /*only_shrink=*/false);
+  EXPECT_EQ(provider_calls, 0);
+  EXPECT_TRUE(lazy_val.empty());
+
+  auto soft_zero_domain =
+      Arbitrary<std::string>().WithSoftMaxSize(0).WithDictionary(provider);
+  std::string soft_val = "abcd";
+  soft_zero_domain.Mutate(soft_val, bitgen,
+                          /*metadata=*/{/*cmp_tables=*/nullptr},
+                          /*only_shrink=*/false);
+  EXPECT_EQ(provider_calls, 0);
+}
+
+TEST(Container, ManualDictionaryWithSoftMaxSizeAppliesWithoutGrowing) {
+  absl::BitGen bitgen;
+  auto domain =
+      Arbitrary<std::string>().WithSoftMaxSize(4).WithDictionary({"AB"});
+  auto mutants = MutateStringRepeatedly(domain, "12345678",
+                                        /*metadata=*/{/*cmp_tables=*/nullptr},
+                                        /*hit_probability=*/1.0 / 8, bitgen);
+  EXPECT_THAT(mutants, Each(SizeIs(Le(size_t{8}))));
+  EXPECT_THAT(mutants, Contains(HasSubstr("AB")));
+}
+
+TEST(Container, InsertPartRejectsWhenTargetExceedsMaxSize) {
+  // Under WithSoftMaxSize, `to.size()` can exceed `max_size`.
+  std::string over_max = "12345678";
+  EXPECT_FALSE(internal::InsertPart<false>(std::string("AB"), over_max, 0, 2, 0,
+                                           /*max_size=*/4));
+  EXPECT_EQ(over_max, "12345678");
+}
+
+TEST(Container, PermanentDictCandidateSavesEntryNotEntireContainer) {
+  absl::BitGen bitgen;
+  const internal::DictionaryEntry<std::string> entry{std::nullopt, "MAGIC123"};
+
+  std::string copy_val(200, 'A');
+  std::optional<internal::DictionaryEntry<std::string>> copy_cand;
+  EXPECT_TRUE(internal::CopyFromDictionaryEntry<false>(
+      entry, bitgen, copy_val, /*max_size=*/1000, copy_cand));
+  ASSERT_TRUE(copy_cand.has_value());
+  EXPECT_EQ(copy_cand->value, "MAGIC123");
+  EXPECT_THAT(copy_val, HasSubstr("MAGIC123"));
+
+  std::string insert_val(200, 'A');
+  std::optional<internal::DictionaryEntry<std::string>> insert_cand;
+  EXPECT_TRUE(internal::InsertFromDictionaryEntry<false>(
+      entry, bitgen, insert_val, /*max_size=*/1000, insert_cand));
+  ASSERT_TRUE(insert_cand.has_value());
+  EXPECT_EQ(insert_cand->value, "MAGIC123");
+  EXPECT_THAT(insert_val, HasSubstr("MAGIC123"));
+}
+
+TEST(Container, MemoryDictionaryMutationReturnsFalseWhenEmptyAndCmpTablesNull) {
+  absl::BitGen bitgen;
+  internal::ContainerDictionary<std::string> empty_temp;
+  internal::ContainerDictionary<std::string> empty_manual;
+  internal::ContainerDictionary<std::string> empty_perm;
+  std::optional<internal::DictionaryEntry<std::string>> cand;
+  std::string s = "abc";
+  EXPECT_FALSE(internal::MemoryDictionaryMutation(
+      s, bitgen, /*cmp_tables=*/nullptr, empty_temp, empty_manual, empty_perm,
+      cand, /*max_size=*/100));
+  EXPECT_EQ(s, "abc");
+  EXPECT_EQ(cand, std::nullopt);
+}
+
+class ToggleableByteDomain : public internal::InRangeImpl<uint8_t> {
+ public:
+  explicit ToggleableByteDomain(const bool* reject_high)
+      : internal::InRangeImpl<uint8_t>(10, 128), reject_high_(reject_high) {}
+  auto ValidateCorpusValue(uint8_t v) const {
+    return *reject_high_
+               ? internal::InRangeImpl<uint8_t>::ValidateCorpusValue(v)
+               : internal::InRangeImpl<uint8_t>::ValidateCorpusValue(10);
+  }
+
+ private:
+  const bool* reject_high_;
+};
+
+TEST(Container, RejectedDictionaryMutationClearsPermanentDictCandidate) {
+  absl::BitGen bitgen;
+  bool reject_high = true;
+  auto domain = VectorOf(ToggleableByteDomain(&reject_high));
+  const std::vector<uint8_t> base = {20, 30, 40, 50};
+  const std::vector<uint8_t> rejected_token = {200, 201, 202, 203};
+  const int iterations =
+      IterationsToHitAll(/*num_cases=*/1, /*hit_probability=*/1.0 / 8);
+
+  // Seed cmp_tables with an out-of-range token and call UpdateMemoryDictionary
+  // after each mutation; rejected mutations must not enter permanent_dict_.
+  {
+    internal::TablesOfRecentCompares cmp_tables(/*compact=*/true);
+    cmp_tables.GetMutable<0>().Insert(base.data(), rejected_token.data(),
+                                      base.size());
+    domain.UpdateMemoryDictionary(base, &cmp_tables);
+    for (int i = 0; i < iterations; ++i) {
+      std::vector<uint8_t> v = base;
+      domain.Mutate(v, bitgen, /*metadata=*/{/*cmp_tables=*/&cmp_tables},
+                    /*only_shrink=*/false);
+      ASSERT_OK(domain.ValidateCorpusValue(v)) << "phase 1 iteration " << i;
+      domain.UpdateMemoryDictionary(base, &cmp_tables);
+    }
+  }
+
+  // Relax validation and clear temporary_dict_; any byte > 128 now can only
+  // come from a leaked permanent_dict_ entry.
+  reject_high = false;
+  internal::TablesOfRecentCompares empty_cmp_tables(/*compact=*/true);
+  domain.UpdateMemoryDictionary(base, &empty_cmp_tables);
+  for (int i = 0; i < iterations; ++i) {
+    std::vector<uint8_t> v = base;
+    domain.Mutate(v, bitgen, /*metadata=*/{/*cmp_tables=*/&empty_cmp_tables},
+                  /*only_shrink=*/false);
+    ASSERT_THAT(v, Each(Le(uint8_t{128}))) << "phase 2 iteration " << i;
+  }
 }
 
 TEST(ContainerTest,

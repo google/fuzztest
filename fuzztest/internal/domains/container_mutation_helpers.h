@@ -82,7 +82,7 @@ bool InsertPart(const ContainerT& from, ContainerT& to,
       from_segment_start_offset + from_segment_size;
   if (from_segment_start_offset >= from.size() ||
       to_segment_start_offset > to.size() ||
-      from_segment_end_offset > from.size() ||
+      from_segment_end_offset > from.size() || to.size() > max_size ||
       from_segment_size > max_size - to.size())
     return mutated;
   mutated = true;
@@ -139,7 +139,7 @@ bool CopyFromDictionaryEntry(
       CopyPart<is_self>(dict_entry.value, val, 0, dict_entry.value.size(),
                         position_hint, max_size);
   if (mutated) {
-    permanent_dict_candidate = {position_hint, val};
+    permanent_dict_candidate = {position_hint, dict_entry.value};
   }
   return mutated;
 }
@@ -173,7 +173,7 @@ bool InsertFromDictionaryEntry(
       InsertPart<is_self>(dict_entry.value, val, 0, dict_entry.value.size(),
                           position_hint, max_size);
   if (mutated) {
-    permanent_dict_candidate = {position_hint, val};
+    permanent_dict_candidate = {position_hint, dict_entry.value};
   }
   return mutated;
 }
@@ -217,6 +217,7 @@ bool MemoryDictionaryMutation(
   const int dictionary_action_count =
       can_use_manual_dictionary + can_use_temporary_dictionary +
       can_use_permanent_dictionary + (cmp_tables == nullptr ? 0 : 1);
+  if (dictionary_action_count == 0) return false;
   int dictionary_action = absl::Uniform(prng, 0, dictionary_action_count);
   if (can_use_temporary_dictionary && dictionary_action-- == 0) {
     mutated = ApplyDictionaryMutationAndSavePermanentCandidate(
@@ -243,7 +244,7 @@ bool MemoryDictionaryMutation(
         });
   }
   // Pick entries from tables_of_recent_compares(TORC) directly.
-  if (dictionary_action-- == 0) {
+  if (cmp_tables != nullptr && dictionary_action-- == 0) {
     auto dictionary_entry = ContainerDictionary<ContainerT>::GetRandomTORCEntry(
         val, prng, *cmp_tables);
     if (dictionary_entry.has_value()) {
