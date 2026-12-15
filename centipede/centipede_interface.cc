@@ -463,14 +463,18 @@ DatabasePaths GetDatabasePaths(const Environment& env) {
   return GetDatabasePaths(env.fuzztest_corpus_database, env);
 }
 
-std::filesystem::path GetInputMetadataDir(const Environment& env) {
+std::filesystem::path GetBinaryInputMetadataDir(const Environment& env) {
   const auto workdir_root_path =
       env.fuzztest_workdir_root.empty()
           ? std::filesystem::path(env.fuzztest_corpus_database) /
                 env.fuzztest_binary_identifier
           : std::filesystem::path(env.fuzztest_workdir_root) /
                 env.fuzztest_binary_identifier;
-  return workdir_root_path / "input-metadata" / env.test_name;
+  return workdir_root_path / "input-metadata";
+}
+
+std::filesystem::path GetInputMetadataDir(const Environment& env) {
+  return GetBinaryInputMetadataDir(env) / env.test_name;
 }
 
 // Returns the coverage directories of the fuzz test in the seed corpus
@@ -571,6 +575,30 @@ void UpdateCorpusDatabase(Environment env,
                      << "\nFuzz test: " << env.test_name
                      << "\nBinary: " << env.binary
                      << "\nCorpus database: " << env.fuzztest_corpus_database;
+
+  // Validate corpus database and baseline input-metadata paths inside
+  // Centipede, where remote/CNS file support is linked (even when the test
+  // binary uses a separate Centipede controller binary).
+  if (env.fuzztest_save_input_metadata || env.fuzztest_load_input_metadata) {
+    FUZZTEST_QCHECK(RemotePathExists(env.fuzztest_corpus_database))
+        << "Corpus database " << env.fuzztest_corpus_database
+        << " does not exist.";
+  }
+  const auto input_metadata_dir = GetInputMetadataDir(env);
+  if (env.fuzztest_load_input_metadata &&
+      env.read_only_input_metadata_dir.empty()) {
+    const auto binary_input_metadata_dir = GetBinaryInputMetadataDir(env);
+    FUZZTEST_QCHECK(RemotePathExists(binary_input_metadata_dir.string()))
+        << "Input metadata directory " << binary_input_metadata_dir.string()
+        << " does not exist. Record input metadata with the same "
+           "--fuzztest_workdir_root first.";
+    if (!RemotePathExists(input_metadata_dir.string())) {
+      FUZZTEST_LOG(WARNING)
+          << "No input metadata directory " << input_metadata_dir.string()
+          << " for " << env.test_name << "; skipping replay for this test.";
+      return;
+    }
+  }
 
   // Step 1: Preliminary set up of test sharding, binary info, etc.
   const auto [test_shard_index, total_test_shards] = SetUpTestSharding();
@@ -737,7 +765,6 @@ void UpdateCorpusDatabase(Environment env,
     return;
   }
 
-  const auto input_metadata_dir = GetInputMetadataDir(env);
   if (env.fuzztest_load_input_metadata &&
       env.read_only_input_metadata_dir.empty()) {
     env.read_only_input_metadata_dir = input_metadata_dir.string();

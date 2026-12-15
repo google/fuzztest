@@ -79,7 +79,9 @@ cc_test(
         "@com_google_fuzztest//fuzztest/internal:type_support",
         "@googletest//:gtest_main",
         "@re2",
-    ],
+    ] + select({
+        "//conditions:default": [],
+    }),
 )
 
 # Must be run with `--config=fuzztest`, as it benchmarks fuzzing mode, which

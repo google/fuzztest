@@ -1282,15 +1282,14 @@ void Runtime::CheckDiffRecordsAtInputEnd() {
                             diff_undecodable_container_size_.has_value();
   if (diff_input_unparsable_) {
     diff_spinlock_.Unlock();
-    // The input was replaced by a substitute, which cannot be compared against
-    // the baseline of the original input. Without a baseline, the input was
-    // unparsable when recording too, and is skipped.
+    // Unparsable inputs cannot be compared against the baseline of the original
+    // input (and are not executed in diff mode). Without a baseline, the input
+    // was unparsable when recording too, and is skipped.
     if (has_baseline) {
       ReportDiffUsageError(
           "RecordOrDiff: the input has a baseline but could not be parsed by "
-          "the current FUZZ_TEST domains, so the counterexample below is a "
-          "substitute input. Did the signature or the domains of the test "
-          "change since the baseline was recorded?",
+          "the current FUZZ_TEST domains. Did the signature or the domains of "
+          "the test change since the baseline was recorded?",
           "RecordOrDiff unparsable input with baseline");
     }
     return;

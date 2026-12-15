@@ -1034,12 +1034,15 @@ TEST_F(GenericCommandLineInterfaceTest, RejectsInvalidDurationFlagUsage) {
     EXPECT_THAT(status, Ne(ExitCode(0)));
     EXPECT_THAT_LOG(
         std_err, AllOf(HasSubstr("duration requires one of"), HasSubstr("fuzz"),
-                       HasSubstr("replay_corpus")));
+                       HasSubstr("replay_corpus"), HasSubstr("record"),
+                       HasSubstr("diff")));
   }
   for (const auto& flags :
        std::vector<absl::flat_hash_map<std::string, std::string>>{
            {{"fuzz", "*"}, {"duration", "0s"}},
            {{"replay_corpus", "*"}, {"duration", "-1s"}},
+           {{"record", "*"}, {"duration", "-1s"}},
+           {{"diff", "*"}, {"duration", "0s"}},
        }) {
     auto [status, std_out, std_err] =
         RunWith(flags, /*env=*/{}, /*timeout=*/absl::Seconds(10),
@@ -1052,10 +1055,15 @@ TEST_F(GenericCommandLineInterfaceTest, RejectsInvalidDurationFlagUsage) {
 TEST_F(GenericCommandLineInterfaceTest, RejectsMutuallyExclusiveModeFlags) {
   for (const auto& flags :
        std::vector<absl::flat_hash_map<std::string, std::string>>{
+           {{"record", "*"}, {"diff", "*"}},
+           {{"fuzz", "*"}, {"record", "*"}},
+           {{"replay_corpus", "*"}, {"diff", "*"}},
            {{"fuzz", "*"}, {"replay_corpus", "*"}},
            {{"fuzz_for", "1s"}, {"replay_corpus", "*"}},
            {{"fuzz", "*"}, {"replay_corpus_for", "1s"}},
            {{"fuzz_for", "1s"}, {"replay_corpus_for", "1s"}},
+           {{"fuzz_for", "1s"}, {"record", "*"}},
+           {{"replay_corpus_for", "1s"}, {"diff", "*"}},
        }) {
     auto [status, std_out, std_err] =
         RunWith(flags, /*env=*/{}, /*timeout=*/absl::Seconds(10),
@@ -1066,7 +1074,7 @@ TEST_F(GenericCommandLineInterfaceTest, RejectsMutuallyExclusiveModeFlags) {
 }
 
 TEST_F(GenericCommandLineInterfaceTest,
-       RejectsCombiningDurationFlagWithLegacyDurationFlags) {
+       RejectsCombiningDurationOrDiffFlagsWithLegacyDurationFlags) {
   for (const auto& flags :
        std::vector<absl::flat_hash_map<std::string, std::string>>{
            {{"fuzz", "*"}, {"duration", "1s"}, {"fuzz_for", "1s"}},
@@ -1077,6 +1085,8 @@ TEST_F(GenericCommandLineInterfaceTest,
            {{"replay_corpus", "*"},
             {"duration", "1s"},
             {"replay_corpus_for", "0s"}},
+           {{"record", "*"}, {"fuzz_for", "0s"}},
+           {{"diff", "*"}, {"replay_corpus_for", "0s"}},
        }) {
     auto [status, std_out, std_err] =
         RunWith(flags, /*env=*/{}, /*timeout=*/absl::Seconds(10),

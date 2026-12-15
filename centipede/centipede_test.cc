@@ -3086,5 +3086,38 @@ TEST(Centipede, SaveInputMetadataRestartsFromScratchOnMatchingExecutionId) {
       std::filesystem::exists(base_workdir / "Suite.Test.execution_id"));
 }
 
+TEST(Centipede, LoadInputMetadataSkipsUnrecordedSlashNamedTest) {
+  TempDir db_dir{test_info_->name(), "db"};
+  TempDir workdir_root{test_info_->name(), "workdir_root"};
+
+  // Simulate an existing baseline for another slash-named test in the binary.
+  std::filesystem::create_directories(workdir_root.path() / "bin_id" /
+                                      "input-metadata" / "Suite.Existing/1");
+  const std::filesystem::path new_test_regression_dir =
+      db_dir.path() / "bin_id" / "Suite.NewTest/2" / "regression";
+  std::filesystem::create_directories(new_test_regression_dir);
+  WriteToLocalFile((new_test_regression_dir / "seed").string(), ByteArray{1});
+
+  Environment env;
+  env.log_level = 0;
+  env.binary = "fake_binary";
+  env.fuzztest_corpus_database = db_dir.path().string();
+  env.fuzztest_workdir_root = workdir_root.path().string();
+  env.fuzztest_binary_identifier = "bin_id";
+  env.test_name = "Suite.NewTest/2";
+  env.fuzztest_configuration = "(null)";
+  env.fuzztest_time_limit_per_test = absl::Seconds(10);
+  env.fuzztest_only_replay = true;
+  env.fuzztest_load_input_metadata = true;
+  env.load_shards_only = true;
+  env.populate_binary_info = false;
+  env.require_pc_table = false;
+
+  InputMetadataCallbacks callbacks(env);
+  NonOwningCallbacksFactory factory(callbacks);
+  EXPECT_EQ(CentipedeMain(env, factory), EXIT_SUCCESS);
+  EXPECT_THAT(callbacks.received_metadata_, IsEmpty());
+}
+
 }  // namespace
 }  // namespace fuzztest::internal
