@@ -15,6 +15,8 @@
 #include "./fuzztest/internal/serialization.h"
 
 #include <array>
+#include <cctype>
+#include <clocale>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -203,6 +205,15 @@ TEST_P(SerializerRoundTripTest, ScalarsRoundTrip) {
                   S("\0Zero\0", 6));
 }
 
+TEST_P(SerializerRoundTripTest, AllByteValuesRoundTrip) {
+  std::string all_bytes;
+  all_bytes.reserve(256);
+  for (int i = 0; i < 256; ++i) {
+    all_bytes.push_back(static_cast<char>(i));
+  }
+  RoundTripVerify(GetParam().binary_format, all_bytes);
+}
+
 TEST_P(SerializerRoundTripTest, SubobjectsRoundTrip) {
   IRObject root{std::vector{
       IRObject{"child1"}, IRObject{"child2"},
@@ -296,6 +307,50 @@ sub { i: 4 }
 
 TEST(TextFormatSerializerTest, HandlesUnterminatedString) {
   EXPECT_THAT(ParseIRObject("FUZZTESTv1\""), Not(Optional(_)));
+}
+
+TEST(TextFormatSerializerTest,
+     NonAsciiBytesAreOctalEscapedAndRejectedAsTokens) {
+  const std::string non_ascii = "\x80\xfe\xff";
+  EXPECT_EQ(SerializeIRObject(IRObject{non_ascii}, /*binary_format=*/false),
+            "FUZZTESTv1\ns: \"\\200\\376\\377\"");
+  EXPECT_THAT(ParseIRObject("FUZZTESTv1\n\x80\xff"), Not(Optional(_)));
+  EXPECT_THAT(ParseIRObject("FUZZTESTv1\na\x80"), Not(Optional(_)));
+}
+
+TEST(TextFormatSerializerTest, NonAsciiEscapingIsLocaleIndependent) {
+  struct ScopedLocale {
+    std::string saved;
+    ScopedLocale() {
+      if (const char* current = std::setlocale(LC_CTYPE, nullptr)) {
+        saved = current;
+      }
+    }
+    ~ScopedLocale() {
+      if (!saved.empty()) std::setlocale(LC_CTYPE, saved.c_str());
+    }
+  };
+  ScopedLocale restore_locale;
+
+  bool switched_to_single_byte_locale = false;
+  for (const char* locale_name :
+       {"en_US", "en_US.ISO8859-1", "en_US.iso88591", "en_US.iso885915"}) {
+    if (std::setlocale(LC_CTYPE, locale_name) != nullptr &&
+        std::isprint(0xFE) != 0) {
+      switched_to_single_byte_locale = true;
+      break;
+    }
+  }
+  if (!switched_to_single_byte_locale) {
+    GTEST_SKIP() << "No single-byte locale with printable 0xFE available.";
+  }
+
+  const std::string non_ascii = "\x80\xfe\xff";
+  EXPECT_EQ(SerializeIRObject(IRObject{non_ascii}, /*binary_format=*/false),
+            "FUZZTESTv1\ns: \"\\200\\376\\377\"");
+  EXPECT_THAT(ParseIRObject("FUZZTESTv1\n\xa0i: 1"), Not(Optional(_)));
+  EXPECT_THAT(ParseIRObject("FUZZTESTv1\n\xfe"), Not(Optional(_)));
+  EXPECT_THAT(ParseIRObject("FUZZTESTv1\na\xfe"), Not(Optional(_)));
 }
 
 TEST(TextFormatSerializerTest, BadScalarWontParse) {

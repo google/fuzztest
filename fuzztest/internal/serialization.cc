@@ -14,7 +14,6 @@
 
 #include "./fuzztest/internal/serialization.h"
 
-#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +23,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/strings/ascii.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -50,7 +50,8 @@ struct OutputVisitor {
   void operator()(const std::string& value) const {
     absl::StrAppend(&out, "s: \"");
     for (char c : value) {
-      if (std::isprint(c) && c != '\\' && c != '"') {
+      if (absl::ascii_isprint(static_cast<unsigned char>(c)) && c != '\\' &&
+          c != '"') {
         out.append(1, c);
       } else {
         absl::StrAppendFormat(&out, "\\%03o", c);
@@ -74,11 +75,13 @@ struct OutputVisitor {
 constexpr absl::string_view kHeader = "FUZZTESTv1";
 
 absl::string_view ReadToken(absl::string_view& in) {
-  while (!in.empty() && std::isspace(in[0])) in.remove_prefix(1);
+  while (!in.empty() && absl::ascii_isspace(static_cast<unsigned char>(in[0])))
+    in.remove_prefix(1);
   if (in.empty()) return in;
   size_t end = 1;
   const auto is_literal = [](char c) {
-    return std::isalnum(c) != 0 || c == '+' || c == '-' || c == '.';
+    return absl::ascii_isalnum(static_cast<unsigned char>(c)) || c == '+' ||
+           c == '-' || c == '.';
   };
   if (is_literal(in[0])) {
     while (end < in.size() && is_literal(in[end])) ++end;
