@@ -121,5 +121,14 @@ TEST(ConfigurationTest, DeserializeFailsOnNonsenseInput) {
       Configuration::Deserialize("Not a serialized configuration").ok());
 }
 
+TEST(ConfigurationTest, DiffModeIsNotSerialized) {
+  Configuration configuration;
+  configuration.diff_mode = DiffMode::kValidate;
+  const absl::StatusOr<Configuration> deserialized =
+      Configuration::Deserialize(configuration.Serialize());
+  ASSERT_TRUE(deserialized.ok());
+  EXPECT_EQ(deserialized->diff_mode, DiffMode::kNone);
+}
+
 }  // namespace
 }  // namespace fuzztest::internal

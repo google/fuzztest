@@ -42,6 +42,7 @@
 #include <deque>
 #include <filesystem>  // NOLINT
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -449,7 +450,11 @@ void Runtime::PrintReport(RawSink out) {
     const absl::string_view raw_signature =
         crash_signature().value_or(resolved_crash_type);
     const absl::string_view prefix =
-        current_args_ == nullptr ? "SETUP FAILURE: " : "";
+        current_args_ == nullptr ||
+                diff_failure_report_.load(std::memory_order_acquire) ==
+                    DiffReportKind::kError
+            ? "SETUP FAILURE: "
+            : "";
 
     char description_buffer[2048];
     const size_t description_size = FuzzTestFormatCrashDescription(
@@ -492,6 +497,67 @@ void Runtime::PrintReport(RawSink out) {
                        trim ? kTrimIndicator : "");
         });
 
+    const DiffReportKind diff_report_kind =
+        diff_failure_report_.load(std::memory_order_acquire);
+    if (diff_report_kind != DiffReportKind::kNone) {
+      const DiffMode active_diff_mode = diff_mode();
+      const absl::string_view mode_flag =
+          active_diff_mode == DiffMode::kRecord ? "record" : "diff";
+      // A RecordOrDiff finding reproduces only in corpus replay with
+      // --record/--diff, so the regression test draft and the reproducer would
+      // mislead.
+      absl::Format(out, "%s=== RecordOrDiff reproduction\n\n", GetSeparator());
+      absl::Format(
+          out,
+          "This finding is a RecordOrDiff %s. It reproduces only with\n"
+          "--%s%s%s. A regression test or a\n"
+          "FUZZTEST_REPLAY reproducer does not reproduce it, because "
+          "RecordOrDiff is a no-op there.\n",
+          diff_report_kind == DiffReportKind::kMismatch ? "mismatch" : "error",
+          FUZZTEST_FLAG_PREFIX, mode_flag,
+          active_diff_mode == DiffMode::kValidate ? " against the same baseline"
+                                                  : "");
+      const absl::string_view corpus_database =
+          current_configuration_ != nullptr
+              ? absl::string_view(current_configuration_->corpus_database)
+              : "";
+      const absl::string_view workdir_root =
+          current_configuration_ != nullptr
+              ? absl::string_view(current_configuration_->workdir_root)
+              : "";
+      absl::Format(out, "Re-run with: --%s%s=%s.%s --%scorpus_database=%s",
+                   FUZZTEST_FLAG_PREFIX, mode_flag, current_test_->suite_name(),
+                   current_test_->test_name(), FUZZTEST_FLAG_PREFIX,
+                   corpus_database);
+      if (!workdir_root.empty()) {
+        absl::Format(out, " --%sworkdir_root=%s", FUZZTEST_FLAG_PREFIX,
+                     workdir_root);
+      }
+      absl::Format(out, "\n%s", GetSeparator());
+      return;
+    }
+    // A failure other than a RecordOrDiff finding in the diff mode: say how it
+    // relates to the baseline, since recording stores a baseline exactly for
+    // the inputs that complete.
+    switch (diff_input_baseline_.load(std::memory_order_relaxed)) {
+      case DiffInputBaseline::kPresent:
+        absl::Format(out,
+                     "%s=== RecordOrDiff divergence\n\n"
+                     "This input completed when the baseline was recorded and "
+                     "fails now.\n",
+                     GetSeparator());
+        break;
+      case DiffInputBaseline::kMissing:
+        absl::Format(out,
+                     "%s=== RecordOrDiff note\n\n"
+                     "This input has no baseline: it failed or was not "
+                     "executed when the baseline\nwas recorded, so this "
+                     "failure is likely not a divergence.\n",
+                     GetSeparator());
+        break;
+      case DiffInputBaseline::kNotApplicable:
+        break;
+    }
     // There doesn't seem to be a good way to generate a reproducer test when
     // the test uses a fixture (see b/241271658).
     if (!current_test_->uses_fixture()) {
@@ -912,6 +978,409 @@ void Runtime::HandleUnexpectedExit() {
   if (!reporter_enabled_) return;
   SetCrashTypeIfUnset("unexpected-exit");
   std::abort();
+}
+
+namespace {
+
+constexpr uint64_t kDiffRecordContainerVersion = 1;
+
+std::string TrimDiffValue(absl::string_view value) {
+  if (value.size() <= kValueMaxPrintLength) return std::string(value);
+  return absl::StrCat(value.substr(0, kValueMaxPrintLength), kTrimIndicator);
+}
+
+}  // namespace
+
+std::string EncodeDiffRecordContainer(std::vector<DiffRecord> records) {
+  std::sort(records.begin(), records.end(),
+            [](const DiffRecord& a, const DiffRecord& b) {
+              return a.label < b.label;
+            });
+  IRObject container;
+  auto& subs = container.MutableSubs();
+  subs.reserve(2);
+  subs.emplace_back(kDiffRecordContainerVersion);
+  IRObject list;
+  auto& list_subs = list.MutableSubs();
+  list_subs.reserve(records.size());
+  for (DiffRecord& record : records) {
+    IRObject entry;
+    auto& entry_subs = entry.MutableSubs();
+    entry_subs.reserve(2);
+    entry_subs.emplace_back(IRObject::Value(std::move(record.label)));
+    entry_subs.emplace_back(IRObject::Value(std::move(record.payload)));
+    list_subs.push_back(std::move(entry));
+  }
+  subs.push_back(std::move(list));
+  return SerializeIRObject(container, /*binary_format=*/true);
+}
+
+std::optional<std::vector<DiffRecord>> DecodeDiffRecordContainer(
+    absl::string_view container) {
+  const std::optional<IRObject> obj = ParseIRObject(container);
+  if (!obj.has_value()) return std::nullopt;
+  const auto subs = obj->Subs();
+  if (!subs.has_value() || subs->size() != 2) return std::nullopt;
+  const auto version = (*subs)[0].GetScalar<uint64_t>();
+  if (!version.has_value() || *version != kDiffRecordContainerVersion) {
+    return std::nullopt;
+  }
+  const auto entries = (*subs)[1].Subs();
+  if (!entries.has_value()) return std::nullopt;
+  std::vector<DiffRecord> records;
+  records.reserve(entries->size());
+  for (const IRObject& entry : *entries) {
+    const auto entry_subs = entry.Subs();
+    if (!entry_subs.has_value() || entry_subs->size() != 2) {
+      return std::nullopt;
+    }
+    const std::optional<absl::string_view> label =
+        (*entry_subs)[0].GetScalar<std::string>();
+    const std::optional<absl::string_view> payload =
+        (*entry_subs)[1].GetScalar<std::string>();
+    if (!label.has_value() || !payload.has_value()) return std::nullopt;
+    records.push_back({std::string(*label), std::string(*payload)});
+  }
+  std::sort(records.begin(), records.end(),
+            [](const DiffRecord& a, const DiffRecord& b) {
+              return a.label < b.label;
+            });
+  for (size_t i = 1; i < records.size(); ++i) {
+    if (records[i - 1].label == records[i].label) return std::nullopt;
+  }
+  return records;
+}
+
+void Runtime::ResetDiffInputState() {
+  diff_input_begun_ = false;
+  diff_input_baseline_.store(DiffInputBaseline::kNotApplicable,
+                             std::memory_order_relaxed);
+  diff_input_unparsable_ = false;
+  diff_actual_records_.clear();
+  diff_expected_records_.reset();
+  diff_undecodable_container_size_.reset();
+  diff_mismatches_.clear();
+  diff_failure_reported_ = false;
+}
+
+void Runtime::EnableDiffMode(DiffMode mode) {
+  FUZZTEST_CHECK(mode != DiffMode::kNone) << "Invalid diff mode to enable.";
+  diff_spinlock_.Lock();
+  ResetDiffInputState();
+  diff_mode_.store(mode, std::memory_order_release);
+  diff_spinlock_.Unlock();
+}
+
+void Runtime::DisableDiffMode() {
+  diff_mode_.store(DiffMode::kNone, std::memory_order_release);
+  diff_failure_report_.store(DiffReportKind::kNone, std::memory_order_relaxed);
+  diff_spinlock_.Lock();
+  ResetDiffInputState();
+  diff_spinlock_.Unlock();
+}
+
+void Runtime::BeginDiffInput(std::optional<std::string> expected_container,
+                             bool unparsable) {
+  std::optional<std::map<std::string, std::string>> expected_records;
+  std::optional<size_t> undecodable_container_size;
+  if (diff_mode() == DiffMode::kValidate && expected_container.has_value()) {
+    std::optional<std::vector<DiffRecord>> records =
+        DecodeDiffRecordContainer(*expected_container);
+    if (records.has_value()) {
+      expected_records.emplace();
+      for (DiffRecord& record : *records) {
+        expected_records->emplace(std::move(record.label),
+                                  std::move(record.payload));
+      }
+    } else {
+      undecodable_container_size = expected_container->size();
+    }
+  }
+  diff_spinlock_.Lock();
+  ResetDiffInputState();
+  diff_input_begun_ = true;
+  const DiffMode mode = diff_mode();
+  diff_input_baseline_.store(mode != DiffMode::kValidate || unparsable
+                                 ? DiffInputBaseline::kNotApplicable
+                             : expected_container.has_value()
+                                 ? DiffInputBaseline::kPresent
+                                 : DiffInputBaseline::kMissing,
+                             std::memory_order_relaxed);
+  diff_input_unparsable_ = unparsable;
+  if (mode == DiffMode::kValidate) {
+    diff_expected_records_ = std::move(expected_records);
+    diff_undecodable_container_size_ = undecodable_container_size;
+  }
+  diff_spinlock_.Unlock();
+}
+
+bool Runtime::ShouldSkipDiffCall() const {
+  diff_spinlock_.Lock();
+  const bool skip =
+      !diff_input_begun_ || diff_input_unparsable_ || diff_failure_reported_;
+  diff_spinlock_.Unlock();
+  return skip;
+}
+
+Runtime::DiffCallDisposition Runtime::BeginDiffCall(const std::string& label) {
+  DiffCallDisposition disposition;
+  diff_spinlock_.Lock();
+  if (!diff_input_begun_ || diff_input_unparsable_ || diff_failure_reported_) {
+    diff_spinlock_.Unlock();
+    return disposition;
+  }
+  if (!diff_actual_records_.emplace(label, "").second) {
+    disposition.kind = DiffCallDisposition::Kind::kDuplicateLabel;
+    diff_spinlock_.Unlock();
+    return disposition;
+  }
+  if (diff_mode() == DiffMode::kRecord) {
+    disposition.kind = DiffCallDisposition::Kind::kRecord;
+    diff_spinlock_.Unlock();
+    return disposition;
+  }
+  if (!diff_expected_records_.has_value()) {
+    disposition.kind = DiffCallDisposition::Kind::kValidateNoBaseline;
+    diff_spinlock_.Unlock();
+    return disposition;
+  }
+  disposition.kind = DiffCallDisposition::Kind::kValidateWithBaseline;
+  if (auto it = diff_expected_records_->find(label);
+      it != diff_expected_records_->end()) {
+    disposition.expected_payload = it->second;
+  }
+  diff_spinlock_.Unlock();
+  return disposition;
+}
+
+void Runtime::AppendDiffRecord(std::string label, std::string payload) {
+  diff_spinlock_.Lock();
+  if (diff_input_begun_ && !diff_failure_reported_) {
+    diff_actual_records_[std::move(label)] = std::move(payload);
+  }
+  diff_spinlock_.Unlock();
+}
+
+void Runtime::AddDiffMismatch(std::string label, std::string reason,
+                              std::string expected_text,
+                              std::string actual_text) {
+  diff_spinlock_.Lock();
+  if (diff_input_begun_ && !diff_failure_reported_) {
+    diff_mismatches_.push_back({std::move(label), std::move(reason),
+                                std::move(expected_text),
+                                std::move(actual_text)});
+  }
+  diff_spinlock_.Unlock();
+}
+
+namespace {
+
+absl::string_view DiffMismatchSignatureKind(absl::string_view reason) {
+  if (reason == "value differs") return "value_differs";
+  if (absl::StartsWith(reason, "new output ")) return "new_output";
+  if (absl::StartsWith(reason, "baseline output ")) return "missing_output";
+  if (reason == "cannot decode baseline value") return "undecodable_value";
+  if (reason == "the input has no baseline but completes now") {
+    return "missing_baseline";
+  }
+  if (reason == "cannot decode baseline container") {
+    return "undecodable_container";
+  }
+  return reason;
+}
+
+std::string SanitizeDiffSignatureLabel(absl::string_view label) {
+  std::string out;
+  out.reserve(label.size());
+  for (const unsigned char ch : label) {
+    switch (ch) {
+      case '\\':
+        out.append("\\\\");
+        break;
+      case ',':
+        out.append("\\,");
+        break;
+      case '=':
+        out.append("\\=");
+        break;
+      case '\n':
+        out.append("\\n");
+        break;
+      case '\r':
+        out.append("\\r");
+        break;
+      case '\t':
+        out.append("\\t");
+        break;
+      default:
+        if (ch < 0x20 || ch >= 0x7f) {
+          absl::StrAppendFormat(&out, "\\x%02x", ch);
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+void Runtime::FinishDiffFailureReport(std::string crash_type,
+                                      std::string crash_signature,
+                                      bool is_mismatch) {
+  if (!SetCrashTypeIfUnset(std::move(crash_type))) return;
+  if (!crash_signature.empty()) {
+    SetCrashSignatureIfUnset(crash_signature);
+  }
+  diff_failure_report_.store(
+      is_mismatch ? DiffReportKind::kMismatch : DiffReportKind::kError,
+      std::memory_order_release);
+  PrintReportOnDefaultSink();
+  diff_failure_report_.store(DiffReportKind::kNone, std::memory_order_release);
+}
+
+void Runtime::ReportDiffUsageError(absl::string_view message,
+                                   std::string crash_type) {
+  diff_spinlock_.Lock();
+  if (diff_failure_reported_) {
+    diff_spinlock_.Unlock();
+    return;
+  }
+  diff_failure_reported_ = true;
+  diff_spinlock_.Unlock();
+  absl::FPrintF(GetStderr(), "%s%s\n", GetSeparator(), message);
+  FinishDiffFailureReport(std::move(crash_type), /*crash_signature=*/"",
+                          /*is_mismatch=*/false);
+}
+
+void Runtime::ReportDiffFailure(std::string crash_type, bool is_mismatch,
+                                std::string crash_signature) {
+  diff_spinlock_.Lock();
+  if (diff_failure_reported_) {
+    diff_spinlock_.Unlock();
+    return;
+  }
+  diff_failure_reported_ = true;
+  diff_spinlock_.Unlock();
+  FinishDiffFailureReport(std::move(crash_type), std::move(crash_signature),
+                          is_mismatch);
+}
+
+void Runtime::CheckDiffRecordsAtInputEnd() {
+  if (!diff_active() || external_failure_detected() || skipping_requested()) {
+    return;
+  }
+  std::vector<DiffMismatch> mismatches;
+  diff_spinlock_.Lock();
+  if (!diff_input_begun_ || diff_failure_reported_ ||
+      diff_mode() != DiffMode::kValidate) {
+    diff_spinlock_.Unlock();
+    return;
+  }
+  const bool has_baseline = diff_expected_records_.has_value() ||
+                            diff_undecodable_container_size_.has_value();
+  if (diff_input_unparsable_) {
+    diff_spinlock_.Unlock();
+    // The input was replaced by a substitute, which cannot be compared against
+    // the baseline of the original input. Without a baseline, the input was
+    // unparsable when recording too, and is skipped.
+    if (has_baseline) {
+      ReportDiffUsageError(
+          "RecordOrDiff: the input has a baseline but could not be parsed by "
+          "the current FUZZ_TEST domains, so the counterexample below is a "
+          "substitute input. Did the signature or the domains of the test "
+          "change since the baseline was recorded?",
+          "RecordOrDiff unparsable input with baseline");
+    }
+    return;
+  }
+  mismatches = std::move(diff_mismatches_);
+  diff_mismatches_.clear();
+  if (!has_baseline) {
+    // Recording stores a baseline for every input that completes, so the input
+    // did not complete when the baseline was recorded, and completes now.
+    mismatches.push_back(
+        {"<baseline>", "the input has no baseline but completes now",
+         "<no baseline: the input failed or was not executed when the "
+         "baseline was recorded>",
+         "<completed>"});
+  }
+  if (diff_expected_records_.has_value()) {
+    for (const auto& [label, payload] : *diff_expected_records_) {
+      if (diff_actual_records_.find(label) != diff_actual_records_.end()) {
+        continue;
+      }
+      mismatches.push_back(
+          {label,
+           absl::StrCat("baseline output \"", label, "\" was not produced"),
+           absl::StrCat("<recorded value: ", payload.size(), " bytes>"),
+           "<no output>"});
+    }
+  }
+  const std::optional<size_t> undecodable_size =
+      diff_undecodable_container_size_;
+  diff_spinlock_.Unlock();
+  if (undecodable_size.has_value()) {
+    mismatches.push_back(
+        {"<baseline container>", "cannot decode baseline container",
+         absl::StrCat("<undecodable: ", *undecodable_size, " bytes>"),
+         "<not compared>"});
+  }
+  if (mismatches.empty()) return;
+  std::stable_sort(mismatches.begin(), mismatches.end(),
+                   [](const DiffMismatch& a, const DiffMismatch& b) {
+                     return a.label < b.label;
+                   });
+  std::string block = absl::StrFormat(
+      "%s=== RecordOrDiff MISMATCH\nTest: %s\nMismatched outputs: %d\n",
+      GetSeparator(),
+      current_test_ != nullptr ? current_test_->full_name() : "<unknown>",
+      mismatches.size());
+  for (const DiffMismatch& mismatch : mismatches) {
+    absl::StrAppendFormat(
+        &block,
+        "--- RecordOrDiff label: %s\n"
+        "Reason: %s\n"
+        "Expected (baseline): %s\n"
+        "Actual (current): %s\n",
+        mismatch.label.empty() ? "<unlabeled>" : mismatch.label,
+        mismatch.reason, TrimDiffValue(mismatch.expected_text),
+        TrimDiffValue(mismatch.actual_text));
+  }
+  absl::FPrintF(GetStderr(), "%s", block);
+  std::string crash_signature = "RecordOrDiff mismatch:";
+  for (size_t i = 0; i < mismatches.size(); ++i) {
+    if (i > 0) crash_signature.push_back(',');
+    absl::StrAppend(&crash_signature,
+                    mismatches[i].label.empty()
+                        ? "<unlabeled>"
+                        : SanitizeDiffSignatureLabel(mismatches[i].label),
+                    "=", DiffMismatchSignatureKind(mismatches[i].reason));
+  }
+  ReportDiffFailure("RecordOrDiff mismatch", /*is_mismatch=*/true,
+                    std::move(crash_signature));
+}
+
+std::optional<std::string> Runtime::TakeRecordedDiffContainer() {
+  if (!diff_active()) return std::nullopt;
+  const bool failed_or_skipped =
+      external_failure_detected() || skipping_requested();
+  std::optional<std::map<std::string, std::string>> recorded;
+  diff_spinlock_.Lock();
+  if (diff_input_begun_ && !diff_input_unparsable_ && !diff_failure_reported_ &&
+      !failed_or_skipped && diff_mode() == DiffMode::kRecord) {
+    recorded = std::move(diff_actual_records_);
+  }
+  ResetDiffInputState();
+  diff_spinlock_.Unlock();
+  if (!recorded.has_value()) return std::nullopt;
+  std::vector<DiffRecord> records;
+  records.reserve(recorded->size());
+  for (auto& [label, payload] : *recorded) {
+    records.push_back({label, std::move(payload)});
+  }
+  return EncodeDiffRecordContainer(std::move(records));
 }
 
 using corpus_type = GenericDomainCorpusType;
@@ -1413,6 +1882,9 @@ FuzzTestFuzzerImpl::RunResult FuzzTestFuzzerImpl::RunOneInput(
         std::max(stats_.max_stack_used, execution_coverage_->MaxStackUsed());
   }
 
+  // Detects "fewer RecordOrDiff calls than recorded" while the current args are
+  // still set, so that the counterexample can be printed.
+  runtime_.CheckDiffRecordsAtInputEnd();
   runtime_.OnTestIterationEnd();
   runtime_.UnsetCurrentArgs();
   // Reporting a failure disables the reporter for the rest of the input, so

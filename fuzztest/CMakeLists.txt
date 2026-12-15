@@ -253,3 +253,52 @@ fuzztest_cc_library(
     fuzztest::core_domains_impl
     fuzztest::lazy
 )
+
+fuzztest_cc_library(
+  NAME
+    record_or_diff
+  HDRS
+    "record_or_diff.h"
+  SRCS
+    "record_or_diff.cc"
+  DEPS
+    fuzztest::domain_core
+    absl::cleanup
+    absl::core_headers
+    absl::cord
+    absl::function_ref
+    absl::status
+    absl::statusor
+    absl::strings
+    absl::string_view
+    fuzztest::core_domains_impl
+    fuzztest::meta
+    fuzztest::printer
+    fuzztest::runtime
+    fuzztest::serialization
+    fuzztest::type_support
+)
+
+fuzztest_cc_test(
+  NAME
+    record_or_diff_test
+  SRCS
+    "record_or_diff_test.cc"
+  DEPS
+    fuzztest::domain_core
+    fuzztest::record_or_diff
+    GTest::gmock_main
+    absl::cleanup
+    absl::cord
+    absl::function_ref
+    absl::status
+    absl::statusor
+    absl::strings
+    absl::time
+    fuzztest::configuration
+    fuzztest::meta
+    fuzztest::runtime
+    fuzztest::serialization
+    fuzztest::test_protobuf_cc_proto
+    protobuf::libprotobuf
+)
