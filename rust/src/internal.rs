@@ -35,11 +35,35 @@ pub trait FuzzTest {
     fn name(&self) -> &'static str;
     fn activate(&mut self);
     fn mutate(&mut self);
+    /// Executes the property function with the given arguments, passing a closure that invokes the
+    /// property function to `around_property` once user values have been materialized from `args`.
+    ///
+    /// Callers can use `around_property` to scope coverage preparation and tracing tightly around
+    /// the property call so domain locking, `corpus_to_user_value`, and finding-report formatting
+    /// are excluded from coverage feedback. `around_property` must invoke its callback exactly
+    /// once.
+    ///
+    /// Returns `true` if the property function holds, `false` if it crashes.
+    ///
+    /// # Panics
+    ///
+    /// Implementations may panic if `around_property` invokes its callback 0 times or more than
+    /// once.
+    #[must_use]
+    fn execute_with(
+        &self,
+        args: &GenericCorpusValue,
+        around_property: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> bool;
+
     /// Executes the property function with the given arguments
     /// (will attempt to downcast to actual user values).
     ///
     /// Returns `true` if the property function holds, `false` if it crashes.
-    fn execute(&self, args: &GenericCorpusValue) -> bool;
+    #[must_use]
+    fn execute(&self, args: &GenericCorpusValue) -> bool {
+        self.execute_with(args, &mut |call_property| call_property())
+    }
     fn domains(&self) -> Arc<Mutex<dyn GenericDomain>>;
 
     /// Formats and prints the counterexample finding report for `formatted_args` to `stderr`.
@@ -92,7 +116,129 @@ pub struct InputStateAndDomain<I, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::Domain;
+    use crate::fuzztest;
     use googletest::prelude::*;
+    use std::cell::RefCell;
+    use std::mem;
+
+    thread_local! {
+        static EXECUTE_WITH_EVENTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn record_event(event: &'static str) {
+        EXECUTE_WITH_EVENTS.with(|events| events.borrow_mut().push(event));
+    }
+
+    fn take_events() -> Vec<&'static str> {
+        EXECUTE_WITH_EVENTS.with(|events| mem::take(&mut *events.borrow_mut()))
+    }
+
+    struct RecordingBoolDomain(bool);
+
+    impl Domain for RecordingBoolDomain {
+        type UserValue<'user> = bool;
+        type CorpusValue = bool;
+
+        fn init(&mut self, _rng: &mut dyn rand::Rng) -> anyhow::Result<Self::CorpusValue> {
+            Ok(self.0)
+        }
+
+        fn mutate(
+            &mut self,
+            _corpus_value: &mut Self::CorpusValue,
+            _rng: &mut dyn rand::Rng,
+            _only_shrink: bool,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn corpus_to_user_value<'a>(
+            &self,
+            val: &'a Self::CorpusValue,
+        ) -> anyhow::Result<Self::UserValue<'a>> {
+            record_event("convert");
+            Ok(*val)
+        }
+
+        fn validate_corpus_value(&self, _corpus_value: &Self::CorpusValue) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[ignore]
+    #[fuzztest(should_panic = RecordingBoolDomain(false))]
+    fn execute_with_passing_property(should_panic: bool) {
+        record_event("property");
+        assert!(!should_panic, "intentional property panic");
+    }
+
+    #[ignore]
+    #[fuzztest(should_panic = RecordingBoolDomain(true))]
+    fn execute_with_panicking_property(should_panic: bool) {
+        record_event("property");
+        assert!(!should_panic, "intentional property panic");
+    }
+
+    fn init_corpus(fuzz_test: &dyn FuzzTest) -> GenericCorpusValue {
+        let mut rng = rand::rng();
+        fuzz_test.domains().lock().unwrap().init(&mut rng).unwrap()
+    }
+
+    #[googletest::test]
+    fn execute_with_brackets_passing_property() {
+        take_events();
+        let fuzz_test = __fuzztest_mod__execute_with_passing_property::__FuzzTestExecuteWithPassingProperty_factory();
+        let input = init_corpus(&*fuzz_test);
+
+        let passed = fuzz_test.execute_with(&input, &mut |call_property| {
+            record_event("before");
+            call_property();
+            record_event("after");
+        });
+
+        expect_true!(passed);
+        expect_eq!(take_events(), vec!["convert", "before", "property", "after"]);
+    }
+
+    #[googletest::test]
+    fn execute_with_brackets_panicking_property() {
+        take_events();
+        let fuzz_test = __fuzztest_mod__execute_with_panicking_property::__FuzzTestExecuteWithPanickingProperty_factory();
+        let input = init_corpus(&*fuzz_test);
+
+        let passed = fuzz_test.execute_with(&input, &mut |call_property| {
+            record_event("before");
+            call_property();
+            record_event("after");
+        });
+
+        expect_false!(passed);
+        // The second `convert` happens after `around_property` returns, while formatting the
+        // counterexample finding report.
+        expect_eq!(take_events(), vec!["convert", "before", "property", "after", "convert"]);
+    }
+
+    #[googletest::test]
+    #[should_panic(expected = "property closure should be invoked once")]
+    fn execute_with_panics_when_callback_not_invoked() {
+        let fuzz_test = __fuzztest_mod__execute_with_passing_property::__FuzzTestExecuteWithPassingProperty_factory();
+        let input = init_corpus(&*fuzz_test);
+
+        let _ = fuzz_test.execute_with(&input, &mut |_call_property| {});
+    }
+
+    #[googletest::test]
+    #[should_panic(expected = "property closure should be invoked at most once")]
+    fn execute_with_panics_when_callback_invoked_twice() {
+        let fuzz_test = __fuzztest_mod__execute_with_passing_property::__FuzzTestExecuteWithPassingProperty_factory();
+        let input = init_corpus(&*fuzz_test);
+
+        let _ = fuzz_test.execute_with(&input, &mut |call_property| {
+            call_property();
+            call_property();
+        });
+    }
 
     #[googletest::test]
     fn test_format_finding_report_matches_expected_format() {

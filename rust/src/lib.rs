@@ -15,6 +15,9 @@
 #![deny(clippy::absolute_paths)]
 #![deny(unused_imports)]
 
+#[cfg(test)]
+extern crate self as fuzztest;
+
 mod crash_handler;
 pub mod domains;
 pub mod internal;
