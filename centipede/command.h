@@ -55,11 +55,22 @@ class Command final {
     std::string stdin_file_path;
     // "@@" in the command will be replaced with `temp_file_path`.
     std::string temp_file_path;
+    // If true, `path` is the literal path of a single binary: it is escaped
+    // like `args`, a "%f" prefix is neither stripped nor disables the fork
+    // server, and "@@" is not replaced with `temp_file_path`. Otherwise `path`
+    // is used verbatim in the command line, so it can contain e.g. extra
+    // arguments.
+    //
+    // On POSIX, a literal path that starts with '-' is run with a "./" prefix,
+    // so a bare file name like "-tool" refers to the current directory, not to
+    // `PATH`.
+    bool path_is_literal_binary = false;
   };
 
   // Constructs a command to run the binary at `path` with the given `options`.
-  // The path can contain "@@" which will be replaced with
-  // `options.temp_file_path`.
+  // Unless `options.path_is_literal_binary` is set, the path can contain "@@"
+  // which will be replaced with `options.temp_file_path`, and a "%f" prefix
+  // which is stripped and disables the fork server.
   explicit Command(std::string_view path, Options options);
 
   // Constructs a command to run the binary at `path` with default options.

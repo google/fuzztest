@@ -24,6 +24,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>  // NOLINT
 #include <utility>
 
 #include "gmock/gmock.h"
@@ -143,6 +144,90 @@ TEST(CommandTest, InputFileWildCard) {
   std::string log_contents;
   ReadFromLocalFile(cmd.stdout_file(), log_contents);
   EXPECT_EQ(log_contents, "Got input: TEMP_FILE\n");
+}
+
+TEST(CommandTest, RunsLiteralBinaryPathVerbatim) {
+  const std::filesystem::path test_tmpdir = GetTestTempDir(test_info_->name());
+  // Without the option, spaces and quotes would split the path, `;` would end
+  // the command, the `%f` prefix would be stripped, and `@@` would be replaced.
+  const std::filesystem::path binary_dir =
+      test_tmpdir / "%f dir with 'quotes'; and @@";
+  std::filesystem::create_directories(binary_dir);
+  // Run a copy of the helper binary instead of a shell script, which Windows
+  // cannot execute. The copy has the `.exe` extension on all platforms: Windows
+  // does not find the copy at this relative path if its name has no extension.
+  std::error_code error;
+  ASSERT_TRUE(std::filesystem::copy_file(
+      GetDataDependencyFilepath("centipede/command_test_helper"),
+      binary_dir / "helper.exe", error))
+      << error.message();
+
+  // Change to the directory so that the path starts with `%f`.
+  const std::filesystem::path original_dir = std::filesystem::current_path();
+  std::filesystem::current_path(test_tmpdir);
+  Command::Options cmd_options;
+  cmd_options.path_is_literal_binary = true;
+  cmd_options.args = {"ret7"};
+  Command cmd{"%f dir with 'quotes'; and @@/helper.exe",
+              std::move(cmd_options)};
+  EXPECT_EQ(cmd.Execute(), 7);
+  std::filesystem::current_path(original_dir);
+}
+
+TEST(CommandTest, RunsLiteralBinaryPathWithEqualsSign) {
+  const std::filesystem::path test_tmpdir = GetTestTempDir(test_info_->name());
+  // Without special handling, `env` would take the path as a variable
+  // assignment and run the first argument instead.
+  const std::filesystem::path binary_dir = test_tmpdir / "dir=1";
+  std::filesystem::create_directories(binary_dir);
+  const std::filesystem::path binary_path = binary_dir / "helper.exe";
+  std::error_code error;
+  ASSERT_TRUE(std::filesystem::copy_file(
+      GetDataDependencyFilepath("centipede/command_test_helper"), binary_path,
+      error))
+      << error.message();
+
+  {
+    Command::Options cmd_options;
+    cmd_options.path_is_literal_binary = true;
+    cmd_options.args = {"ret7"};
+    Command cmd{binary_path.string(), std::move(cmd_options)};
+    EXPECT_EQ(cmd.Execute(), 7);
+  }
+
+  // The environment changes still reach the binary.
+  {
+    Command::Options cmd_options;
+    cmd_options.path_is_literal_binary = true;
+    cmd_options.args = {"echo_env", "K1"};
+    cmd_options.env_diff = {"K1=V1"};
+    cmd_options.stdout_file_prefix = (test_tmpdir / "env").string();
+    Command cmd{binary_path.string(), std::move(cmd_options)};
+    EXPECT_EQ(cmd.Execute(), 0);
+    std::string log_contents;
+    ReadFromLocalFile(cmd.stdout_file(), log_contents);
+    EXPECT_THAT(log_contents, HasSubstr("K1=V1\n"));
+  }
+}
+
+TEST(CommandTest, RunsLiteralBinaryPathStartingWithDash) {
+  const std::filesystem::path test_tmpdir = GetTestTempDir(test_info_->name());
+  // Without special handling, `env` would take the path as an option.
+  std::error_code error;
+  ASSERT_TRUE(std::filesystem::copy_file(
+      GetDataDependencyFilepath("centipede/command_test_helper"),
+      test_tmpdir / "-helper.exe", error))
+      << error.message();
+
+  // Change to the directory so that the path starts with `-`.
+  const std::filesystem::path original_dir = std::filesystem::current_path();
+  std::filesystem::current_path(test_tmpdir);
+  Command::Options cmd_options;
+  cmd_options.path_is_literal_binary = true;
+  cmd_options.args = {"ret7"};
+  Command cmd{"-helper.exe", std::move(cmd_options)};
+  EXPECT_EQ(cmd.Execute(), 7);
+  std::filesystem::current_path(original_dir);
 }
 
 TEST(CommandTest, WaitTimesOutAndRequestStopTerminates) {
