@@ -97,9 +97,12 @@ void ReadShard(std::string_view corpus_path, std::string_view features_path,
         << VV(features_path);
     ByteSpan hash_and_features;
     while (features_reader->Read(hash_and_features).ok()) {
-      // Every valid feature record must contain the hash at the end.
-      // Ignore this record if it is too short.
-      if (hash_and_features.size() < kHashLen) continue;
+      // Every valid feature record must contain a sequence of `feature_t`
+      // values followed by the hash at the end. Ignore malformed records.
+      if (hash_and_features.size() < kHashLen ||
+          (hash_and_features.size() - kHashLen) % sizeof(feature_t) != 0) {
+        continue;
+      }
       FeatureVec features;
       std::string hash = UnpackFeaturesAndHash(hash_and_features, &features);
       auto input_node = hash_to_input.extract(hash);

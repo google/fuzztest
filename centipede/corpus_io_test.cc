@@ -109,6 +109,32 @@ TEST(ReadShardTest, ReadsInputsAndFeaturesAndCallsCallbackForEachPair) {
   EXPECT_EQ(res[4].features, FeatureVec());
 }
 
+TEST(ReadShardTest, SkipsMalformedFeatureRecords) {
+  const ByteArray data1 = {1, 2, 3};
+  const ByteArray data2 = {4, 5, 6};
+  const FeatureVec fv1 = {100, 200};
+
+  TempDir tmp_dir{test_info_->name()};
+  const std::string corpus_path = tmp_dir.GetFilePath("corpus");
+  const std::string features_path = tmp_dir.GetFilePath("features");
+  WriteBlobsToFile(corpus_path, {data1, data2});
+  WriteBlobsToFile(features_path,
+                   {PackFeaturesAndHash(data1, fv1), ByteArray{0xFF, 0xFE},
+                    PackFeaturesAndHashAsRawBytes(data2, ByteArray{1, 2, 3})});
+
+  std::vector<CorpusRecord> res;
+  ReadShard(corpus_path, features_path,
+            [&res](const ByteArray& input, const FeatureVec& features) {
+              res.push_back(CorpusRecord{input, features});
+            });
+
+  ASSERT_EQ(res.size(), 2UL);
+  EXPECT_EQ(res[0].data, data1);
+  EXPECT_EQ(res[0].features, fv1);
+  EXPECT_EQ(res[1].data, data2);
+  EXPECT_EQ(res[1].features, FeatureVec());
+}
+
 TEST(ExportCorpusTest, ExportsCorpusToIndividualFiles) {
   const std::filesystem::path temp_dir = GetTestTempDir(test_info_->name());
   const std::filesystem::path out_dir = temp_dir / "out_dir";

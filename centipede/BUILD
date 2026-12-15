@@ -183,6 +183,7 @@ cc_library(
     hdrs = ["util.h"],
     deps = [
         ":feature",
+        "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:nullability",
         "@abseil-cpp//absl/strings",

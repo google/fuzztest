@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -48,6 +49,7 @@
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/base/casts.h"
 #include "absl/base/const_init.h"
 #include "absl/base/nullability.h"
 #include "absl/base/thread_annotations.h"
@@ -281,13 +283,21 @@ ByteArray PackFeaturesAndHashAsRawBytes(ByteSpan data, ByteSpan features) {
 
 std::string UnpackFeaturesAndHash(ByteSpan blob,
                                   FeatureVec *absl_nonnull features) {
-  size_t features_len_in_bytes = blob.size() - kHashLen;
-  features->resize(features_len_in_bytes / sizeof(feature_t));
-  memcpy(features->data(), blob.data(), features_len_in_bytes);
+  FUZZTEST_CHECK_GE(blob.size(), kHashLen);
+  const size_t features_len_in_bytes = blob.size() - kHashLen;
+  FUZZTEST_CHECK_EQ(features_len_in_bytes % sizeof(feature_t), 0);
+  features->clear();
+  features->reserve(features_len_in_bytes / sizeof(feature_t));
+  ByteSpan remaining = blob.first(features_len_in_bytes);
+  while (!remaining.empty()) {
+    std::array<uint8_t, sizeof(feature_t)> bytes;
+    std::copy_n(remaining.begin(), sizeof(feature_t), bytes.begin());
+    features->push_back(absl::bit_cast<feature_t>(bytes));
+    remaining.remove_prefix(sizeof(feature_t));
+  }
 
-  std::string hash;
-  hash.insert(hash.end(), blob.end() - kHashLen, blob.end());
-  return hash;
+  const ByteSpan hash_bytes = blob.last(kHashLen);
+  return std::string(hash_bytes.begin(), hash_bytes.end());
 }
 
 ByteArray PackInputMetadataAndHash(ByteSpan data, ByteSpan metadata) {

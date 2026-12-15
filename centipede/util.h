@@ -148,6 +148,9 @@ ByteArray PackFeaturesAndHashAsRawBytes(ByteSpan data, ByteSpan features);
 
 // Given a `blob` created by `PackFeaturesAndHash`, unpack the features into
 // `features` and return the hash.
+//
+// REQUIRES: `blob.size() >= kHashLen`.
+// REQUIRES: `(blob.size() - kHashLen) % sizeof(feature_t) == 0`.
 std::string UnpackFeaturesAndHash(ByteSpan blob,
                                   FeatureVec *absl_nonnull features);
 

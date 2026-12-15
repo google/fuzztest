@@ -98,10 +98,25 @@ TEST(UtilTest, PackAndUnpackFeaturesAsRawBytes) {
   const FeatureVec kFeatures = {102, 30, 7, 15};
   ByteArray packed =
       PackFeaturesAndHashAsRawBytes(kData, AsByteSpan(kFeatures));
-  FeatureVec unpacked_features;
+  FeatureVec unpacked_features = {999, 888};
   std::string unpacked_hash = UnpackFeaturesAndHash(packed, &unpacked_features);
   EXPECT_EQ(kFeatures, unpacked_features);
   EXPECT_EQ(hash, unpacked_hash);
+}
+
+TEST(UtilDeathTest, UnpackFeaturesAndHashFailsOnTooShortBlob) {
+  const ByteArray short_blob(kHashLen - 1, 0);
+  FeatureVec unpacked_features;
+  EXPECT_DEATH_IF_SUPPORTED(
+      UnpackFeaturesAndHash(short_blob, &unpacked_features), "Check failed");
+}
+
+TEST(UtilDeathTest, UnpackFeaturesAndHashFailsOnUnalignedFeatures) {
+  const ByteArray unaligned_blob(kHashLen + sizeof(feature_t) + 1, 0);
+  FeatureVec unpacked_features;
+  EXPECT_DEATH_IF_SUPPORTED(
+      UnpackFeaturesAndHash(unaligned_blob, &unpacked_features),
+      "Check failed");
 }
 
 TEST(UtilTest, PackAndUnpackInputMetadata) {
