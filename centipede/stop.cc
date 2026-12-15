@@ -17,8 +17,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
-#include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -76,8 +76,8 @@ void StopCondition::RequestStop(int exit_code, std::string_view reason) {
   // Copy up to the capacity to avoid memory allocation and make it safe to call
   // in signal handlers.
   reason_len_ = std::min(reason_->size(), reason.size());
-  if (reason_len_ > 0) {
-    std::memcpy(reason_->data(), reason.data(), reason_len_);
+  for (size_t i = 0; i < reason_len_; ++i) {
+    (*reason_)[i] = reason[i];
   }
   stop_request_ready_.store(true, std::memory_order_release);
 }

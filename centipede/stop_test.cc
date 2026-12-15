@@ -15,8 +15,10 @@
 #include "./centipede/stop.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -63,6 +65,51 @@ TEST(StopConditionTest, RequestStopLongReasonIsCapped) {
   // 100 is a reasonable size to check.
   EXPECT_GE(request.reason.size(), 100);
   EXPECT_THAT(long_reason, StartsWith(request.reason));
+}
+
+TEST(StopConditionTest, RequestStopEmptyReason) {
+  StopCondition stop_condition;
+  stop_condition.RequestStop(EXIT_FAILURE, std::string_view{});
+
+  StopCondition::StopRequest request;
+  request.reason = "stale";
+  EXPECT_TRUE(stop_condition.StopRequested(&request));
+  EXPECT_EQ(request.exit_code, EXIT_FAILURE);
+  EXPECT_TRUE(request.reason.empty());
+}
+
+TEST(StopConditionTest, RequestStopLongReasonTruncatesPreservingOrder) {
+  StopCondition stop_condition;
+  std::string long_reason;
+  long_reason.reserve(1000);
+  for (size_t i = 0; i < 1000; ++i) {
+    long_reason.push_back(static_cast<char>('a' + (i % 26)));
+  }
+  stop_condition.RequestStop(EXIT_FAILURE, long_reason);
+
+  StopCondition::StopRequest request;
+  EXPECT_TRUE(stop_condition.StopRequested(&request));
+  EXPECT_EQ(request.exit_code, EXIT_FAILURE);
+  EXPECT_GE(request.reason.size(), 100);
+  EXPECT_LT(request.reason.size(), long_reason.size());
+  EXPECT_EQ(request.reason, long_reason.substr(0, request.reason.size()));
+
+  // Clearing and setting a shorter reason must not leak stale tail bytes.
+  stop_condition.ClearStopRequest();
+  stop_condition.RequestStop(EXIT_SUCCESS, "short");
+  EXPECT_TRUE(stop_condition.StopRequested(&request));
+  EXPECT_EQ(request.exit_code, EXIT_SUCCESS);
+  EXPECT_EQ(request.reason, "short");
+}
+
+TEST(StopConditionTest, RequestStopPreservesEmbeddedNulBytes) {
+  StopCondition stop_condition;
+  const std::string reason = {'a', 'b', '\0', 'c', 'd'};
+  stop_condition.RequestStop(EXIT_FAILURE, reason);
+
+  StopCondition::StopRequest request;
+  EXPECT_TRUE(stop_condition.StopRequested(&request));
+  EXPECT_EQ(request.reason, reason);
 }
 
 TEST(StopConditionTest, RequestStopOnlyFirstCallTakesEffect) {
