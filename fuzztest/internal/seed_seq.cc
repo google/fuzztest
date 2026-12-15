@@ -15,9 +15,10 @@
 #include "./fuzztest/internal/seed_seq.h"
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <optional>
 #include <ostream>
 #include <random>
@@ -25,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/base/casts.h"
 #include "absl/random/random.h"
 #include "absl/strings/escaping.h"
 #include "absl/strings/string_view.h"
@@ -81,10 +83,18 @@ std::optional<std::vector<uint32_t>> DecodeSeedMaterial(
   if (!absl::WebSafeBase64Unescape(seed_material, &unescaped))
     return std::nullopt;
 
-  static constexpr auto kBlockSize = sizeof(uint32_t);
-  std::vector<uint32_t> decoded_seed_material(
-      (unescaped.size() + kBlockSize - 1) / kBlockSize);
-  memcpy(&decoded_seed_material[0], unescaped.data(), unescaped.size());
+  static constexpr size_t kBlockSize = sizeof(uint32_t);
+  std::vector<uint32_t> decoded_seed_material;
+  decoded_seed_material.reserve((unescaped.size() + kBlockSize - 1) /
+                                kBlockSize);
+  absl::string_view remaining = unescaped;
+  while (!remaining.empty()) {
+    std::array<char, kBlockSize> block = {};
+    const size_t chunk_size = std::min(kBlockSize, remaining.size());
+    std::copy_n(remaining.begin(), chunk_size, block.begin());
+    decoded_seed_material.push_back(absl::bit_cast<uint32_t>(block));
+    remaining.remove_prefix(chunk_size);
+  }
   return decoded_seed_material;
 }
 

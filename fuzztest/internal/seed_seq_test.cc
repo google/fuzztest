@@ -34,6 +34,7 @@ namespace fuzztest::internal {
 namespace {
 
 using ::testing::ElementsAre;
+using ::testing::IsEmpty;
 using ::testing::Optional;
 
 TEST(GetFromEnvOrMakeSeedSeqTest, GetsSeedSeqFromEnv) {
@@ -76,6 +77,18 @@ TEST(GetFromEnvOrMakeSeedSeqTest, MakesAndOutputsSeedSeq) {
   EXPECT_EQ(std::mt19937(seed_seq), std::mt19937(expected_seed_seq));
 }
 
+TEST(GetFromEnvOrMakeSeedSeqTest, HandlesEmptyEnvVar) {
+  ASSERT_EQ(setenv("FUZZ_TEST_SEED_HANDLES_EMPTY_ENV", "", /*overwrite=*/1), 0);
+
+  std::stringstream stream;
+  std::seed_seq seed_seq =
+      GetFromEnvOrMakeSeedSeq(stream, "FUZZ_TEST_SEED_HANDLES_EMPTY_ENV");
+
+  std::seed_seq expected_seed_seq;
+  EXPECT_EQ(std::mt19937(seed_seq), std::mt19937(expected_seed_seq));
+  EXPECT_EQ(stream.str(), "FUZZ_TEST_SEED_HANDLES_EMPTY_ENV=\n");
+}
+
 TEST(GetFromEnvOrMakeSeedSeqDeathTest, AbortsOnInvalidSeedMaterialEncoding) {
   ASSERT_EQ(setenv("FUZZ_TEST_SEED_ABORTS_ON_INVALID_SEED_MATERIAL_ENCODING",
                    "Exclamation is invalid!", /*overwrite=*/1),
@@ -97,6 +110,18 @@ TEST(EncodeSeedMaterialTest, EncodingFollowedByDecodingIsIdentity) {
               Optional(ElementsAre(1, 2, 3)));
   EXPECT_THAT(DecodeSeedMaterial(EncodeSeedMaterial({1, 2, 3, 4})),
               Optional(ElementsAre(1, 2, 3, 4)));
+}
+
+TEST(DecodeSeedMaterialTest, DecodesEmptySeedMaterial) {
+  EXPECT_THAT(DecodeSeedMaterial(""), Optional(IsEmpty()));
+  EXPECT_THAT(DecodeSeedMaterial(EncodeSeedMaterial({})), Optional(IsEmpty()));
+}
+
+TEST(DecodeSeedMaterialTest, ZeroPadsPartialTrailingBlock) {
+  // Base64 "AA" decodes to 1 zero byte; "AQEBAQA" decodes to {1, 1, 1, 1, 0}.
+  EXPECT_THAT(DecodeSeedMaterial("AA"), Optional(ElementsAre(0)));
+  EXPECT_THAT(DecodeSeedMaterial("AQEBAQA"),
+              Optional(ElementsAre(0x01010101u, 0u)));
 }
 
 TEST(DecodeSeedMaterialTest, FailsToDecodeInvalidSeedMaterial) {

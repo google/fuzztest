@@ -479,6 +479,7 @@ cc_library(
     hdrs = ["seed_seq.h"],
     deps = [
         ":logging",
+        "@abseil-cpp//absl/base",
         "@abseil-cpp//absl/random",
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",

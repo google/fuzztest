@@ -436,6 +436,7 @@ fuzztest_cc_library(
     "seed_seq.cc"
   DEPS
     fuzztest::common_logging
+    absl::base
     absl::random_random
     absl::strings
     absl::span
