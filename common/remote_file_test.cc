@@ -25,6 +25,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <system_error>  // NOLINT
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -84,6 +85,8 @@ TEST(RemoteFile, ReadRegularFile) {
 TEST(RemoteFile, ReadAndGetSizeFailOnNonSeekableFifo) {
   const fs::path temp_dir{GetTestTempDir(test_info_->name())};
   const std::string fifo_path = (temp_dir / "test_fifo").string();
+  std::error_code ec;
+  fs::remove(fifo_path, ec);
   ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
 
   // Hold the FIFO open with O_RDWR so fopen(..., "r") does not block waiting
@@ -103,6 +106,7 @@ TEST(RemoteFile, ReadAndGetSizeFailOnNonSeekableFifo) {
   const absl::StatusOr<int64_t> size = RemoteFileGetSize(fifo_path);
   ::close(keepalive_fd);
   EXPECT_FALSE(size.status().ok());
+  EXPECT_EQ(::unlink(fifo_path.c_str()), 0);
 }
 #endif  // !defined(_MSC_VER)
 
