@@ -14,6 +14,12 @@
 
 #include "./common/remote_file.h"
 
+#if !defined(_MSC_VER)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <cstdint>
 #include <filesystem>  // NOLINT
 #include <fstream>
@@ -62,6 +68,43 @@ TEST(RemoteFile, GetSize) {
     EXPECT_EQ(*size, file_contents2.size());
   }
 }
+
+TEST(RemoteFile, ReadRegularFile) {
+  const fs::path temp_dir{GetTestTempDir(test_info_->name())};
+  const std::string file_path = temp_dir / "file_01";
+  const std::string expected = "hello fuzztest";
+  ASSERT_TRUE(RemoteFileSetContents(file_path, expected).ok());
+
+  std::string actual;
+  ASSERT_TRUE(RemoteFileGetContents(file_path, actual).ok());
+  EXPECT_EQ(actual, expected);
+}
+
+#if !defined(_MSC_VER)
+TEST(RemoteFile, ReadAndGetSizeFailOnNonSeekableFifo) {
+  const fs::path temp_dir{GetTestTempDir(test_info_->name())};
+  const std::string fifo_path = (temp_dir / "test_fifo").string();
+  ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+
+  // Hold the FIFO open with O_RDWR so fopen(..., "r") does not block waiting
+  // for a writer, then close the extra fd before reading.
+  int keepalive_fd = ::open(fifo_path.c_str(), O_RDWR | O_NONBLOCK);
+  ASSERT_GE(keepalive_fd, 0);
+  absl::StatusOr<RemoteFile*> file = RemoteFileOpen(fifo_path, "r");
+  ::close(keepalive_fd);
+  ASSERT_TRUE(file.status().ok()) << file.status();
+
+  std::string contents;
+  EXPECT_FALSE(RemoteFileRead(*file, contents).ok());
+  EXPECT_TRUE(RemoteFileClose(*file).ok());
+
+  keepalive_fd = ::open(fifo_path.c_str(), O_RDWR | O_NONBLOCK);
+  ASSERT_GE(keepalive_fd, 0);
+  const absl::StatusOr<int64_t> size = RemoteFileGetSize(fifo_path);
+  ::close(keepalive_fd);
+  EXPECT_FALSE(size.status().ok());
+}
+#endif  // !defined(_MSC_VER)
 
 TEST(RemoteMkdir, CreatesMissingParentDirectories) {
   const fs::path temp_dir = GetTestTempDir(test_info_->name());
