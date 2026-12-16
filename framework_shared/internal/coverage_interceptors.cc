@@ -91,7 +91,7 @@ static FUZZTEST_NO_SANITIZE int memcasecmp_fallback(const void* s1,
 }
 
 // memcmp interceptor.
-// Calls the real memcmp() and possibly modifies state.cmp_feature_set.
+// Calls the real memcmp() and traces the comparison via tls.TraceMemCmp().
 extern "C" FUZZTEST_NO_SANITIZE int memcmp(const void* s1, const void* s2,
                                            size_t n) {
   const int result = fuzztest_memcmp_orig ? fuzztest_memcmp_orig(s1, s2, n)
@@ -109,7 +109,7 @@ extern "C" FUZZTEST_NO_SANITIZE int memcmp(const void* s1, const void* s2,
 // interceptors and `TraceMemCmp`.
 
 // strcmp interceptor.
-// Calls the real strcmp() and possibly modifies state.cmp_feature_set.
+// Calls the real strcmp() and traces the comparison via tls.TraceMemCmp().
 extern "C" FUZZTEST_NO_SANITIZE int strcmp(const char* s1, const char* s2) {
   // Find the length of the shorter string, as this determines the actual number
   // of bytes that are compared. Note that this is needed even if we call
@@ -132,7 +132,7 @@ extern "C" FUZZTEST_NO_SANITIZE int strcmp(const char* s1, const char* s2) {
 }
 
 // strncmp interceptor.
-// Calls the real strncmp() and possibly modifies state.cmp_feature_set.
+// Calls the real strncmp() and traces the comparison via tls.TraceMemCmp().
 extern "C" FUZZTEST_NO_SANITIZE int strncmp(const char* s1, const char* s2,
                                             size_t n) {
   // Find the length of the shorter string, as this determines the actual number
@@ -156,7 +156,7 @@ extern "C" FUZZTEST_NO_SANITIZE int strncmp(const char* s1, const char* s2,
 }
 
 // strcasecmp interceptor.
-// Calls the real strcasecmp() and possibly modifies state.cmp_feature_set.
+// Calls the real strcasecmp() and traces the comparison via tls.TraceMemCmp().
 extern "C" FUZZTEST_NO_SANITIZE int strcasecmp(const char* s1, const char* s2) {
   // Find the length of the shorter string, as this determines the actual number
   // of bytes that are compared. Note that this is needed even if we call
@@ -179,7 +179,7 @@ extern "C" FUZZTEST_NO_SANITIZE int strcasecmp(const char* s1, const char* s2) {
 }
 
 // strncasecmp interceptor.
-// Calls the real strncasecmp() and possibly modifies state.cmp_feature_set.
+// Calls the real strncasecmp() and traces the comparison via tls.TraceMemCmp().
 extern "C" FUZZTEST_NO_SANITIZE int strncasecmp(const char* s1, const char* s2,
                                                 size_t n) {
   // Find the length of the shorter string, as this determines the actual number
