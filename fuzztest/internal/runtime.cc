@@ -230,15 +230,17 @@ class FuzzTestFatalLogSink : public absl::LogSink {
 
 }  // namespace
 
-ReproducerOutputLocation GetReproducerOutputLocation() {
+ReproducerOutputLocation GetReproducerOutputLocation(bool is_fatal) {
 #ifdef FUZZTEST_USE_CENTIPEDE
-  // TODO: b/587390979 - Fix the duplicated reproducer output when running with
-  // Centipede in-process execution.
   if (std::getenv("CENTIPEDE_RUNNER_FLAGS") != nullptr) {
     return ReproducerOutputLocation{
         "", ReproducerOutputLocation::Type::kReportToController};
   }
 #endif
+  if (!is_fatal && Runtime::instance().running_in_process_worker()) {
+    return ReproducerOutputLocation{
+        "", ReproducerOutputLocation::Type::kReportToController};
+  }
   auto env = absl::NullSafeStringView(getenv("FUZZTEST_REPRODUCERS_OUT_DIR"));
   if (!env.empty()) {
     return ReproducerOutputLocation{
@@ -273,7 +275,7 @@ void PrintReproducerIfRequested(RawSink out, const FuzzTest& test,
   const std::string test_name =
       absl::StrCat(test.suite_name(), ".", test.test_name());
   if (!is_reproducer_in_corpus_db) {
-    const auto out_location = GetReproducerOutputLocation();
+    const auto out_location = GetReproducerOutputLocation(/*is_fatal=*/true);
     switch (out_location.type) {
       case ReproducerOutputLocation::Type::kUserSpecified:
         absl::Format(out, "Reproducer file was dumped at:\n%s\n",
@@ -389,8 +391,8 @@ void Runtime::WaitWhileCrashSignatureIsWrittenByAnotherThread() const {
 }
 
 // TODO(lszekeres): Return absl::StatusOr when WriteDataToDir returns StatusOr.
-std::string Runtime::DumpReproducer() const {
-  const auto out_location = GetReproducerOutputLocation();
+std::string Runtime::DumpReproducer(bool is_fatal) const {
+  const auto out_location = GetReproducerOutputLocation(is_fatal);
   if (out_location.type == ReproducerOutputLocation::Type::kUnspecified) {
     absl::FPrintF(GetStderr(),
                   "[.] No reproducer output location specified - not writing "
@@ -430,10 +432,56 @@ void Runtime::PrintFinalStats(RawSink out) const {
 #endif
 }
 
-void Runtime::PrintReport(RawSink out) {
+void Runtime::FormatCrashMetadata(bool is_setup_failure,
+                                  CrashMetadataListenerRef callback) const {
+  const std::optional<absl::string_view> crash_type = this->crash_type();
+  const absl::string_view resolved_crash_type =
+      crash_type.value_or("Generic crash");
+  const absl::string_view raw_signature =
+      crash_signature().value_or(resolved_crash_type);
+  const absl::string_view prefix = is_setup_failure ? "SETUP FAILURE: " : "";
+
+  char description_buffer[2048];
+  const size_t description_size = FuzzTestFormatCrashDescription(
+      prefix.data(), prefix.size(), resolved_crash_type.data(),
+      resolved_crash_type.size(), raw_signature.data(),
+      crash_type.has_value() ? raw_signature.size() : 0, description_buffer,
+      sizeof(description_buffer));
+
+  char signature_buffer[1024];
+  SignalSafeBufferWriter signature_writer(signature_buffer);
+  signature_writer.Append(prefix);
+  signature_writer.Append(raw_signature);
+
+  callback(absl::string_view(description_buffer, description_size),
+           signature_writer.GetView());
+}
+
+void Runtime::PrintReport(RawSink out, bool is_fatal) {
   // We don't want to try and print a fuzz report when we are not running a fuzz
   // test, even if we got a crash.
-  if (!reporter_enabled_.exchange(false)) return;
+  if (!reporter_enabled_.exchange(false)) {
+    // If a non-fatal report earlier in this input deferred dumping the
+    // reproducer to the in-process controller, a subsequent fatal crash will
+    // terminate the process before the controller can export it, so dump it
+    // now.
+    if (is_fatal && current_args_ != nullptr &&
+        deferred_in_process_reproducer_dump_.exchange(
+            false, std::memory_order_acq_rel)) {
+      const std::string reproducer_path = DumpReproducer(/*is_fatal=*/true);
+      if (!reproducer_path.empty() &&
+          !(current_configuration_ &&
+            current_configuration_->crashing_input_to_reproduce)) {
+        PrintReproducerIfRequested(out, *current_test_, current_configuration_,
+                                   reproducer_path);
+        absl::Format(out, "%s", GetSeparator());
+      }
+    }
+    return;
+  }
+  if (!is_fatal && running_in_process_worker_ && current_args_ != nullptr) {
+    deferred_in_process_reproducer_dump_.store(true, std::memory_order_release);
+  }
 
   if (auto* coverage = GetExecutionCoverage()) {
     // Turn off tracing to avoid having the report trigger more problems during
@@ -443,33 +491,16 @@ void Runtime::PrintReport(RawSink out) {
 
   if (crash_handler_hook) crash_handler_hook();
 
-  for (CrashMetadataListenerRef listener : crash_metadata_listeners_) {
-    const std::optional<absl::string_view> crash_type = this->crash_type();
-    const absl::string_view resolved_crash_type =
-        crash_type.value_or("Generic crash");
-    const absl::string_view raw_signature =
-        crash_signature().value_or(resolved_crash_type);
-    const absl::string_view prefix =
-        current_args_ == nullptr ||
-                diff_failure_report_.load(std::memory_order_acquire) ==
-                    DiffReportKind::kError
-            ? "SETUP FAILURE: "
-            : "";
-
-    char description_buffer[2048];
-    const size_t description_size = FuzzTestFormatCrashDescription(
-        prefix.data(), prefix.size(), resolved_crash_type.data(),
-        resolved_crash_type.size(), raw_signature.data(),
-        crash_type.has_value() ? raw_signature.size() : 0, description_buffer,
-        sizeof(description_buffer));
-
-    char signature_buffer[1024];
-    SignalSafeBufferWriter signature_writer(signature_buffer);
-    signature_writer.Append(prefix);
-    signature_writer.Append(raw_signature);
-
-    listener(absl::string_view(description_buffer, description_size),
-             signature_writer.GetView());
+  if (!crash_metadata_listeners_.empty()) {
+    FormatCrashMetadata(
+        /*is_setup_failure=*/current_args_ == nullptr ||
+            diff_failure_report_.load(std::memory_order_acquire) ==
+                DiffReportKind::kError,
+        [this](absl::string_view description, absl::string_view signature) {
+          for (CrashMetadataListenerRef listener : crash_metadata_listeners_) {
+            listener(description, signature);
+          }
+        });
   }
 
   if (run_mode() != RunMode::kUnitTest) {
@@ -587,7 +618,7 @@ void Runtime::PrintReport(RawSink out) {
                    "For reproducing findings please rely on file based "
                    "reproduction.\n");
     }
-    const std::string reproducer_path = DumpReproducer();
+    const std::string reproducer_path = DumpReproducer(is_fatal);
     PrintReproducerIfRequested(out, *current_test_, current_configuration_,
                                reproducer_path);
   } else {
@@ -856,7 +887,7 @@ static void HandleCrash(int signum, siginfo_t* info, void* ucontext) {
       runtime.WaitWhileCrashSignatureIsWrittenByAnotherThread();
     }
     // Dump our info first.
-    runtime.PrintReport(&stderr_sink);
+    runtime.PrintReport(&stderr_sink, /*is_fatal=*/true);
     // The old signal handler might print important messages (e.g., strack
     // trace) to the original file descriptors, therefore we restore them before
     // calling them.
@@ -923,8 +954,9 @@ void InstallSignalHandlers() {
     // Eg a divide by zero is intercepted by ASan and it terminates the process
     // after printing its output. This handler helps us print our output
     // afterwards.
-    __sanitizer_set_death_callback(
-        [](auto...) { Runtime::instance().PrintReport(&stderr_sink); });
+    __sanitizer_set_death_callback([](auto...) {
+      Runtime::instance().PrintReport(&stderr_sink, /*is_fatal=*/true);
+    });
 #endif
 
     if (const char* disabled = std::getenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
@@ -958,7 +990,9 @@ void Runtime::PrintFinalStatsOnDefaultSink() const {
   PrintFinalStats(&stderr_sink);
 }
 
-void Runtime::PrintReportOnDefaultSink() { PrintReport(&stderr_sink); }
+void Runtime::PrintReportOnDefaultSink(bool is_fatal) {
+  PrintReport(&stderr_sink, is_fatal);
+}
 
 #else   // __linux__ || __APPLE__
 // TODO(sbenzaquen): We should still install signal handlers in other systems.
@@ -966,7 +1000,7 @@ void InstallSignalHandlers() {}
 
 void Runtime::PrintFinalStatsOnDefaultSink() const {}
 
-void Runtime::PrintReportOnDefaultSink() {}
+void Runtime::PrintReportOnDefaultSink(bool /*is_fatal*/) {}
 #endif  // __linux__ || __APPLE__
 
 void InstallUnexpectedExitHandler() {
@@ -1244,7 +1278,7 @@ void Runtime::FinishDiffFailureReport(std::string crash_type,
   diff_failure_report_.store(
       is_mismatch ? DiffReportKind::kMismatch : DiffReportKind::kError,
       std::memory_order_release);
-  PrintReportOnDefaultSink();
+  PrintReportOnDefaultSink(/*is_fatal=*/false);
   diff_failure_report_.store(DiffReportKind::kNone, std::memory_order_release);
 }
 

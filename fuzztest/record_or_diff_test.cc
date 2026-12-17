@@ -1018,7 +1018,7 @@ TEST_F(RecordOrDiffTest,
               Optional(std::string("GoogleTest assertion")));
 
   std::string report;
-  runtime().PrintReport(&report);
+  runtime().PrintReport(&report, /*is_fatal=*/false);
   EXPECT_THAT(captured_description, StartsWith("GoogleTest assertion"));
   EXPECT_THAT(captured_description, Not(StartsWith("SETUP FAILURE:")));
   EXPECT_THAT(report, HasSubstr("=== Regression test draft"));

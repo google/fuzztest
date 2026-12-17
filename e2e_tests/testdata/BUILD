@@ -106,7 +106,10 @@ cc_binary(
         "@com_google_fuzztest//fuzztest/internal:test_protobuf_cc_proto",
         "@protobuf",
         "@re2",
-    ],
+    ] + select({
+        "@com_google_fuzztest//fuzztest:use_centipede": ["@com_google_fuzztest//centipede:centipede_runner_no_main"],
+        "//conditions:default": [],
+    }),
 )
 
 # Must be a separate binary, as the invalid seeds make the binary crash at
