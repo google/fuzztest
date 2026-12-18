@@ -68,6 +68,15 @@ absl::string_view FormatTwoThreadCrashSignature(
     absl::string_view crash_type, absl::string_view f0, absl::string_view f1,
     absl::Span<char> out_buffer ABSL_ATTRIBUTE_LIFETIME_BOUND);
 
+// TODO(b/591357451): Remove from this header once signal handlers move into
+// `framework_shared/`.
+// Records `crash_type` and computes a stack-based crash signature (using
+// `ucontext` when non-null) if no crash has been recorded yet; otherwise waits
+// (up to a few seconds) for any concurrent signature computation on another
+// thread to finish. Async-signal-safe.
+void RecordStackCrashOrWait(absl::string_view crash_type,
+                            const void* ucontext = nullptr);
+
 }  // namespace fuzztest::internal
 
 #endif  // FUZZTEST_FRAMEWORK_SHARED_INTERNAL_CRASH_REPORTING_INTERNAL_H_

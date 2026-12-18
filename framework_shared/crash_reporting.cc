@@ -21,8 +21,18 @@
 #endif
 #endif
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <time.h>
+
+#include <cerrno>
+#endif
+
 #if defined(__linux__)
+#include <sys/syscall.h>
 #include <ucontext.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
 #endif
 
 #include <algorithm>
@@ -89,6 +99,7 @@ constexpr absl::string_view kInternalPrefixes[] = {
 constexpr absl::string_view kInternalFunctions[] = {
     "FuzzTestComputeSanitizerCrashSignature",
     "FuzzTestComputeStackCrashSignature",
+    "FuzzTestRecordStackCrash",
     "RUN_ALL_TESTS",
     "SignalAction",
     "SignalHandler",
@@ -555,10 +566,289 @@ absl::string_view FormatTwoThreadCrashSignature(absl::string_view crash_type,
   return absl::string_view(out_buffer.data(), offset);
 }
 
+namespace {
+
 ABSL_ATTRIBUTE_NO_SANITIZE_CFI void InvokeSanitizerErrorSummaryCallback(
     FuzzTestSanitizerErrorSummaryCallback callback,
     absl::string_view crash_type) {
   callback(crash_type.data(), crash_type.size());
+}
+
+uintptr_t GetCurrentThreadId() {
+#if defined(__linux__)
+  return static_cast<uintptr_t>(syscall(SYS_gettid));
+#elif defined(__APPLE__)
+  return reinterpret_cast<uintptr_t>(pthread_self());
+#else
+  return 0;
+#endif
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+// Sleeps for `milliseconds`, resuming if interrupted by a signal, without
+// modifying `errno`. Async-signal-safe.
+void SleepMilliseconds(int milliseconds) {
+  const int saved_errno = errno;
+  struct timespec remaining = {
+      milliseconds / 1000, static_cast<long>(milliseconds % 1000) * 1000000L};
+  while (nanosleep(&remaining, &remaining) == -1 && errno == EINTR) {
+  }
+  errno = saved_errno;
+}
+#endif  // defined(__linux__) || defined(__APPLE__)
+
+// Process-wide lock-free crash metadata storage (crash type, crash signature,
+// and assertion failure key).
+//
+// All fields share a single lock-free state machine packed into `version_`
+// (upper 62 bits = monotonic generation, low 2 bits = `State`):
+// - `kEmpty` -> `kWritingType`: first writer claims exclusive ownership and
+//   copies `crash_type` and optional `assertion_failure_key` into static
+//   buffers.
+// - `kWritingType` -> `kWritingSignature`: `crash_type` (and any
+//   `assertion_failure_key`) are complete; writer populates `crash_signature`
+//   (e.g., by unwinding and symbolizing the stack).
+// - `kWritingSignature` -> `kReady`: all fields are published together.
+// - `kReady` -> `kEmpty`: `Reset()` clears all fields in one atomic CAS,
+//   leaving in-progress writes untouched.
+//
+// This guarantees cross-field consistency across concurrent threads and
+// same-thread signal interruptions, avoids data races on metadata sizes, and
+// preserves `crash_type` if the writer itself crashes while symbolizing.
+class CrashMetadataState {
+ public:
+  constexpr CrashMetadataState() = default;
+
+  // Claims the crash state if empty, records `crash_type` and optional
+  // `assertion_failure_key` (sanitized), and invokes
+  // `write_signature(sanitized_key, absl::Span<char> out)` (returning the bytes
+  // written, or 0 to leave the signature unset). Returns true iff this call
+  // claimed the crash state.
+  template <typename WriteSignature>
+  bool RecordIfUnset(absl::string_view crash_type,
+                     absl::string_view assertion_failure_key,
+                     WriteSignature write_signature) {
+    if (crash_type.empty()) return false;
+    uint64_t expected = version_.load(std::memory_order_acquire);
+    while (true) {
+      if (StateOf(expected) != State::kEmpty) return false;
+      const uint64_t next_gen = GenOf(expected) + 1;
+      const uint64_t claimed = MakeVersion(next_gen, State::kWritingType);
+      if (version_.compare_exchange_weak(expected, claimed,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+        writer_thread_.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        const size_t type_size =
+            CopyToBuffer(crash_type, absl::Span<char>(crash_type_buf_));
+        crash_type_size_.store(type_size, std::memory_order_release);
+        const size_t key_size =
+            assertion_failure_key.empty()
+                ? 0
+                : SanitizeAssertionFailureKey(
+                      assertion_failure_key,
+                      absl::Span<char>(assertion_failure_key_buf_));
+        assertion_failure_key_size_.store(key_size, std::memory_order_release);
+        crash_signature_size_.store(0, std::memory_order_release);
+        version_.store(MakeVersion(next_gen, State::kWritingSignature),
+                       std::memory_order_release);
+
+        const absl::string_view sanitized_key(assertion_failure_key_buf_,
+                                              key_size);
+        const size_t sig_size = write_signature(
+            sanitized_key, absl::Span<char>(crash_signature_buf_));
+        crash_signature_size_.store(
+            std::min(sig_size, sizeof(crash_signature_buf_)),
+            std::memory_order_release);
+        writer_thread_.store(0, std::memory_order_relaxed);
+        version_.store(MakeVersion(next_gen, State::kReady),
+                       std::memory_order_release);
+        return true;
+      }
+    }
+  }
+
+  // Resets a `kReady` crash state back to `kEmpty` in a single atomic CAS.
+  // Leaves in-progress writes untouched. Returns false iff a write is
+  // currently in progress.
+  bool Reset() {
+    uint64_t expected = version_.load(std::memory_order_acquire);
+    while (true) {
+      const State state = StateOf(expected);
+      if (state == State::kEmpty) return true;
+      if (state != State::kReady) return false;
+      const uint64_t cleared = MakeVersion(GenOf(expected), State::kEmpty);
+      if (version_.compare_exchange_weak(expected, cleared,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+        return true;
+      }
+    }
+  }
+
+  // If another thread is currently writing crash metadata, waits (up to a few
+  // seconds) for it to finish so crash reports include the complete metadata.
+  // Does not wait if the calling thread is the writer (e.g., if it crashed
+  // while symbolizing). Async-signal-safe.
+  void WaitWhileWritingByAnotherThread() const {
+#if defined(__linux__) || defined(__APPLE__)
+    constexpr int kPollIntervalMs = 1;
+    constexpr int kMaxPolls = 3000;  // 3 seconds.
+    for (int i = 0; i < kMaxPolls && IsWriting(); ++i) {
+      if (IsBeingWrittenByCurrentThread()) return;
+      SleepMilliseconds(kPollIntervalMs);
+    }
+#endif
+  }
+
+  // Populates `*out` with a consistent snapshot of the recorded metadata.
+  // If called from the writer thread after crashing mid-symbolization
+  // (`kWritingSignature`), returns the already-recorded `crash_type` with an
+  // unset signature.
+  void Get(FuzzTestCrashMetadata* out) const {
+    *out = {};
+    const uint64_t v1 = version_.load(std::memory_order_acquire);
+    const State state = StateOf(v1);
+    if (state == State::kReady) {
+      const size_t type_size = crash_type_size_.load(std::memory_order_acquire);
+      const size_t sig_size =
+          crash_signature_size_.load(std::memory_order_acquire);
+      const size_t key_size =
+          assertion_failure_key_size_.load(std::memory_order_acquire);
+      const uint64_t v2 = version_.load(std::memory_order_acquire);
+      if (v1 != v2) return;
+      if (type_size > 0) {
+        out->crash_type = crash_type_buf_;
+        out->crash_type_size = type_size;
+      }
+      if (sig_size > 0) {
+        out->crash_signature = crash_signature_buf_;
+        out->crash_signature_size = sig_size;
+      }
+      if (key_size > 0) {
+        out->assertion_failure_key = assertion_failure_key_buf_;
+        out->assertion_failure_key_size = key_size;
+      }
+      return;
+    }
+    if (state == State::kWritingSignature && IsBeingWrittenByCurrentThread()) {
+      const size_t type_size = crash_type_size_.load(std::memory_order_acquire);
+      if (type_size > 0) {
+        out->crash_type = crash_type_buf_;
+        out->crash_type_size = type_size;
+      }
+      const size_t key_size =
+          assertion_failure_key_size_.load(std::memory_order_acquire);
+      if (key_size > 0) {
+        out->assertion_failure_key = assertion_failure_key_buf_;
+        out->assertion_failure_key_size = key_size;
+      }
+    }
+  }
+
+ private:
+  enum class State : uint64_t {
+    kEmpty = 0,
+    kWritingType = 1,
+    kWritingSignature = 2,
+    kReady = 3,
+  };
+
+  static constexpr uint64_t kStateMask = 0x3;
+  static constexpr State StateOf(uint64_t v) {
+    return static_cast<State>(v & kStateMask);
+  }
+  static constexpr uint64_t GenOf(uint64_t v) { return v >> 2; }
+  static constexpr uint64_t MakeVersion(uint64_t gen, State state) {
+    return (gen << 2) | static_cast<uint64_t>(state);
+  }
+
+  bool IsWriting() const {
+    const State state = StateOf(version_.load(std::memory_order_acquire));
+    return state == State::kWritingType || state == State::kWritingSignature;
+  }
+
+  bool IsBeingWrittenByCurrentThread() const {
+    const uintptr_t this_thread = GetCurrentThreadId();
+    return this_thread != 0 && IsWriting() &&
+           writer_thread_.load(std::memory_order_relaxed) == this_thread;
+  }
+
+  std::atomic<uint64_t> version_{0};
+  // The thread that claimed the state while writing, or 0 (if unset or
+  // unknown).
+  std::atomic<uintptr_t> writer_thread_{0};
+  char crash_type_buf_[256] = {};
+  std::atomic<size_t> crash_type_size_{0};
+  char crash_signature_buf_[1024] = {};
+  std::atomic<size_t> crash_signature_size_{0};
+  char assertion_failure_key_buf_[kMaxAssertionFailureKeySize] = {};
+  std::atomic<size_t> assertion_failure_key_size_{0};
+};
+
+ABSL_CONST_INIT CrashMetadataState crash_metadata;
+
+bool RecordCrash(absl::string_view crash_type,
+                 absl::string_view crash_signature) {
+  return crash_metadata.RecordIfUnset(
+      crash_type, /*assertion_failure_key=*/"",
+      [crash_signature](absl::string_view, absl::Span<char> sig_out) {
+        return crash_signature.empty() ? 0
+                                       : CopyToBuffer(crash_signature, sig_out);
+      });
+}
+
+bool RecordStackCrash(absl::string_view crash_type) {
+  return crash_metadata.RecordIfUnset(
+      crash_type, /*assertion_failure_key=*/"",
+      [crash_type](absl::string_view, absl::Span<char> sig_out) {
+        return FuzzTestComputeStackCrashSignature(
+            crash_type.data(), crash_type.size(), /*ucontext=*/nullptr,
+            sig_out.data(), sig_out.size());
+      });
+}
+
+bool RecordAssertionFailure(absl::string_view crash_type,
+                            absl::string_view assertion_failure_key) {
+  return crash_metadata.RecordIfUnset(
+      crash_type, assertion_failure_key,
+      [crash_type](absl::string_view sanitized_key, absl::Span<char> sig_out) {
+        size_t offset = 0;
+        AppendToBuffer(sig_out, offset, crash_type);
+        if (!sanitized_key.empty()) {
+          AppendToBuffer(sig_out, offset, ":");
+          AppendToBuffer(sig_out, offset, sanitized_key);
+        }
+        return offset;
+      });
+}
+
+void RecordSanitizerCrashOrWait(absl::string_view crash_type) {
+  const bool recorded = crash_metadata.RecordIfUnset(
+      crash_type, /*assertion_failure_key=*/"",
+      [crash_type](absl::string_view, absl::Span<char> sig_out) {
+        return FuzzTestComputeSanitizerCrashSignature(
+            crash_type.data(), crash_type.size(), sig_out.data(),
+            sig_out.size());
+      });
+  if (!recorded) {
+    crash_metadata.WaitWhileWritingByAnotherThread();
+  }
+}
+
+}  // namespace
+
+void RecordStackCrashOrWait(absl::string_view crash_type,
+                            const void* ucontext) {
+  const bool recorded = crash_metadata.RecordIfUnset(
+      crash_type, /*assertion_failure_key=*/"",
+      [crash_type, ucontext](absl::string_view, absl::Span<char> sig_out) {
+        return FuzzTestComputeStackCrashSignature(
+            crash_type.data(), crash_type.size(), ucontext, sig_out.data(),
+            sig_out.size());
+      });
+  if (!recorded) {
+    crash_metadata.WaitWhileWritingByAnotherThread();
+  }
 }
 
 }  // namespace fuzztest::internal
@@ -569,7 +859,6 @@ __sanitizer_report_error_summary(const char* error_summary) {
   const FuzzTestSanitizerErrorSummaryCallback callback =
       fuzztest::internal::sanitizer_error_summary_callback.load(
           std::memory_order_relaxed);
-  if (callback == nullptr) return;
   absl::StatusOr<absl::string_view> crash_type =
       fuzztest::internal::ParseCrashTypeFromSanitizerSummary(
           absl::NullSafeStringView(error_summary));
@@ -577,17 +866,31 @@ __sanitizer_report_error_summary(const char* error_summary) {
       << "Failed to extract sanitizer crash type: " << crash_type.status();
   const absl::string_view resolved_crash_type =
       crash_type.value_or("Sanitizer crash");
-  fuzztest::internal::InvokeSanitizerErrorSummaryCallback(callback,
-                                                          resolved_crash_type);
+  if (callback != nullptr) {
+    fuzztest::internal::InvokeSanitizerErrorSummaryCallback(
+        callback, resolved_crash_type);
+    return;
+  }
+  fuzztest::internal::RecordSanitizerCrashOrWait(resolved_crash_type);
 }
 // clang-format on
 
-extern "C" void FuzzTestSetSanitizerErrorSummaryCallback(
-    FuzzTestSanitizerErrorSummaryCallback callback) {
-  // Ensure the sanitizer error summary hook is retained by the linker (e.g.,
-  // under -Wl,--gc-sections) whenever a callback is registered.
+namespace fuzztest::internal {
+namespace {
+
+// Ensures the sanitizer error summary hook is retained by the linker (e.g.,
+// under -Wl,--gc-sections) whenever crash reporting is used.
+void RetainSanitizerErrorSummaryHook() {
   void (*volatile hook)(const char*) = &__sanitizer_report_error_summary;
   (void)hook;
+}
+
+}  // namespace
+}  // namespace fuzztest::internal
+
+extern "C" void FuzzTestSetSanitizerErrorSummaryCallback(
+    FuzzTestSanitizerErrorSummaryCallback callback) {
+  fuzztest::internal::RetainSanitizerErrorSummaryHook();
   fuzztest::internal::sanitizer_error_summary_callback.store(
       callback, std::memory_order_relaxed);
 }
@@ -727,4 +1030,49 @@ extern "C" void FuzzTestClearAllPendingAssertionFailureKeys() {
         "[!] Assertion failure key epoch overflowed; aborting.");
     std::abort();
   }
+}
+
+extern "C" bool FuzzTestRecordCrash(const char* crash_type_data,
+                                    size_t crash_type_size,
+                                    const char* crash_signature_data,
+                                    size_t crash_signature_size) {
+  if (crash_type_data == nullptr || crash_type_size == 0) return false;
+  const absl::string_view crash_signature =
+      (crash_signature_data != nullptr && crash_signature_size > 0)
+          ? absl::string_view(crash_signature_data, crash_signature_size)
+          : absl::string_view();
+  return fuzztest::internal::RecordCrash(
+      absl::string_view(crash_type_data, crash_type_size), crash_signature);
+}
+
+extern "C" bool FuzzTestRecordStackCrash(const char* crash_type_data,
+                                         size_t crash_type_size) {
+  if (crash_type_data == nullptr || crash_type_size == 0) return false;
+  return fuzztest::internal::RecordStackCrash(
+      absl::string_view(crash_type_data, crash_type_size));
+}
+
+extern "C" bool FuzzTestRecordAssertionFailure(
+    const char* crash_type_data, size_t crash_type_size,
+    const char* assertion_failure_key_data, size_t assertion_failure_key_size) {
+  if (crash_type_data == nullptr || crash_type_size == 0) return false;
+  const absl::string_view assertion_failure_key =
+      (assertion_failure_key_data != nullptr && assertion_failure_key_size > 0)
+          ? absl::string_view(assertion_failure_key_data,
+                              assertion_failure_key_size)
+          : absl::string_view();
+  return fuzztest::internal::RecordAssertionFailure(
+      absl::string_view(crash_type_data, crash_type_size),
+      assertion_failure_key);
+}
+
+extern "C" void FuzzTestGetCrashMetadata(FuzzTestCrashMetadata* out) {
+  fuzztest::internal::RetainSanitizerErrorSummaryHook();
+  if (out == nullptr) return;
+  fuzztest::internal::crash_metadata.Get(out);
+}
+
+extern "C" void FuzzTestResetCrashState() {
+  FuzzTestClearAllPendingAssertionFailureKeys();
+  fuzztest::internal::crash_metadata.Reset();
 }
