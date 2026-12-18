@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <utility>
@@ -77,7 +78,6 @@ __attribute__((noinline, no_sanitize("coverage"))) void PrintInput(
 // control_flow_test.cc and centipede_main_test.sh verify the exact line where
 // LLVMFuzzerTestOneInput is declared.
 // So if you move the declaration to another line, update these tests.
-//
 // This test does not use memcmp or similar to keep
 // the generated code very simple.
 static volatile void *ptr_sink = nullptr;
@@ -226,6 +226,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     [[maybe_unused]] static volatile int sink;
     static volatile int kFour = 4;  // volatile to avoid memcmp inlining.
     sink = memcmp(data + 4, data + 8, kFour);
+  }
+
+  // Same as above, but for bcmp.
+  // If input is "bcmpABCDEFGH" (A-H - any bytes), execute a comparison
+  // instruction via a 4-byte bcmp between ABCD and EFGH.
+  if (size == 4 + 4 + 4 && data[0] == 'b' && data[1] == 'c' && data[2] == 'm' &&
+      data[3] == 'p') {
+    [[maybe_unused]] static volatile int sink;
+    static volatile int kFour = 4;  // volatile to avoid bcmp inlining.
+    sink = bcmp(data + 4, data + 8, kFour);
   }
 
   // If input is "-1", return -1.
