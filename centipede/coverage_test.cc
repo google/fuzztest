@@ -404,6 +404,26 @@ TEST(Coverage, CMPFeaturesFromMemcmp) {
             ExtractDomainFeatures(features[1], feature_domains::k8bitCounters));
 }
 
+// Tests bcmp interceptor.
+TEST(Coverage, CMPFeaturesFromBcmp) {
+  Environment env;
+  env.binary = GetTargetPath();
+  auto features =
+      RunInputsAndCollectCoverage(env, {"bcmpAAAAAAAA", "bcmpAAAABBBB"});
+  EXPECT_EQ(features.size(), 2);
+  // CMP mod diff score features should be different.
+  EXPECT_NE(ExtractDomainFeatures(features[0], feature_domains::kCMPModDiff),
+            ExtractDomainFeatures(features[1], feature_domains::kCMPModDiff));
+  // But other CMP score features should be the same.
+  EXPECT_EQ(ExtractDomainFeatures(features[0], feature_domains::kCMPHamming),
+            ExtractDomainFeatures(features[1], feature_domains::kCMPHamming));
+  EXPECT_EQ(ExtractDomainFeatures(features[0], feature_domains::kCMPDiffLog),
+            ExtractDomainFeatures(features[1], feature_domains::kCMPDiffLog));
+  // But control flow features should be the same.
+  EXPECT_EQ(ExtractDomainFeatures(features[0], feature_domains::k8bitCounters),
+            ExtractDomainFeatures(features[1], feature_domains::k8bitCounters));
+}
+
 TEST(Coverage, PathFeatures) {
   Environment env;
   env.binary = GetTargetPath();
