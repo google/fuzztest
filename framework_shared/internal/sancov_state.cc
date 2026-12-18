@@ -381,7 +381,6 @@ void PrepareSancov(bool full_clear) {
     if (sancov_state->flags.use_dataflow_features)
       sancov_state->data_flow_feature_set.ForEachNonZeroBit([](size_t idx) {});
     if (sancov_state->flags.use_cmp_features) {
-      sancov_state->cmp_feature_set.ForEachNonZeroBit([](size_t idx) {});
       sancov_state->cmp_eq_set.ForEachNonZeroBit([](size_t idx) {});
       sancov_state->cmp_moddiff_set.ForEachNonZeroBit([](size_t idx) {});
       sancov_state->cmp_hamming_set.ForEachNonZeroBit([](size_t idx) {});
@@ -466,11 +465,6 @@ void PostProcessSancov(bool reject_input) {
 
   // Convert cmp bit set to features.
   if (sancov_state->flags.use_cmp_features) {
-    // TODO(b/586537122): Remove cmp_feature_set.
-    sancov_state->cmp_feature_set.ForEachNonZeroBit(
-        [&feature_handler](size_t idx) {
-          feature_handler(feature_domains::kCMP.ConvertToMe(idx));
-        });
     sancov_state->cmp_eq_set.ForEachNonZeroBit([&feature_handler](size_t idx) {
       feature_handler(feature_domains::kCMPEq.ConvertToMe(idx));
     });

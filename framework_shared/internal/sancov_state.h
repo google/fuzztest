@@ -267,13 +267,12 @@ struct SancovState {
       absl::kConstInit};
 
   // Tracing CMP instructions, capture events from these domains:
-  // kCMPEq, kCMPModDiff, kCMPHamming, kCMPModDiffLog, kCMPMsbEq.
+  // kCMPEq, kCMPModDiff, kCMPHamming, kCMPDiffLog.
   // See https://clang.llvm.org/docs/SanitizerCoverage.html#tracing-data-flow.
   ConcurrentBitSet<kCmpFeatureSetSize> cmp_eq_set{absl::kConstInit};
   ConcurrentBitSet<kCmpFeatureSetSize> cmp_moddiff_set{absl::kConstInit};
   ConcurrentBitSet<kCmpFeatureSetSize> cmp_hamming_set{absl::kConstInit};
   ConcurrentBitSet<kCmpFeatureSetSize> cmp_difflog_set{absl::kConstInit};
-  ConcurrentBitSet<kCmpFeatureSetSize> cmp_feature_set{absl::kConstInit};
 
   // We think that call stack produces rich signal, so we give a few bits to it.
   static constexpr size_t kCallStackFeatureSetSize = 1 << 24;
