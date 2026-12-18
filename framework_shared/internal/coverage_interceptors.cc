@@ -48,6 +48,8 @@ void CoverageInterceptor() {}  // to be referenced in sancov_state.cc
 
 FUZZTEST_DECLARE_ORIG_FUNC(int, memcmp,
                            (const void* s1, const void* s2, size_t n));
+FUZZTEST_DECLARE_ORIG_FUNC(int, bcmp,
+                           (const void* s1, const void* s2, size_t n));
 FUZZTEST_DECLARE_ORIG_FUNC(int, strcmp, (const char* s1, const char* s2));
 FUZZTEST_DECLARE_ORIG_FUNC(int, strncmp,
                            (const char* s1, const char* s2, size_t n));
@@ -103,6 +105,26 @@ extern "C" FUZZTEST_NO_SANITIZE int memcmp(const void* s1, const void* s2,
                   reinterpret_cast<const uint8_t *>(s1),
                   reinterpret_cast<const uint8_t *>(s2), n, result == 0);
   return NormalizeCmpResult(result);
+}
+
+// bcmp interceptor.
+// Calls the real bcmp() and traces the comparison via tls.TraceMemCmp().
+// LLVM lowers memcmp(..., ...) == 0 to bcmp() when builtins are enabled (e.g.
+// in Rust slice/string equality), so intercepting bcmp() preserves CMP and
+// auto-dictionary feedback where -fno-builtin is unavailable.
+extern "C" FUZZTEST_NO_SANITIZE int bcmp(const void* s1, const void* s2,
+                                         size_t n) {
+  const int result = fuzztest_bcmp_orig ? fuzztest_bcmp_orig(s1, s2, n)
+                                        : memcmp_fallback(s1, s2, n);
+  if (ABSL_PREDICT_FALSE(!tls.traced)) {
+    return result;
+  }
+  tls.TraceMemCmp(reinterpret_cast<uintptr_t>(__builtin_return_address(0)),
+                  reinterpret_cast<const uint8_t*>(s1),
+                  reinterpret_cast<const uint8_t*>(s2), n, result == 0);
+  // bcmp only specifies zero vs. non-zero; normalize to {0, 1} for stable CMP
+  // features.
+  return result != 0 ? 1 : 0;
 }
 
 // TODO(b/341111359): Investigate inefficiencies in the `strcmp`/`strncmp`

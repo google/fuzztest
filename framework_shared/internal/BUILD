@@ -71,6 +71,21 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "coverage_interceptors_test",
+    srcs = ["coverage_interceptors_test.cc"],
+    copts = DISABLE_SANCOV_COPTS,
+    env = {
+        "CENTIPEDE_RUNNER_FLAGS": ":use_cmp_features:use_auto_dictionary:",
+    },
+    deps = [
+        "@com_google_fuzztest//centipede:engine_abi",
+        "@com_google_fuzztest//centipede:feature",
+        "@com_google_fuzztest//framework_shared:sancov_runtime",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "crash_reporting_internal",
     hdrs = ["crash_reporting_internal.h"],
