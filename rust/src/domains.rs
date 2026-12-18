@@ -30,12 +30,56 @@ pub use map::Map;
 
 use anyhow;
 use anyhow::Context;
+use rand::Rng;
 
 use std::any::Any;
 
 pub use seeds::ReversibleDomain;
 pub use seeds::SeedableDomainExt;
 pub use seeds::Seeded;
+
+const DEFAULT_MAX_WIDTH_INIT_ATTEMPTS: usize = 8;
+
+/// Width-aware sampling hook for character domains used by [`containers::StrOf`] and
+/// [`containers::StringOf`].
+///
+/// Implementing `CharDomain` is required for any character domain passed to [`containers::StrOf`] or
+/// [`containers::StringOf`], while overriding [`CharDomain::init_with_max_width`] is optional:
+/// custom character domains can opt into the default bounded-rejection loop via
+/// `impl CharDomain for MyDomain {}`.
+///
+/// Primitive character domains ([`arbitrary::Arbitrary<char>`](crate::domains::arbitrary::Arbitrary)
+/// and [`range::InRange<char>`](crate::domains::range::InRange)) override
+/// `init_with_max_width` to sample directly from the exact conditional distribution
+/// `{c : c.len_utf8() <= max_width}` in O(1) time without rejection near tight byte-length
+/// bounds. Combinators such as [`Seeded`] may preserve their own balance between fitting seeds and
+/// fitting inner values rather than computing exact conditional Bayes weights.
+pub trait CharDomain: for<'a> Domain<UserValue<'a> = char> {
+    /// Initializes a `char` whose UTF-8 encoding occupies at most `max_width` bytes, returning
+    /// `Ok(None)` if no fitting character can be produced (for example, when `max_width == 0` or
+    /// when the domain only generates wider characters).
+    fn init_with_max_width(
+        &mut self,
+        rng: &mut dyn Rng,
+        max_width: usize,
+    ) -> anyhow::Result<Option<char>> {
+        if max_width == 0 {
+            return Ok(None);
+        }
+        if max_width >= 4 {
+            let corpus_val = self.init(rng)?;
+            return self.corpus_to_user_value(&corpus_val).map(Some);
+        }
+        for _ in 0..DEFAULT_MAX_WIDTH_INIT_ATTEMPTS {
+            let corpus_val = self.init(rng)?;
+            let ch = self.corpus_to_user_value(&corpus_val)?;
+            if ch.len_utf8() <= max_width {
+                return Ok(Some(ch));
+            }
+        }
+        Ok(None)
+    }
+}
 
 pub trait CloneAny: Any {
     fn clone_box(&self) -> Box<dyn CloneAny>;

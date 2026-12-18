@@ -14,6 +14,8 @@
 
 use fuzztest::domains::arbitrary::Arbitrary;
 use fuzztest::domains::containers::ContainerDomain;
+use fuzztest::domains::containers::StrOf;
+use fuzztest::domains::containers::StringOf;
 use fuzztest::domains::containers::VecOf;
 use fuzztest::domains::option_of::OptionOf;
 use fuzztest::domains::range::InRange;
@@ -28,6 +30,11 @@ fn fuzztest_macro_compiles_with_two_args(_a: i32, _b: i32) {}
 
 #[fuzztest(_a = VecOf::new(Arbitrary::<i32>::default()).with_max_len(10))]
 fn fuzztest_macro_compiles_with_vec(_a: Vec<i32>) {}
+
+#[fuzztest(
+    _a = StringOf::new(Arbitrary::<char>::default()).with_max_len(10),
+    _b = StrOf::new(Arbitrary::<char>::default()).with_min_len(10))]
+fn fuzztest_macro_compiles_with_string_and_ref_args<'a>(_a: String, _b: &'a str) {}
 
 #[fuzztest(_a = OptionOf::new(Arbitrary::<i32>::default()))]
 fn fuzztest_macro_compiles_with_option_of(_a: Option<i32>) {}
@@ -45,6 +52,7 @@ fn main() {
     // The property function is defined in the scope where the macro is
     // invoked, so it can be called directly, e.g. from a regression test.
     fuzztest_macro_compiles(0);
+    fuzztest_macro_compiles_with_string_and_ref_args(String::new(), "");
     fuzztest_macro_compiles_with_option_of(Some(0));
     fuzztest_macro_compiles_with_filter(2);
     fuzztest_macro_compiles_with_map(String::new());

@@ -17,13 +17,17 @@ use super::utility::map_char_to_int;
 use super::utility::map_int_to_char;
 use super::utility::mutate_integer;
 use super::utility::shrink_towards;
+use super::utility::utf8_width_prefix_count;
+use super::utility::SpecialValues;
 use super::utility::NUM_VALID_CODEPOINTS;
+use super::CharDomain;
 use super::Domain;
 use super::ReversibleDomain;
 use std::fmt;
 use std::marker::PhantomData;
 
 use anyhow;
+use rand::Rng;
 use rand::RngExt;
 
 /// Generates arbitrary values of type `T`.
@@ -315,6 +319,45 @@ impl Domain for Arbitrary<char> {
 
     fn validate_corpus_value(&self, _corpus_value: &Self::CorpusValue) -> anyhow::Result<()> {
         Ok(())
+    }
+}
+
+impl CharDomain for Arbitrary<char> {
+    fn init_with_max_width(
+        &mut self,
+        rng: &mut dyn Rng,
+        max_width: usize,
+    ) -> anyhow::Result<Option<char>> {
+        if max_width == 0 {
+            return Ok(None);
+        }
+        if max_width >= 4 {
+            return self.init(rng).map(Some);
+        }
+
+        // Exact conditional sampling of `choose_value::<char>` given `ch.len_utf8() <= max_width`:
+        // `choose_value` draws each of the `S` specials with weight 1/(S+1) and a uniform scalar
+        // from `[0, NUM_VALID_CODEPOINTS)` with weight 1/(S+1). Conditioning on `len_utf8 <= R`
+        // scales the specials branch by `k_r` and the uniform branch by `n_r / n_all`.
+        let specials = <char as SpecialValues>::get();
+        let fitting_count = specials.iter().filter(|ch| ch.len_utf8() <= max_width).count() as u64;
+        let total_codepoints = u64::from(NUM_VALID_CODEPOINTS);
+        let fitting_codepoints = u64::from(utf8_width_prefix_count(max_width));
+        let weight_specials = fitting_count * total_codepoints;
+        let draw = rng.random_range(0..(weight_specials + fitting_codepoints));
+        if draw < weight_specials {
+            let idx = (draw / total_codepoints) as usize;
+            let ch = specials
+                .iter()
+                .copied()
+                .filter(|ch| ch.len_utf8() <= max_width)
+                .nth(idx)
+                .expect("idx < fitting_count guarantees a matching special");
+            Ok(Some(ch))
+        } else {
+            let code = rng.random_range(0..fitting_codepoints as u32);
+            Ok(Some(map_int_to_char(code)))
+        }
     }
 }
 
@@ -914,6 +957,45 @@ mod tests {
         let mut rng = get_rng();
         for _ in 0..10 {
             expect_that!(domain.init(&mut rng).unwrap(), eq(()));
+        }
+    }
+
+    #[gtest]
+    fn test_arbitrary_char_init_with_max_width() {
+        let mut domain = Arbitrary::<char>::default();
+        let mut rng = get_rng();
+
+        expect_that!(domain.init_with_max_width(&mut rng, 0), ok(eq(&None)));
+
+        let specials = <char as SpecialValues>::get();
+        for max_width in 1..=5 {
+            let fitting_specials: HashSet<char> =
+                specials.iter().copied().filter(|ch| ch.len_utf8() <= max_width).collect();
+            let mut seen_specials = HashSet::new();
+            let mut saw_non_special = false;
+            // Every fitting special has weight >= 1 / (fitting_specials.len() + 1) >= 0.1; for
+            // max_width >= 3 the uniform branch has weight >= ~0.007.
+            let iters = if max_width >= 3 {
+                iterations_to_hit_all(2, 0.005)
+            } else {
+                iterations_to_hit_all(fitting_specials.len(), 0.05)
+            };
+            for _ in 0..iters {
+                let ch = domain
+                    .init_with_max_width(&mut rng, max_width)
+                    .expect("init_with_max_width should succeed")
+                    .expect("max_width >= 1 should yield a char");
+                expect_that!(ch.len_utf8(), le(max_width));
+                if specials.contains(&ch) {
+                    seen_specials.insert(ch);
+                } else {
+                    saw_non_special = true;
+                }
+            }
+            expect_that!(seen_specials, eq(&fitting_specials));
+            if max_width >= 3 {
+                expect_true!(saw_non_special, "max_width={max_width} should hit non-special chars");
+            }
         }
     }
 }
