@@ -190,6 +190,17 @@ cc_library(
     ],
 )
 
+cc_test(
+    name = "coverage_test",
+    srcs = ["coverage_test.cc"],
+    deps = [
+        ":coverage",
+        ":table_of_recent_compares",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_library(
     name = "fixture_driver",
     srcs = ["fixture_driver.cc"],

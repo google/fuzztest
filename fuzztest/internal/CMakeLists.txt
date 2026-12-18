@@ -138,6 +138,18 @@ fuzztest_cc_library(
     fuzztest::core_domains_impl
 )
 
+fuzztest_cc_test(
+  NAME
+    coverage_test
+  SRCS
+    "coverage_test.cc"
+  DEPS
+    fuzztest::coverage
+    fuzztest::table_of_recent_compares
+    absl::span
+    GTest::gmock_main
+)
+
 fuzztest_cc_library(
   NAME
     fixture_driver
