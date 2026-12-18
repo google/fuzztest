@@ -12,6 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "./framework_shared/crash_reporting.h"  // IWYU pragma: keep
+#include <stddef.h>
 
-int main(void) { return 0; }
+#include "./framework_shared/crash_reporting.h"
+
+int main(void) {
+  FuzzTestSignalHandlerConfig config = {0};
+  FuzzTestInstallSignalHandlers(NULL);
+  FuzzTestResetCrashState();
+  if (!FuzzTestReportCrashWithStackSignature("CHECK", 5)) return 1;
+  if (FuzzTestReportCrashWithStackSignature("SIGABRT", 7)) return 1;
+  FuzzTestResetCrashState();
+  if (!FuzzTestReportCrash("SIGSEGV", 7, "SIGSEGV:Foo", 11)) {
+    return 1;
+  }
+  FuzzTestResetCrashState();
+  (void)FuzzTestIsSignalHandlerDisabled("SIGSEGV", 7);
+  (void)config;
+  return 0;
+}

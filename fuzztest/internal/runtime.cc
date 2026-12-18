@@ -22,12 +22,7 @@
 #include <signal.h>
 
 #if defined(__linux__) || defined(__APPLE__)
-#include <pthread.h>
-#include <time.h>
 #include <unistd.h>
-#endif
-#if defined(__linux__)
-#include <sys/syscall.h>
 #endif
 
 #include <algorithm>
@@ -68,7 +63,6 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_replace.h"
-#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
 #include "absl/time/clock.h"
@@ -89,16 +83,6 @@
 #include "./fuzztest/internal/printer.h"
 #include "./fuzztest/internal/serialization.h"
 #include "./fuzztest/internal/status.h"
-
-#if defined(ADDRESS_SANITIZER) || defined(MEMORY_SANITIZER) || \
-    defined(THREAD_SANITIZER)
-#define FUZZTEST_HAS_SANITIZER
-#include <sanitizer/common_interface_defs.h>
-#endif
-
-#ifndef TRAP_PERF
-inline constexpr int TRAP_PERF = 6;
-#endif
 
 namespace fuzztest::internal {
 namespace {
@@ -210,18 +194,15 @@ class FuzzTestFatalLogSink : public absl::LogSink {
       const bool is_check =
           absl::StartsWith(entry.text_message(), "Check failed: ");
       const absl::string_view crash_type = is_check ? "CHECK" : "LOG(FATAL)";
-      // Only compute the signature if this call set the crash type, so that
-      // both describe the same crash.
-      if (runtime.SetCrashTypeIfUnset(crash_type)) {
-        size_t key_size = 0;
-        if (const char* key_data =
-                FuzzTestGetPendingAssertionFailureKey(&key_size);
-            key_data != nullptr) {
-          runtime.SetAssertionCrashSignatureIfUnset(
-              crash_type, absl::string_view(key_data, key_size));
-        } else {
-          runtime.SetStackCrashSignatureIfUnset(crash_type);
-        }
+      size_t key_size = 0;
+      if (const char* key_data =
+              FuzzTestGetPendingAssertionFailureKey(&key_size);
+          key_data != nullptr) {
+        runtime.RecordAssertionFailure(crash_type,
+                                       absl::string_view(key_data, key_size));
+      } else {
+        FuzzTestReportCrashWithStackSignature(crash_type.data(),
+                                              crash_type.size());
       }
     }
     FuzzTestClearPendingAssertionFailureKey();
@@ -302,20 +283,6 @@ void (*crash_handler_hook)();
 Runtime::Runtime() {
   static absl::NoDestructor<FuzzTestFatalLogSink> fatal_log_sink;
   absl::AddLogSink(fatal_log_sink.get());
-  FuzzTestSetSanitizerErrorSummaryCallback([](const char* crash_type_data,
-                                              size_t crash_type_size) {
-    const absl::string_view crash_type(crash_type_data, crash_type_size);
-    Runtime& runtime = Runtime::instance();
-    // Only compute the signature if this call set the crash type, so that
-    // both describe the same crash.
-    if (runtime.SetCrashTypeIfUnset(crash_type)) {
-      runtime.crash_signature_.SetIfUnsetWith(
-          [crash_type](absl::Span<char> out) {
-            return FuzzTestComputeSanitizerCrashSignature(
-                crash_type.data(), crash_type.size(), out.data(), out.size());
-          });
-    }
-  });
   if (const char* crash_metadata_path =
           std::getenv("FUZZTEST_CRASH_METADATA_PATH");
       crash_metadata_path != nullptr) {
@@ -326,68 +293,48 @@ Runtime::Runtime() {
   }
 }
 
-#if defined(__linux__) || defined(__APPLE__)
-uintptr_t GetCurrentThreadIdForCrashHandling() {
-#if defined(__linux__)
-  return static_cast<uintptr_t>(syscall(SYS_gettid));
-#else
-  return reinterpret_cast<uintptr_t>(pthread_self());
-#endif
-}
-
-// Sleeps for `duration`, resuming if interrupted by a signal.
-// Async-signal-safe.
-static void SleepForCrashHandling(absl::Duration duration) {
-  struct timespec remaining = absl::ToTimespec(duration);
-  while (nanosleep(&remaining, &remaining) == -1 && errno == EINTR) {
+bool Runtime::SetCrashMetadataIfUnset(absl::string_view crash_type,
+                                      absl::string_view crash_signature,
+                                      absl::string_view assertion_failure_key) {
+  if (crash_type.empty()) return false;
+  // Claim first-crash-wins in `framework_shared` before publishing `Runtime`'s
+  // buffers so any racing signal or sanitizer error either wins cleanly or
+  // waits until `HandleCrashMetadata()` has stored both `crash_type_` and
+  // `crash_signature_`.
+  if (!FuzzTestReportCrash(
+          crash_type.data(), crash_type.size(),
+          crash_signature.empty() ? nullptr : crash_signature.data(),
+          crash_signature.size())) {
+    return false;
   }
+  // If `InstallSignalHandlers()` has not yet registered `HandleCrashMetadata()`
+  // (e.g., unit tests calling this directly), populate the buffers here
+  // (no-op if `HandleCrashMetadata()` already ran).
+  StoreCrashMetadataFromCallback(crash_type, crash_signature);
+  if (!assertion_failure_key.empty()) {
+    assertion_failure_key_.SetIfUnset(assertion_failure_key);
+  }
+  return true;
 }
-#else
-uintptr_t GetCurrentThreadIdForCrashHandling() { return 0; }
-#endif  // __linux__ || __APPLE__
 
-void Runtime::SetAssertionCrashSignatureIfUnset(
-    absl::string_view crash_type, absl::string_view assertion_failure_key) {
-  crash_signature_.SetIfUnsetWith([&](absl::Span<char> out) {
-    SignalSafeBufferWriter writer(out);
-    writer.Append(crash_type);
-    if (!assertion_failure_key.empty()) {
-      writer.Append(":");
-      writer.Append(assertion_failure_key);
-      assertion_failure_key_.SetIfUnset(assertion_failure_key);
-    }
-    return writer.GetView().size();
-  });
+bool Runtime::RecordAssertionFailure(absl::string_view crash_type,
+                                     absl::string_view assertion_failure_key) {
+  char sig_buf[1024];
+  SignalSafeBufferWriter writer(sig_buf);
+  writer.Append(crash_type);
+  if (!assertion_failure_key.empty()) {
+    writer.Append(":");
+    writer.Append(assertion_failure_key);
+  }
+  return SetCrashMetadataIfUnset(crash_type, writer.GetView(),
+                                 assertion_failure_key);
 }
 
 void Runtime::ResetCrashType() {
-  FuzzTestClearAllPendingAssertionFailureKeys();
-  // If a thread (e.g., one that failed non-fatally during a previous input) is
-  // still computing the crash signature, keep the crash type as well, so that
-  // the type and signature stay consistent.
-  if (crash_signature_.is_being_written()) return;
   crash_type_.Reset();
   crash_signature_.Reset();
   assertion_failure_key_.Reset();
-}
-
-void Runtime::SetStackCrashSignatureIfUnset(absl::string_view crash_type,
-                                            const void* ucontext) {
-  crash_signature_.SetIfUnsetWith([&](absl::Span<char> out) {
-    return FuzzTestComputeStackCrashSignature(
-        crash_type.data(), crash_type.size(), ucontext, out.data(), out.size());
-  });
-}
-
-void Runtime::WaitWhileCrashSignatureIsWrittenByAnotherThread() const {
-#if defined(__linux__) || defined(__APPLE__)
-  constexpr absl::Duration kPollInterval = absl::Milliseconds(1);
-  constexpr int kMaxPolls = 3000;  // 3 seconds.
-  for (int i = 0; i < kMaxPolls && crash_signature_.is_being_written(); ++i) {
-    if (crash_signature_.is_being_written_by_current_thread()) return;
-    SleepForCrashHandling(kPollInterval);
-  }
-#endif
+  FuzzTestResetCrashState();
 }
 
 // TODO(lszekeres): Return absl::StatusOr when WriteDataToDir returns StatusOr.
@@ -777,26 +724,17 @@ void Runtime::OnTestIterationEnd() {
   watchdog_spinlock_.Unlock();
 }
 
-bool IsSignalHandlerDisabled(absl::string_view signame) {
-  const char* disabled = std::getenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
-  if (disabled == nullptr) {
-    return false;
-  }
-  for (absl::string_view name : absl::StrSplit(disabled, ',')) {
-    if (name == signame) {
-      return true;
-    }
-  }
-  return false;
+static void HandleCrashMetadata(const char* crash_type, size_t crash_type_size,
+                                const char* crash_signature,
+                                size_t crash_signature_size) {
+  Runtime::instance().StoreCrashMetadataFromCallback(
+      absl::string_view(crash_type, crash_type_size),
+      crash_signature != nullptr
+          ? absl::string_view(crash_signature, crash_signature_size)
+          : absl::string_view());
 }
 
 #if defined(__linux__) || defined(__APPLE__)
-
-struct OldSignalHandler {
-  int signum;
-  absl::string_view signame;
-  struct sigaction action;
-};
 
 struct StderrSink {
   friend void AbslFormatFlush(StderrSink*, absl::string_view v) {
@@ -818,170 +756,29 @@ struct StderrSink {
 };
 static StderrSink stderr_sink;
 
-static OldSignalHandler crash_handlers[] = {
-    {SIGILL, "SIGILL"}, {SIGFPE, "SIGFPE"},   {SIGSEGV, "SIGSEGV"},
-    {SIGBUS, "SIGBUS"}, {SIGTRAP, "SIGTRAP"}, {SIGABRT, "SIGABRT"}};
-
-static OldSignalHandler termination_handlers[] = {
-    {SIGHUP, "SIGHUP"}, {SIGINT, "SIGINT"}, {SIGTERM, "SIGTERM"}};
-
-static bool HasCustomHandler(const struct sigaction& sigaction) {
-  return (sigaction.sa_flags & SA_SIGINFO) ? sigaction.sa_sigaction != nullptr
-                                           : (sigaction.sa_handler != nullptr &&
-                                              sigaction.sa_handler != SIG_DFL &&
-                                              sigaction.sa_handler != SIG_IGN);
-}
-
-// The thread currently handling a crash in `HandleCrash`, or 0 if none.
-static std::atomic<uintptr_t> crash_handling_thread = 0;
-
-// How long a thread that crashes while another thread is already handling a
-// crash waits for that thread to terminate the process.
-constexpr absl::Duration kMaxWaitForOtherCrashHandler = absl::Seconds(3);
-
-static void HandleCrash(int signum, siginfo_t* info, void* ucontext) {
-  // Find the old signal handler.
-  auto it =
-      std::find_if(std::begin(crash_handlers), std::end(crash_handlers),
-                   [signum](const auto& h) { return h.signum == signum; });
-  if (it == std::end(crash_handlers)) {
-    // signum should never be SIGABRT at this point, but branching on it for
-    // sanity.
-    absl::Format(&stderr_sink,
-                 "[!] HandleCrash called for non-crashing signal %d. This "
-                 "indicates an internal bug! %s",
-                 signum, signum == SIGABRT ? "Exiting" : "Aborting");
-    if (signum == SIGABRT)
-      std::_Exit(1);
-    else
-      std::abort();
-  }
+static void HandleCrashReport(int signum) {
   Runtime& runtime = Runtime::instance();
-  const bool has_old_handler = HasCustomHandler(it->action);
-  bool is_first_crash_handler = false;
-  // SIGTRAP generated by perf_event_open(sigtrap=1) may be used by
-  // debugging/analysis tools, so don't consider these as a crash.
-  if (!has_old_handler || signum != SIGTRAP ||
-      (info->si_code != TRAP_PERF && info->si_code != SI_TIMER)) {
-    const uintptr_t this_thread = GetCurrentThreadIdForCrashHandling();
-    uintptr_t handling_thread = 0;
-    is_first_crash_handler = crash_handling_thread.compare_exchange_strong(
-        handling_thread, this_thread, std::memory_order_acq_rel);
-    if (!is_first_crash_handler && handling_thread != this_thread) {
-      // Another thread is already handling a crash, and will terminate the
-      // process after reporting it. Racing it could report an incomplete crash
-      // (e.g., without the stack signature it is still computing), so give it
-      // time to finish, like absl's failure signal handler does. If it doesn't
-      // terminate the process in time, report this crash ourselves.
-      SleepForCrashHandling(kMaxWaitForOtherCrashHandler);
-    }
-    // Only compute the signature if this call set the crash type, so that both
-    // describe the same crash. This also preserves crash types set before the
-    // signal (e.g., `GoogleTest assertion failure`).
-    if (runtime.SetCrashTypeIfUnset(it->signame)) {
-      runtime.SetStackCrashSignatureIfUnset(it->signame, ucontext);
-    } else {
-      // The crash type was set elsewhere, e.g., by a CHECK failure on another
-      // thread that is still computing its stack signature before aborting.
-      // Wait for it, so that we report the complete signature.
-      runtime.WaitWhileCrashSignatureIsWrittenByAnotherThread();
-    }
-    // Dump our info first.
-    runtime.PrintReport(&stderr_sink, /*is_fatal=*/true);
-    // The old signal handler might print important messages (e.g., strack
-    // trace) to the original file descriptors, therefore we restore them before
+  // Dump our info first.
+  runtime.PrintReport(&stderr_sink, /*is_fatal=*/true);
+  if (signum != 0) {
+    // The old signal handler might print important messages (e.g., stack trace)
+    // to the original file descriptors, therefore we restore them before
     // calling them.
     RestoreTargetStdoutAndStderr();
   }
-  if (!has_old_handler) {
-    // Unblock the signal and invoke the default action if there is no old
-    // handler.
-    //
-    // Note that we treat SIG_IGN as same as SIG_DFL at this point since we
-    // already reported the crash - if we wanted to ignore the signal we should
-    // return without reporting.
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, signum);
-    signal(signum, SIG_DFL);
-    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
-    raise(signum);
-    absl::Format(&stderr_sink,
-                 "[!] The default action of crashing signal %d did not crash - "
-                 "aborting",
-                 signum);
-    // At this point abort should be fine even if signum == SIGABRT.
-    std::abort();
-  }
-  if (it->action.sa_flags & SA_SIGINFO) {
-    it->action.sa_sigaction(signum, info, ucontext);
-  } else {
-    it->action.sa_handler(signum);
-  }
-  // The old handler returned, so the process continues. Allow other threads to
-  // handle future crashes without waiting for this one.
-  if (is_first_crash_handler) {
-    crash_handling_thread.store(0, std::memory_order_release);
-  }
 }
 
-static void HandleTermination(int, siginfo_t*, void*) {
+static void HandleTerminationSignal(int) {
   Runtime::instance().SetTerminationRequested();
-}
-
-static void SetNewSigAction(int signum, void (*handler)(int, siginfo_t*, void*),
-                            struct sigaction* old_sigact) {
-  struct sigaction new_sigact = {};
-  sigemptyset(&new_sigact.sa_mask);
-  new_sigact.sa_sigaction = handler;
-
-  // We make use of the SA_ONSTACK flag so that signal handlers are executed on
-  // a separate stack. This is needed to properly handle cases where stack space
-  // is limited and the delivery of a signal needs to be properly handled.
-  new_sigact.sa_flags = SA_SIGINFO | SA_ONSTACK;
-
-  if (sigaction(signum, &new_sigact, old_sigact) == -1) {
-    fprintf(GetStderr(), "Error installing signal handler: %s\n",
-            strerror(errno));
-    exit(1);
-  }
 }
 
 void InstallSignalHandlers() {
   [[maybe_unused]] static const bool installed = [] {
-#if defined(FUZZTEST_HAS_SANITIZER)
-    // An ASan failure might come without a signal.
-    // Eg a divide by zero is intercepted by ASan and it terminates the process
-    // after printing its output. This handler helps us print our output
-    // afterwards.
-    __sanitizer_set_death_callback([](auto...) {
-      Runtime::instance().PrintReport(&stderr_sink, /*is_fatal=*/true);
-    });
-#endif
-
-    if (const char* disabled = std::getenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
-        disabled != nullptr) {
-      absl::FPrintF(GetStderr(), "[*] FUZZTEST_DISABLE_SIGNAL_HANDLERS=%s\n",
-                    disabled);
-    }
-
-    for (OldSignalHandler& h : crash_handlers) {
-      if (IsSignalHandlerDisabled(h.signame)) {
-        absl::FPrintF(GetStderr(), "[*] Not installing handlers for: %s\n",
-                      h.signame);
-        continue;
-      }
-      SetNewSigAction(h.signum, &HandleCrash, &h.action);
-    }
-
-    for (OldSignalHandler& h : termination_handlers) {
-      if (IsSignalHandlerDisabled(h.signame)) {
-        absl::FPrintF(GetStderr(), "[*] Not installing handlers for: %s\n",
-                      h.signame);
-        continue;
-      }
-      SetNewSigAction(h.signum, &HandleTermination, nullptr);
-    }
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_crash = &HandleCrashMetadata;
+    config.on_crash_report = &HandleCrashReport;
+    config.on_termination_signal = &HandleTerminationSignal;
+    FuzzTestInstallSignalHandlers(&config);
     return true;
   }();
 }
@@ -996,7 +793,11 @@ void Runtime::PrintReportOnDefaultSink(bool is_fatal) {
 
 #else   // __linux__ || __APPLE__
 // TODO(sbenzaquen): We should still install signal handlers in other systems.
-void InstallSignalHandlers() {}
+void InstallSignalHandlers() {
+  FuzzTestSignalHandlerConfig config = {};
+  config.on_crash = &HandleCrashMetadata;
+  FuzzTestInstallSignalHandlers(&config);
+}
 
 void Runtime::PrintFinalStatsOnDefaultSink() const {}
 
@@ -1271,10 +1072,7 @@ std::string SanitizeDiffSignatureLabel(absl::string_view label) {
 void Runtime::FinishDiffFailureReport(std::string crash_type,
                                       std::string crash_signature,
                                       bool is_mismatch) {
-  if (!SetCrashTypeIfUnset(std::move(crash_type))) return;
-  if (!crash_signature.empty()) {
-    SetCrashSignatureIfUnset(crash_signature);
-  }
+  if (!SetCrashMetadataIfUnset(crash_type, crash_signature)) return;
   diff_failure_report_.store(
       is_mismatch ? DiffReportKind::kMismatch : DiffReportKind::kError,
       std::memory_order_release);

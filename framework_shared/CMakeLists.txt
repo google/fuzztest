@@ -64,5 +64,6 @@ fuzztest_cc_test(
     absl::statusor
     absl::str_format
     absl::string_view
+    absl::synchronization
     GTest::gmock_main
 )

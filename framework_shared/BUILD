@@ -200,6 +200,7 @@ cc_test(
         "@abseil-cpp//absl/status:statusor",
         "@abseil-cpp//absl/strings:str_format",
         "@abseil-cpp//absl/strings:string_view",
+        "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/types:span",
         "@com_google_fuzztest//framework_shared/internal:crash_reporting_internal",
         "@googletest//:gtest_main",
