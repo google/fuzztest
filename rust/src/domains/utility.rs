@@ -250,11 +250,14 @@ impl SpecialValues for char {
     }
 }
 
+/// Probability of selecting a predefined special value in [`choose_value`].
+const SPECIAL_VALUE_PROBABILITY: f64 = 0.2;
+
 /// Chooses a value of type `T`, potentially from a set of "special values".
 ///
-/// This function has a higher chance of returning one of the predefined "special values"
-/// for the type `T` (as defined by the `SpecialValues` trait). Otherwise, it generates
-/// a completely random value of type `T`.
+/// When `T::get()` is non-empty, this selects a predefined special value with 20% probability
+/// (chosen uniformly among `T::get()`) and otherwise generates a random value from
+/// `StandardUniform`.
 ///
 /// # Arguments
 /// * `rng`: Random number generator.
@@ -268,8 +271,8 @@ where
     StandardUniform: Distribution<T>,
 {
     let special_values = T::get();
-    let index = rng.random_range(0..=special_values.len());
-    if index < special_values.len() {
+    if !special_values.is_empty() && rng.random_bool(SPECIAL_VALUE_PROBABILITY) {
+        let index = rng.random_range(0..special_values.len());
         special_values[index]
     } else {
         rng.random()
@@ -612,5 +615,53 @@ mod tests {
         assert_eq!(iterations_to_hit_all(2, 0.5), 51);
         assert_eq!(iterations_to_hit_all(1, 0.01), 3437);
         assert_eq!(iterations_to_hit_all(2, 0.01), 3506);
+    }
+
+    #[test]
+    fn test_choose_value_special_probability_and_empty_specials() {
+        use std::collections::HashSet;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct EmptySpecials(u32);
+
+        impl SpecialValues for EmptySpecials {
+            fn get() -> &'static [Self] {
+                &[]
+            }
+        }
+
+        impl Distribution<EmptySpecials> for StandardUniform {
+            fn sample<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> EmptySpecials {
+                EmptySpecials(rng.random())
+            }
+        }
+
+        let mut rng = get_rng();
+
+        // Empty `SpecialValues` must fall back to uniform sampling without panicking.
+        let mut distinct = HashSet::new();
+        for _ in 0..100 {
+            distinct.insert(choose_value::<EmptySpecials, _>(&mut rng).0);
+        }
+        assert!(distinct.len() > 1);
+
+        // Non-empty `SpecialValues` should hit every special value with ~20% total bias.
+        // Over 10,000 samples, [15%, 25%] is 12.5 sigma from the 20% mean (failure prob < 10^-21).
+        const SAMPLES: usize = 10_000;
+        let specials = <u32 as SpecialValues>::get();
+        let mut seen_specials = HashSet::new();
+        let mut special_count = 0usize;
+        for _ in 0..SAMPLES {
+            let v: u32 = choose_value(&mut rng);
+            if specials.contains(&v) {
+                special_count += 1;
+                seen_specials.insert(v);
+            }
+        }
+        assert_eq!(seen_specials.len(), specials.len());
+        assert!(
+            (1_500..=2_500).contains(&special_count),
+            "expected ~20% special values out of {SAMPLES}, got {special_count}"
+        );
     }
 }
