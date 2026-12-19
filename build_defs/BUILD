@@ -15,7 +15,10 @@
 # Starlark rules.
 
 #load("//tools/build_defs/testing:bzl_library.bzl", "bzl_library")
+load(":rust_fuzztest_library_test.bzl", "rust_fuzztest_library_test_suite")
 
 package(default_visibility = ["//visibility:public"])
 
 licenses(["notice"])
+
+rust_fuzztest_library_test_suite(name = "rust_fuzztest_library_test_suite")

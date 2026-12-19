@@ -13,11 +13,12 @@
 # limitations under the License.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//build_defs:rust_fuzztest_library.bzl", "rust_fuzztest_library")
 
 licenses(["notice"])
 
-rust_library(
+rust_fuzztest_library(
     name = "coverage",
     srcs = [
         "src/coverage.rs",
