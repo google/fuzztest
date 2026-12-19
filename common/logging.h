@@ -19,6 +19,7 @@
 
 #include "absl/log/absl_check.h"
 #include "absl/log/absl_log.h"
+#include "absl/log/absl_vlog_is_on.h"
 #include "absl/strings/string_view.h"
 
 // NOTE: these macros are for internal use within the FuzzTest codebase.
