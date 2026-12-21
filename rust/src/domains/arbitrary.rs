@@ -86,14 +86,14 @@ impl Domain for Arbitrary<bool> {
     fn mutate(
         &mut self,
         val: &mut Self::CorpusValue,
-        rng: &mut dyn rand::Rng,
+        _rng: &mut dyn rand::Rng,
         only_shrink: bool,
     ) -> anyhow::Result<()> {
         if only_shrink {
             // Convention taken from the C++ fuzztest library.
             *val = false;
         } else {
-            *val = rng.random();
+            *val = !*val;
         }
         Ok(())
     }
@@ -659,9 +659,24 @@ mod tests {
 
     #[test]
     fn test_bool() {
+        test_arbitrary_mutations_change_value::<bool>();
         test_arbitrary_shrinking_reduces_and_terminates::<bool>();
         test_bool_shrink();
     }
+
+    #[gtest]
+    fn test_bool_mutate_flips_value() {
+        let mut domain = Arbitrary::<bool>::default();
+        let mut rng = get_rng();
+
+        let mut value = false;
+        expect_that!(domain.mutate(&mut value, &mut rng, false), ok(anything()));
+        expect_true!(value);
+
+        expect_that!(domain.mutate(&mut value, &mut rng, false), ok(anything()));
+        expect_false!(value);
+    }
+
     #[test]
     fn test_unit() {
         let mut rng = get_rng();
