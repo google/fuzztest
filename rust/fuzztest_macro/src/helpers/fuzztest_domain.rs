@@ -23,6 +23,9 @@ use super::TestFnArgument;
 
 /// Generates a wrapper domain that will contain all domains of the test
 /// function arguments.
+///
+/// The generated `mutate` mutates a single argument chosen uniformly at random,
+/// like the tuple domain and the C++ `AggregateOfImpl::Mutate`.
 pub fn generate_fuzztest_domain<'a, 'b: 'a>(
     domain_struct_name: &Ident,
     test_fn_args: impl IntoIterator<Item = &'a TestFnArgument<'b>>,
@@ -66,6 +69,11 @@ pub fn generate_fuzztest_domain<'a, 'b: 'a>(
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let serde_crate_path = format!("{}", quote!(#crate_name::serde));
 
+    // `FuzzTestRegistrationCtx::new` rejects property functions without arguments, so the range
+    // that the generated `mutate` samples from is never empty.
+    let field_count = field_names.len();
+    let field_indices = (0..field_count).collect::<Vec<_>>();
+
     let domain_definition_tokens = quote! {
       #[derive(#crate_name::serde::Serialize, #crate_name::serde::Deserialize, ::std::fmt::Debug, ::std::clone::Clone)]
       #[serde(crate = #serde_crate_path)]
@@ -89,8 +97,11 @@ pub fn generate_fuzztest_domain<'a, 'b: 'a>(
             rng: &mut dyn ::fuzztest::reexports::rand::Rng,
             only_shrink: bool,
         ) -> ::fuzztest::reexports::anyhow::Result<()> {
-          #( self.#field_names.mutate(&mut val.#field_names, rng, only_shrink)?; )*
-          Ok(())
+          use ::fuzztest::reexports::rand::RngExt as _;
+          match rng.random_range(0usize..#field_count) {
+            #( #field_indices => self.#field_names.mutate(&mut val.#field_names, rng, only_shrink), )*
+            _ => ::std::unreachable!(),
+          }
         }
 
         fn corpus_to_user_value<'a>(&self, corpus_value: &'a Self::CorpusValue) -> ::fuzztest::reexports::anyhow::Result<Self::UserValue<'a>> {
@@ -162,9 +173,12 @@ mod tests {
                   rng: &mut dyn ::fuzztest::reexports::rand::Rng,
                   only_shrink: bool,
               ) -> ::fuzztest::reexports::anyhow::Result<()> {
-                self.a.mutate(&mut val.a, rng, only_shrink)?;
-                self.b.mutate(&mut val.b, rng, only_shrink)?;
-                Ok(())
+                use ::fuzztest::reexports::rand::RngExt as _;
+                match rng.random_range(0usize..2usize) {
+                  0usize => self.a.mutate(&mut val.a, rng, only_shrink),
+                  1usize => self.b.mutate(&mut val.b, rng, only_shrink),
+                  _ => ::std::unreachable!(),
+                }
               }
 
               fn corpus_to_user_value<'a>(&self, corpus_value: &'a Self::CorpusValue) -> ::fuzztest::reexports::anyhow::Result<Self::UserValue<'a>> {

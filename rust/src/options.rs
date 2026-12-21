@@ -735,7 +735,10 @@ mod tests {
         } else {
             (*fixed_duration.as_ref() / (num_tests as u32)).into()
         };
-        let expected_limit_str = format!("--fuzztest_time_limit_per_test={}", expected_limit);
+        // Formatted like `CentipedeArgs::from_execution_mode`, which prints the limit in
+        // fractional seconds.
+        let expected_limit_str =
+            format!("--fuzztest_time_limit_per_test={}s", expected_limit.as_secs_f64());
 
         assert!(args_str.contains(&expected_limit_str.as_str()));
     }

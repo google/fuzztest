@@ -116,6 +116,7 @@ pub struct InputStateAndDomain<I, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::utility::iterations_to_hit_all;
     use crate::domains::Domain;
     use crate::fuzztest;
     use googletest::prelude::*;
@@ -275,5 +276,72 @@ mod tests {
         let long_str = "é".repeat(1500);
         let report = format_finding_report(&info, &[long_str]);
         expect_that!(report, contains_substring(" ...<value too long>\n"));
+    }
+
+    thread_local! {
+        static MUTATED_ARGUMENTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records its index in `MUTATED_ARGUMENTS` each time it is mutated.
+    struct MutationRecordingDomain(usize);
+
+    impl Domain for MutationRecordingDomain {
+        type UserValue<'user> = u8;
+        type CorpusValue = u8;
+
+        fn init(&mut self, _rng: &mut dyn rand::Rng) -> anyhow::Result<Self::CorpusValue> {
+            Ok(0)
+        }
+
+        fn mutate(
+            &mut self,
+            _corpus_value: &mut Self::CorpusValue,
+            _rng: &mut dyn rand::Rng,
+            _only_shrink: bool,
+        ) -> anyhow::Result<()> {
+            MUTATED_ARGUMENTS.with(|arguments| arguments.borrow_mut().push(self.0));
+            Ok(())
+        }
+
+        fn corpus_to_user_value<'a>(
+            &self,
+            val: &'a Self::CorpusValue,
+        ) -> anyhow::Result<Self::UserValue<'a>> {
+            Ok(*val)
+        }
+
+        fn validate_corpus_value(&self, _corpus_value: &Self::CorpusValue) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[ignore]
+    #[fuzztest(
+        _a = MutationRecordingDomain(0),
+        _b = MutationRecordingDomain(1),
+        _c = MutationRecordingDomain(2)
+    )]
+    fn mutate_one_argument_property(_a: u8, _b: u8, _c: u8) {}
+
+    #[googletest::test]
+    fn generated_domain_mutates_one_random_argument_per_call() {
+        let fuzz_test = __fuzztest_mod__mutate_one_argument_property::__FuzzTestMutateOneArgumentProperty_factory();
+        let mut rng = rand::rng();
+        let domains = fuzz_test.domains();
+        let mut domains = domains.lock().unwrap();
+        let mut corpus_value = domains.init(&mut rng).unwrap();
+
+        for only_shrink in [false, true] {
+            let mut was_mutated = [false; 3];
+            for _ in 0..iterations_to_hit_all(3, 1.0 / 3.0) {
+                MUTATED_ARGUMENTS.with(|arguments| arguments.borrow_mut().clear());
+                domains.mutate(&mut corpus_value, &mut rng, only_shrink).unwrap();
+                let mutated =
+                    MUTATED_ARGUMENTS.with(|arguments| mem::take(&mut *arguments.borrow_mut()));
+                assert_eq!(mutated.len(), 1, "each call should mutate exactly one argument");
+                was_mutated[mutated[0]] = true;
+            }
+            expect_eq!(was_mutated, [true; 3], "only_shrink = {only_shrink}");
+        }
     }
 }
