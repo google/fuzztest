@@ -144,8 +144,12 @@ macro_rules! impl_domain_for_integer {
             type CorpusValue = $ty;
 
             fn init(&mut self, rng: &mut dyn rand::Rng) -> anyhow::Result<Self::CorpusValue> {
+                // Sample 1-byte integers uniformly: with only 256 possible values, special-value
+                // biasing over-represents boundary bytes (hurting byte-buffer fuzzing), matching
+                // C++ `ArbitraryImpl` for `sizeof(T) == 1`.
                 // We generate the equivalent integer type so this works for size types.
-                let val: $int_ty = choose_value(rng);
+                let val: $int_ty =
+                    if size_of::<$ty>() == 1 { rng.random() } else { choose_value(rng) };
                 Ok(val as $ty)
             }
 
@@ -352,6 +356,7 @@ impl_reversible_domain_for_copy_primitive!(bool, char, ());
 
 #[cfg(test)]
 mod tests {
+    use std::any::type_name;
     use std::collections::HashSet;
     use std::fmt::Debug;
     use std::hash::Hash;
@@ -930,5 +935,50 @@ mod tests {
         for _ in 0..10 {
             expect_that!(domain.init(&mut rng).unwrap(), eq(()));
         }
+    }
+
+    fn check_one_byte_init_uniform<T>()
+    where
+        T: Copy + Eq + Hash + Debug + SpecialValues + 'static,
+        for<'u> Arbitrary<T>: Domain<UserValue<'u> = T, CorpusValue = T>,
+    {
+        let mut domain = Arbitrary::<T>::default();
+        let mut rng = get_rng();
+        let specials = <T as SpecialValues>::get();
+
+        // For uniform 1-byte init, 4-5 special values appear ~1.6%-2.0% of the time (~156-195
+        // out of 10,000), vs ~80%-84% (~8,031-8,366) under special-value biasing. A 5% ceiling
+        // is >20 sigma above the uniform mean (false-failure probability < 10^-60).
+        const SAMPLES: usize = 10_000;
+        let mut special_count = 0usize;
+        for _ in 0..SAMPLES {
+            let val = domain.init(&mut rng).unwrap();
+            if specials.contains(&val) {
+                special_count += 1;
+            }
+        }
+        expect_that!(
+            special_count,
+            lt(500),
+            "1-byte Arbitrary<{}>::init should be uniform, not special-value biased (got {special_count}/{SAMPLES})",
+            type_name::<T>()
+        );
+
+        let mut observed = HashSet::new();
+        for _ in 0..iterations_to_hit_all(256, 1.0 / 256.0) {
+            observed.insert(domain.init(&mut rng).unwrap());
+        }
+        expect_that!(
+            observed.len(),
+            eq(256),
+            "1-byte Arbitrary<{}>::init did not cover all 256 values",
+            type_name::<T>()
+        );
+    }
+
+    #[gtest]
+    fn test_one_byte_arbitrary_init_is_uniform() {
+        check_one_byte_init_uniform::<u8>();
+        check_one_byte_init_uniform::<i8>();
     }
 }
