@@ -26,6 +26,7 @@ use ::engine::{
     Adapter, AdapterManager, CoverageDomainRegistry, ExecuteContext, FeedbackSink, RunOutcome,
 };
 use coverage::ClearScope;
+use rand::{Rng, RngExt};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -75,7 +76,16 @@ impl Adapter for RustFuzzTestAdapter {
         shrink: bool,
     ) -> anyhow::Result<GenericCorpusValue> {
         let mut mutant = origin.clone();
-        self.with_domains(|domains| domains.mutate(&mut mutant, &mut rand::rng(), shrink))?;
+        let mut rng = rand::rng();
+        self.with_domains(|domains| {
+            if shrink {
+                // A single shrinking mutation per call; `mutate_value` batches non-shrinking
+                // mutations only.
+                domains.mutate(&mut mutant, &mut rng, /* only_shrink= */ true)
+            } else {
+                mutate_value(domains, &mut mutant, &mut rng)
+            }
+        })?;
         Ok(mutant)
     }
 
@@ -170,6 +180,40 @@ impl AdapterManager for RustFuzzTestAdapterManager {
     }
 }
 
+/// Samples the Poisson distribution with mean 1, with Knuth's multiplication method.
+#[must_use]
+fn sample_unit_poisson(rng: &mut (impl Rng + ?Sized)) -> u32 {
+    // exp(-mean), the probability of 0.
+    let threshold = (-1.0f64).exp();
+    let mut count = 0;
+    let mut product: f64 = rng.random();
+    while product > threshold {
+        count += 1;
+        product *= rng.random::<f64>();
+    }
+    count
+}
+
+/// Mutates `corpus_value` in place with `1 + Poisson(1)` non-shrinking domain mutations.
+///
+/// Several mutations at once reach inputs that a single one cannot, for example when two
+/// arguments of the property function have to change together. The count is 1 with probability
+/// 0.368, 2 with 0.368, 3 with 0.184, and so on, as in `FuzzTestFuzzerImpl::MutateValue` in the
+/// C++ framework.
+///
+/// Stops at the first domain error and returns it; `corpus_value` may then be partly mutated.
+fn mutate_value(
+    domains: &mut dyn GenericDomain,
+    corpus_value: &mut GenericCorpusValue,
+    rng: &mut impl Rng,
+) -> anyhow::Result<()> {
+    let mutations_at_once = 1 + sample_unit_poisson(rng);
+    for _ in 0..mutations_at_once {
+        domains.mutate(corpus_value, rng, /* only_shrink= */ false)?;
+    }
+    Ok(())
+}
+
 /// Runs `fuzztest` locally with random mutations for a short fixed duration.
 ///
 /// # Panics
@@ -183,9 +227,15 @@ pub fn run_smoke_test(fuzztest: &dyn FuzzTest) {
 }
 
 fn run_smoke_test_for(fuzztest: &dyn FuzzTest, duration: Duration) {
-    const ONLY_SHRINK: bool = false;
-
     let deadline = Instant::now() + duration;
+    run_smoke_test_until(fuzztest, || Instant::now() >= deadline);
+}
+
+fn run_smoke_test_until(fuzztest: &dyn FuzzTest, mut should_stop: impl FnMut() -> bool) {
+    // Match C++ `RunInUnitTestMode` (`internal/runtime.cc`): re-initialize every 100 iterations
+    // so smoke tests do not drift indefinitely from `init()` and sample fresh seeds.
+    const NUM_MUTATIONS_PER_VALUE: usize = 100;
+
     let domains = fuzztest.domains();
     // TODO(the-shank): the rng seed should be configurable
     let mut rng = rand::rng();
@@ -195,20 +245,24 @@ fn run_smoke_test_for(fuzztest: &dyn FuzzTest, duration: Duration) {
         .expect("Failed to lock domains")
         .init(&mut rng)
         .expect("domain initialization should succeed to provide an initial corpus value");
-    loop {
+    for iteration in 0usize.. {
         // DISCUSS: probably need a more "googletest" approach to handling the result here?
         assert!(
             fuzztest.execute(&corpus_value),
             "the property function failed; see the counterexample reported above"
         );
-        if Instant::now() >= deadline {
+        if should_stop() {
             break;
         }
-        domains
-            .lock()
-            .expect("Failed to lock domains")
-            .mutate(&mut corpus_value, &mut rng, ONLY_SHRINK)
-            .expect("domain mutation should succeed");
+        let mut domains = domains.lock().expect("Failed to lock domains");
+        if iteration % NUM_MUTATIONS_PER_VALUE < NUM_MUTATIONS_PER_VALUE - 1 {
+            mutate_value(&mut *domains, &mut corpus_value, &mut rng)
+                .expect("domain mutation should succeed");
+        } else {
+            corpus_value = domains
+                .init(&mut rng)
+                .expect("domain initialization should succeed to provide a corpus value");
+        }
     }
 }
 
@@ -329,8 +383,8 @@ fn replay_listed_crashes_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domains::utility::iterations_to_hit_all;
     use googletest::prelude::*;
-    use rand::Rng;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tempfile::{NamedTempFile, TempDir};
@@ -457,7 +511,8 @@ mod tests {
         let seed = adapter.random_seed_input().expect("random_seed_input should succeed");
         expect_true!(domains.try_lock().is_ok());
 
-        let mutant = adapter.mutate(&seed, false).expect("mutate should succeed");
+        // Shrinking applies exactly one mutation, so the serialized result is deterministic.
+        let mutant = adapter.mutate(&seed, /* shrink= */ true).expect("mutate should succeed");
         expect_true!(domains.try_lock().is_ok());
 
         let bytes = adapter.serialize_input(&mutant).expect("serialize_input should succeed");
@@ -583,6 +638,132 @@ mod tests {
             err(contains_substring(
                 "FuzzTest replay findings completed with failure for my_crate::my_test: failed replay [repro_crash]; failed to prepare [bad_crash]"
             ))
+        );
+    }
+
+    /// Returns how many domain mutations `adapter.mutate` applied to `seed`.
+    fn mutation_count(
+        adapter: &RustFuzzTestAdapter,
+        seed: &GenericCorpusValue,
+        shrink: bool,
+    ) -> u32 {
+        let value = |corpus_value: &GenericCorpusValue| {
+            *corpus_value.downcast_ref::<u32>().expect("FakeDomain corpus value should be u32")
+        };
+        let mutant = adapter.mutate(seed, shrink).expect("mutate should succeed");
+        // `FakeDomain` adds 1 per mutation.
+        value(&mutant) - value(seed)
+    }
+
+    #[gtest]
+    fn adapter_mutate_applies_one_or_more_mutations() {
+        let (adapter, _domains) = make_fake_adapter();
+        let seed = adapter.random_seed_input().expect("random_seed_input should succeed");
+        let mut saw_single = false;
+        let mut saw_multiple = false;
+
+        // One mutation has probability 0.368 and more than one has probability 0.632.
+        for _ in 0..iterations_to_hit_all(2, 0.36) {
+            let count = mutation_count(&adapter, &seed, /* shrink= */ false);
+            expect_ge!(count, 1);
+            saw_single |= count == 1;
+            saw_multiple |= count > 1;
+        }
+
+        expect_true!(saw_single);
+        expect_true!(saw_multiple);
+    }
+
+    #[gtest]
+    fn adapter_mutate_applies_exactly_one_mutation_when_shrinking() {
+        let (adapter, _domains) = make_fake_adapter();
+        let seed = adapter.random_seed_input().expect("random_seed_input should succeed");
+
+        for _ in 0..100 {
+            expect_eq!(mutation_count(&adapter, &seed, /* shrink= */ true), 1);
+        }
+    }
+
+    #[gtest]
+    fn sample_unit_poisson_matches_mean_and_zero_probability() {
+        const SAMPLES: u32 = 100_000;
+        let mut rng = rand::rng();
+        let mut sum = 0.0f64;
+        let mut zeros = 0u32;
+        for _ in 0..SAMPLES {
+            let sample = sample_unit_poisson(&mut rng);
+            sum += f64::from(sample);
+            zeros += u32::from(sample == 0);
+        }
+
+        // The standard errors are 0.0032 and 0.0015, so both tolerances are beyond 13 sigma.
+        expect_that!(sum / f64::from(SAMPLES), near(1.0, 0.05));
+        expect_that!(f64::from(zeros) / f64::from(SAMPLES), near((-1.0f64).exp(), 0.02));
+    }
+
+    #[gtest]
+    fn run_smoke_test_reinitializes_periodically() {
+        struct RecordingFuzzTest {
+            observed_values: Mutex<Vec<u32>>,
+            domains: Arc<Mutex<FakeDomain>>,
+        }
+
+        impl FuzzTest for RecordingFuzzTest {
+            fn name(&self) -> &'static str {
+                "recording_test"
+            }
+
+            fn activate(&mut self) {}
+
+            fn mutate(&mut self) {}
+
+            fn execute_with(
+                &self,
+                args: &GenericCorpusValue,
+                around_property: &mut dyn FnMut(&mut dyn FnMut()),
+            ) -> bool {
+                let value =
+                    *args.downcast_ref::<u32>().expect("FakeDomain corpus value should be u32");
+                around_property(&mut || {
+                    self.observed_values.lock().expect("lock").push(value);
+                });
+                true
+            }
+
+            fn domains(&self) -> Arc<Mutex<dyn GenericDomain>> {
+                Arc::clone(&self.domains) as Arc<Mutex<dyn GenericDomain>>
+            }
+        }
+
+        let fuzztest = RecordingFuzzTest {
+            observed_values: Mutex::new(Vec::new()),
+            domains: Arc::new(Mutex::new(FakeDomain)),
+        };
+        let mut executions = 0usize;
+        run_smoke_test_until(&fuzztest, || {
+            executions += 1;
+            executions >= 201
+        });
+
+        let values = fuzztest.observed_values.lock().expect("lock");
+        expect_eq!(values.len(), 201);
+        // `FakeDomain::init` returns 42 and each domain mutation adds 1, so fresh values from
+        // `init` appear at iterations 0, 100, and 200. Every intermediate step advances from the
+        // previous value, and at least one of the 198 mutated steps applies multiple mutations
+        // (1 + Poisson(1), so single-step-only across 198 steps has probability e^-198).
+        let mut saw_multiple_mutations = false;
+        for (iteration, &value) in values.iter().enumerate() {
+            if iteration % 100 == 0 {
+                expect_eq!(value, 42, "iteration {iteration} should start from a fresh init()");
+            } else {
+                let prev = values[iteration - 1];
+                expect_gt!(value, prev, "iteration {iteration} should advance from {prev}");
+                saw_multiple_mutations |= value.saturating_sub(prev) > 1;
+            }
+        }
+        expect_true!(
+            saw_multiple_mutations,
+            "at least one mutated step should apply multiple mutations"
         );
     }
 }
