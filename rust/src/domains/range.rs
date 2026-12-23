@@ -17,6 +17,7 @@ use super::utility::map_int_to_char;
 use super::utility::mutate_float;
 use super::utility::mutate_integer;
 use super::utility::shrink_towards;
+use super::utility::SPECIAL_VALUE_PROBABILITY;
 use super::utility::SpecialValues;
 use super::Domain;
 use super::ReversibleDomain;
@@ -144,7 +145,7 @@ macro_rules! impl_domain_for_in_range_integer {
                 let lower = self.lower as $int_ty;
                 let upper = self.upper as $int_ty;
 
-                if rng.random_bool(0.2) {
+                if rng.random_bool(SPECIAL_VALUE_PROBABILITY) {
                     let mut specials = Vec::new();
                     specials.push(self.lower);
                     specials.push(self.upper);
@@ -245,7 +246,7 @@ macro_rules! impl_domain_for_in_range_float {
             type CorpusValue = $ty;
 
             fn init(&mut self, rng: &mut dyn rand::Rng) -> anyhow::Result<Self::CorpusValue> {
-                if rng.random_bool(0.2) {
+                if rng.random_bool(SPECIAL_VALUE_PROBABILITY) {
                     let mut specials = Vec::new();
                     specials.push(self.lower);
                     specials.push(self.upper);
@@ -321,7 +322,7 @@ impl Domain for InRange<char> {
     type CorpusValue = char;
 
     fn init(&mut self, rng: &mut dyn rand::Rng) -> anyhow::Result<Self::CorpusValue> {
-        if rng.random_bool(0.2) {
+        if rng.random_bool(SPECIAL_VALUE_PROBABILITY) {
             let mut specials = Vec::new();
             specials.push(self.lower);
             specials.push(self.upper);

@@ -192,6 +192,11 @@ pub(crate) fn map_int_to_char(u: u32) -> char {
 
 pub trait SpecialValues: Sized + Copy {
     fn get() -> &'static [Self];
+
+    /// Probability that [`choose_value`] selects uniformly from [`Self::get`] when non-empty.
+    fn choose_probability() -> f64 {
+        SPECIAL_VALUE_PROBABILITY
+    }
 }
 
 macro_rules! impl_special_values_signed {
@@ -228,6 +233,14 @@ macro_rules! impl_special_values_float {
                 fn get() -> &'static [Self] {
                     &[0.0, -0.0, 1.0, -1.0, <$ty>::MIN, <$ty>::MAX, <$ty>::INFINITY, <$ty>::NEG_INFINITY, <$ty>::NAN]
                 }
+
+                // `StandardUniform` only samples `[0.0, 1.0)` for floats, and finite float
+                // mutation cannot directly produce `NAN`, so keep the `N / (N + 1)` special-value
+                // probability instead of the 20% default (matching C++ `ChooseOneOr`).
+                fn choose_probability() -> f64 {
+                    let n = Self::get().len() as f64;
+                    n / (n + 1.0)
+                }
             }
         )*
     };
@@ -250,11 +263,16 @@ impl SpecialValues for char {
     }
 }
 
+/// Default probability of selecting a predefined special value in [`choose_value`], also shared
+/// with `InRange::init`.
+pub(crate) const SPECIAL_VALUE_PROBABILITY: f64 = 0.2;
+
 /// Chooses a value of type `T`, potentially from a set of "special values".
 ///
-/// This function has a higher chance of returning one of the predefined "special values"
-/// for the type `T` (as defined by the `SpecialValues` trait). Otherwise, it generates
-/// a completely random value of type `T`.
+/// When `T::get()` is non-empty, this selects a predefined special value with probability
+/// [`SpecialValues::choose_probability`] (20% by default; `N / (N + 1)` for `f32` and `f64`),
+/// chosen uniformly among `T::get()`, and otherwise generates a random value from
+/// `StandardUniform`.
 ///
 /// # Arguments
 /// * `rng`: Random number generator.
@@ -268,8 +286,8 @@ where
     StandardUniform: Distribution<T>,
 {
     let special_values = T::get();
-    let index = rng.random_range(0..=special_values.len());
-    if index < special_values.len() {
+    if !special_values.is_empty() && rng.random_bool(T::choose_probability()) {
+        let index = rng.random_range(0..special_values.len());
         special_values[index]
     } else {
         rng.random()
@@ -395,11 +413,15 @@ pub(crate) fn iterations_to_hit_all(num_cases: usize, hit_probability: f64) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use googletest::prelude::*;
     use rand::{
         rngs::{SmallRng, SysRng},
-        SeedableRng,
+        Rng, SeedableRng,
     };
+    use std::any::type_name;
+    use std::collections::HashSet;
     use std::fmt::Debug;
+    use std::hash::Hash;
 
     fn get_rng() -> SmallRng {
         SmallRng::try_from_rng(&mut SysRng).unwrap()
@@ -612,5 +634,117 @@ mod tests {
         assert_eq!(iterations_to_hit_all(2, 0.5), 51);
         assert_eq!(iterations_to_hit_all(1, 0.01), 3437);
         assert_eq!(iterations_to_hit_all(2, 0.01), 3506);
+    }
+
+    fn check_choose_value_special_probability<T>()
+    where
+        T: SpecialValues + Eq + Hash + Debug + 'static,
+        StandardUniform: Distribution<T>,
+    {
+        // Over 10,000 samples, [15%, 25%] is 12.5 sigma from the 20% mean (failure prob < 10^-21),
+        // catching the previous N / (N + 1) bias (80% for u32, 83.3% for i32, 90% for char).
+        const SAMPLES: usize = 10_000;
+        let mut rng = get_rng();
+        let specials = <T as SpecialValues>::get();
+        let mut seen_specials = HashSet::new();
+        let mut special_count = 0usize;
+        for _ in 0..SAMPLES {
+            let v: T = choose_value(&mut rng);
+            if specials.contains(&v) {
+                special_count += 1;
+                seen_specials.insert(v);
+            }
+        }
+        expect_that!(
+            seen_specials.len(),
+            eq(specials.len()),
+            "choose_value<{}> did not cover all {} special values (saw {})",
+            type_name::<T>(),
+            specials.len(),
+            seen_specials.len()
+        );
+        expect_that!(
+            special_count,
+            all!(ge(1_500), le(2_500)),
+            "choose_value<{}> expected ~20% special values out of {SAMPLES}, got {special_count}",
+            type_name::<T>()
+        );
+    }
+
+    #[gtest]
+    fn test_choose_value_special_probability() {
+        check_choose_value_special_probability::<u32>();
+        check_choose_value_special_probability::<i32>();
+        check_choose_value_special_probability::<char>();
+    }
+
+    fn check_choose_value_float_special_probability<T>(to_bits: fn(T) -> u64)
+    where
+        T: SpecialValues + 'static,
+        StandardUniform: Distribution<T>,
+    {
+        // Over 10,000 samples, [85%, 95%] is ~16.7 sigma from the 90% mean (N / (N + 1) for N = 9;
+        // failure prob < 10^-50), confirming floats stay at 90% instead of dropping to 20%.
+        const SAMPLES: usize = 10_000;
+        let mut rng = get_rng();
+        let specials = <T as SpecialValues>::get();
+        let special_bits: HashSet<u64> = specials.iter().copied().map(to_bits).collect();
+        expect_that!(special_bits.len(), eq(specials.len()));
+        let mut seen_specials = HashSet::new();
+        let mut special_count = 0usize;
+        for _ in 0..SAMPLES {
+            let value: T = choose_value(&mut rng);
+            let bits = to_bits(value);
+            if special_bits.contains(&bits) {
+                special_count += 1;
+                seen_specials.insert(bits);
+            }
+        }
+        expect_that!(
+            seen_specials.len(),
+            eq(special_bits.len()),
+            "choose_value<{}> did not cover all {} special values (saw {})",
+            type_name::<T>(),
+            special_bits.len(),
+            seen_specials.len()
+        );
+        expect_that!(
+            special_count,
+            all!(ge(8_500), le(9_500)),
+            "choose_value<{}> expected ~90% special values out of {SAMPLES}, got {special_count}",
+            type_name::<T>()
+        );
+    }
+
+    #[gtest]
+    fn test_choose_value_float_special_probability() {
+        check_choose_value_float_special_probability::<f32>(|v| u64::from(v.to_bits()));
+        check_choose_value_float_special_probability::<f64>(f64::to_bits);
+    }
+
+    #[gtest]
+    fn test_choose_value_empty_specials() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct EmptySpecials(u32);
+
+        impl SpecialValues for EmptySpecials {
+            fn get() -> &'static [Self] {
+                &[]
+            }
+        }
+
+        impl Distribution<EmptySpecials> for StandardUniform {
+            fn sample<R: Rng + ?Sized>(&self, rng: &mut R) -> EmptySpecials {
+                EmptySpecials(rng.random())
+            }
+        }
+
+        let mut rng = get_rng();
+        let mut distinct = HashSet::new();
+        for _ in 0..100 {
+            let EmptySpecials(value) = choose_value(&mut rng);
+            distinct.insert(value);
+        }
+        expect_that!(distinct.len(), gt(1));
     }
 }
