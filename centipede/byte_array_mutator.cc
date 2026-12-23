@@ -197,6 +197,9 @@ bool ByteArrayMutator::InsertBytes(ByteArray &data) {
   size_t num_new_bytes = rng_() % kMaxInsertSize + 1;
   num_new_bytes = RoundUpToAdd(data.size(), num_new_bytes);
   if (num_new_bytes > kMaxInsertSize) {
+    // Stepping back one alignment unit keeps the mutant size aligned, but only
+    // when there is a smaller aligned size to step back to.
+    if (num_new_bytes < size_alignment_) return false;
     num_new_bytes -= size_alignment_;
   }
   // There are N+1 positions to insert something into an array of N.
