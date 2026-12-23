@@ -33,7 +33,7 @@ rust_fuzztest_library(
         "@com_google_fuzztest//centipede:engine_controller_with_subprocess",
         "@com_google_fuzztest//centipede:engine_worker",
         "@crate_index//:safer_cffi",
-        "@crate_index//:spin",  # v0_10
+        "@crate_index//:spin",  # v0_12
     ],
 )
 
@@ -56,7 +56,7 @@ rust_fuzztest_library(
         "@com_google_fuzztest//centipede:engine_controller_with_subprocess",
         "@com_google_fuzztest//centipede:engine_worker",
         "@crate_index//:safer_cffi",
-        "@crate_index//:spin",  # v0_10
+        "@crate_index//:spin",  # v0_12
     ],
 )
 
