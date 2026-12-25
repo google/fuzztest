@@ -85,6 +85,7 @@
 #include "./common/logging.h"
 #include "./common/remote_file.h"
 #include "./common/temp_dir.h"
+#include "./framework_shared/crash_reporting.h"
 #include "./framework_shared/internal/execution_metadata.h"
 #include "./framework_shared/sancov_runtime.h"
 #include "./fuzztest/internal/any.h"
@@ -374,62 +375,34 @@ fuzztest::internal::Environment CreateCentipedeEnvironmentFromConfiguration(
 
 StopCondition global_stop_condition;
 
+void HandleCentipedeTermination(int signum) {
+  Runtime::instance().SetTerminationRequested();
+  const int fd = GetStderrFdDup() != -1 ? GetStderrFdDup() : STDERR_FILENO;
+  if (signum == SIGTERM) {
+    global_stop_condition.RequestStop(EXIT_SUCCESS, "SIGTERM received");
+    constexpr char kMsg[] = "\n[!] SIGTERM received - stopping fuzzing.\n";
+    write(fd, kMsg, sizeof(kMsg) - 1);
+    return;
+  } else if (signum == SIGHUP) {
+    global_stop_condition.RequestStop(EXIT_SUCCESS, "SIGHUP received");
+    constexpr char kMsg[] = "\n[!] SIGHUP received - stopping fuzzing.\n";
+    write(fd, kMsg, sizeof(kMsg) - 1);
+    return;
+  } else if (signum == SIGINT) {
+    global_stop_condition.RequestStop(EXIT_SUCCESS, "SIGINT received");
+    constexpr char kMsg[] = "\n[!] SIGINT received - stopping fuzzing.\n";
+    write(fd, kMsg, sizeof(kMsg) - 1);
+    return;
+  }
+  constexpr char kMsg[] = "\n[!] Unexpected signal received - aborting.\n";
+  write(fd, kMsg, sizeof(kMsg) - 1);
+  std::abort();
+}
+
 void InstallCentipedeTerminationHandler() {
-  [[maybe_unused]] static bool install_once = [] {
-    if (const char* disabled = std::getenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
-        disabled != nullptr) {
-      absl::FPrintF(GetStderr(), "[*] FUZZTEST_DISABLE_SIGNAL_HANDLERS=%s\n",
-                    disabled);
-    }
-
-    constexpr std::pair<int, absl::string_view> kTerminationSignals[] = {
-        {SIGTERM, "SIGTERM"}, {SIGHUP, "SIGHUP"}, {SIGINT, "SIGINT"}};
-    for (const auto& [signum, signame] : kTerminationSignals) {
-      if (IsSignalHandlerDisabled(signame)) {
-        absl::FPrintF(GetStderr(), "[*] Not installing handlers for: %s\n",
-                      signame);
-        continue;
-      }
-      struct sigaction new_sigact = {};
-      sigemptyset(&new_sigact.sa_mask);
-      new_sigact.sa_handler = [](int signum) {
-        Runtime::instance().SetTerminationRequested();
-        const int fd =
-            GetStderrFdDup() != -1 ? GetStderrFdDup() : STDERR_FILENO;
-        if (signum == SIGTERM) {
-          global_stop_condition.RequestStop(EXIT_SUCCESS, "SIGTERM received");
-          constexpr char kMsg[] =
-              "\n[!] SIGTERM received - stopping fuzzing.\n";
-          write(fd, kMsg, sizeof(kMsg) - 1);
-          return;
-        } else if (signum == SIGHUP) {
-          global_stop_condition.RequestStop(EXIT_SUCCESS, "SIGHUP received");
-          constexpr char kMsg[] = "\n[!] SIGHUP received - stopping fuzzing.\n";
-          write(fd, kMsg, sizeof(kMsg) - 1);
-          return;
-        } else if (signum == SIGINT) {
-          global_stop_condition.RequestStop(EXIT_SUCCESS, "SIGINT received");
-          constexpr char kMsg[] = "\n[!] SIGINT received - stopping fuzzing.\n";
-          write(fd, kMsg, sizeof(kMsg) - 1);
-          return;
-        }
-        constexpr char kMsg[] =
-            "\n[!] Unexpected signal received - aborting.\n";
-        write(fd, kMsg, sizeof(kMsg) - 1);
-        std::abort();
-      };
-
-      // We make use of the SA_ONSTACK flag so that signal handlers are
-      // executed on a separate stack. This is needed to properly handle
-      // cases where stack space is limited and the delivery of a signal
-      // needs to be properly handled.
-      new_sigact.sa_flags = SA_ONSTACK;
-
-      FUZZTEST_PCHECK(sigaction(signum, &new_sigact, nullptr) == 0)
-          << "Error installing signal handler";
-    }
-    return true;
-  }();
+  FuzzTestSignalHandlerConfig config = {};
+  config.on_termination_signal = &HandleCentipedeTermination;
+  FuzzTestInstallSignalHandlers(&config);
 }
 
 int RunCentipede(const Environment& env,

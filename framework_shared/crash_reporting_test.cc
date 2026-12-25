@@ -14,34 +14,53 @@
 
 #include "./framework_shared/crash_reporting.h"
 
+#if defined(__linux__) || defined(__APPLE__)
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <optional>
 #include <string>
 #include <thread>  // NOLINT
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/attributes.h"
 #include "absl/base/config.h"  // IWYU pragma: keep
+#include "absl/base/const_init.h"
 #include "absl/base/optimization.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "./framework_shared/internal/crash_reporting_internal.h"
 
-#if defined(ABSL_HAVE_THREAD_SANITIZER)
-#include <cstdio>
-#include <cstdlib>
-
+#if defined(ABSL_HAVE_ADDRESS_SANITIZER) || defined(ABSL_HAVE_THREAD_SANITIZER)
 #include "absl/strings/str_format.h"
 #endif
 
+extern "C" void __sanitizer_report_error_summary(const char* error_summary);
+
 namespace fuzztest::internal {
+
+void InvokeSanitizerReportErrorSummary(const char* error_summary) {
+  __sanitizer_report_error_summary(error_summary);
+}
 
 std::vector<std::string> CollectTopAppFunctions(int max_frames) {
   if (max_frames <= 0) {
@@ -133,6 +152,49 @@ ABSL_ATTRIBUTE_NOINLINE std::string CallerComputeCrashSignature(
   ABSL_BLOCK_TAIL_CALL_OPTIMIZATION();
   return out;
 }
+
+ABSL_ATTRIBUTE_NOINLINE bool LeafReportCrashWithStackSignature(
+    absl::string_view crash_type) {
+  const bool reported = FuzzTestReportCrashWithStackSignature(
+      crash_type.data(), crash_type.size());
+  ABSL_BLOCK_TAIL_CALL_OPTIMIZATION();
+  return reported;
+}
+
+ABSL_ATTRIBUTE_NOINLINE bool CallerReportCrashWithStackSignature(
+    absl::string_view crash_type) {
+  const bool reported = LeafReportCrashWithStackSignature(crash_type);
+  ABSL_BLOCK_TAIL_CALL_OPTIMIZATION();
+  return reported;
+}
+
+ABSL_ATTRIBUTE_NOINLINE void LeafSanitizerCrash(absl::string_view crash_type) {
+  const std::string error_summary =
+      "SUMMARY: AddressSanitizer: " + std::string(crash_type);
+  fuzztest::internal::InvokeSanitizerReportErrorSummary(error_summary.c_str());
+  ABSL_BLOCK_TAIL_CALL_OPTIMIZATION();
+}
+
+ABSL_ATTRIBUTE_NOINLINE void CallerSanitizerCrash(
+    absl::string_view crash_type) {
+  LeafSanitizerCrash(crash_type);
+  ABSL_BLOCK_TAIL_CALL_OPTIMIZATION();
+}
+
+#if defined(ABSL_HAVE_ADDRESS_SANITIZER)
+ABSL_ATTRIBUTE_NOINLINE void LeafAsanHeapUseAfterFree() {
+  int* p = new int(42);
+  delete p;
+  volatile int x = *p;
+  (void)x;
+  ABSL_BLOCK_TAIL_CALL_OPTIMIZATION();
+}
+
+ABSL_ATTRIBUTE_NOINLINE void CallerAsanHeapUseAfterFree() {
+  LeafAsanHeapUseAfterFree();
+  ABSL_BLOCK_TAIL_CALL_OPTIMIZATION();
+}
+#endif
 
 }  // namespace test_app
 
@@ -366,6 +428,7 @@ namespace {
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::StartsWith;
 
 TEST(ParseCrashTypeFromSanitizerSummaryTest,
      ExtractsCrashTypeWhenItIsTheOnlyToken) {
@@ -600,12 +663,6 @@ TEST(ParseCrashTypeFromSanitizerSummaryTest, FailsOnMissingSanitizerName) {
       ParseCrashTypeFromSanitizerSummary("SUMMARY: No sanitizer name");
   ASSERT_FALSE(crash_type.ok());
   EXPECT_THAT(crash_type.status().message(), HasSubstr("No sanitizer name"));
-}
-
-extern "C" void __sanitizer_report_error_summary(const char* error_summary);
-
-void InvokeSanitizerReportErrorSummary(const char* error_summary) {
-  __sanitizer_report_error_summary(error_summary);
 }
 
 TEST(FuzzTestSanitizerErrorSummaryCallbackTest,
@@ -988,6 +1045,784 @@ TEST(AssertionFailureKeyInterfaceTest,
   EXPECT_EQ(worker_stderr_on_reuse, "");
   EXPECT_EQ(worker_second_epoch, "worker_fresh_key");
 }
+
+struct RecordedCrash {
+  std::string crash_type;
+  std::optional<std::string> crash_signature;
+};
+
+class CrashReportTest : public ::testing::Test {
+ protected:
+  static void RecordCrashCallback(const char* crash_type,
+                                  size_t crash_type_size,
+                                  const char* crash_signature,
+                                  size_t crash_signature_size) {
+    absl::MutexLock lock(mu_);
+    RecordedCrash crash;
+    crash.crash_type.assign(crash_type, crash_type_size);
+    if (crash_signature != nullptr) {
+      crash.crash_signature.emplace(crash_signature, crash_signature_size);
+    }
+    recorded().push_back(std::move(crash));
+  }
+
+  void SetUp() override {
+    static const bool installed = [] {
+      FuzzTestSignalHandlerConfig config = {};
+      config.on_crash = &RecordCrashCallback;
+#if defined(__linux__) || defined(__APPLE__)
+      // Skip POSIX signal installation in the parent test process so
+      // in-process CrashReportTest cases don't alter process signal handlers.
+      static constexpr int kAllCrashSignals[] = {
+          SIGILL, SIGFPE, SIGSEGV, SIGBUS, SIGTRAP, SIGABRT,
+      };
+      config.skip_signals = kAllCrashSignals;
+      config.num_skip_signals =
+          sizeof(kAllCrashSignals) / sizeof(kAllCrashSignals[0]);
+#endif
+      FuzzTestInstallSignalHandlers(&config);
+      return true;
+    }();
+    (void)installed;
+    FuzzTestSetSanitizerErrorSummaryCallback(nullptr);
+    FuzzTestResetCrashState();
+    ClearRecorded();
+  }
+
+  void TearDown() override {
+    FuzzTestSetSanitizerErrorSummaryCallback(nullptr);
+    FuzzTestResetCrashState();
+    ClearRecorded();
+  }
+
+  static void ClearRecorded() {
+    absl::MutexLock lock(mu_);
+    recorded().clear();
+  }
+
+  static std::vector<RecordedCrash> GetRecorded() {
+    absl::MutexLock lock(mu_);
+    return recorded();
+  }
+
+ private:
+  static std::vector<RecordedCrash>& recorded() {
+    static auto* v = new std::vector<RecordedCrash>();
+    return *v;
+  }
+
+  static absl::Mutex mu_;
+};
+
+ABSL_CONST_INIT absl::Mutex CrashReportTest::mu_{absl::kConstInit};
+
+TEST_F(CrashReportTest, IgnoresNullAndEmptyCrashType) {
+  EXPECT_FALSE(FuzzTestReportCrashWithStackSignature(nullptr, 5));
+  EXPECT_FALSE(FuzzTestReportCrashWithStackSignature("", 0));
+  EXPECT_FALSE(FuzzTestReportCrash(nullptr, 5, "sig", 3));
+  EXPECT_FALSE(FuzzTestReportCrash("", 0, "sig", 3));
+  EXPECT_THAT(GetRecorded(), IsEmpty());
+}
+
+TEST_F(CrashReportTest, FirstWriterWinsUntilReset) {
+  ASSERT_TRUE(FuzzTestReportCrash("unexpected-exit", 15, nullptr, 0));
+  EXPECT_FALSE(FuzzTestReportCrash("SIGABRT", 7, "SIGABRT:Foo", 11));
+  EXPECT_FALSE(test_app::CallerReportCrashWithStackSignature("CHECK"));
+
+  std::vector<RecordedCrash> recorded = GetRecorded();
+  ASSERT_EQ(recorded.size(), 1);
+  EXPECT_EQ(recorded[0].crash_type, "unexpected-exit");
+  EXPECT_EQ(recorded[0].crash_signature, std::nullopt);
+
+  FuzzTestResetCrashState();
+  ASSERT_TRUE(FuzzTestReportCrash("SIGSEGV", 7, "SIGSEGV:Foo/Bar", 15));
+  recorded = GetRecorded();
+  ASSERT_EQ(recorded.size(), 2);
+  EXPECT_EQ(recorded[1].crash_type, "SIGSEGV");
+  EXPECT_EQ(recorded[1].crash_signature, "SIGSEGV:Foo/Bar");
+}
+
+TEST_F(CrashReportTest, ReportCrashPassesExplicitOrNullSignature) {
+  ASSERT_TRUE(FuzzTestReportCrash("SIGSEGV", 7, "SIGSEGV:Foo/Bar", 15));
+  FuzzTestResetCrashState();
+  ASSERT_TRUE(FuzzTestReportCrash("unexpected-exit", 15, nullptr, 0));
+  FuzzTestResetCrashState();
+  ASSERT_TRUE(FuzzTestReportCrash("empty-sig", 9, "", 0));
+
+  const std::vector<RecordedCrash> recorded = GetRecorded();
+  ASSERT_EQ(recorded.size(), 3);
+  EXPECT_EQ(recorded[0].crash_type, "SIGSEGV");
+  EXPECT_EQ(recorded[0].crash_signature, "SIGSEGV:Foo/Bar");
+  EXPECT_EQ(recorded[1].crash_type, "unexpected-exit");
+  EXPECT_EQ(recorded[1].crash_signature, std::nullopt);
+  EXPECT_EQ(recorded[2].crash_type, "empty-sig");
+  EXPECT_EQ(recorded[2].crash_signature, std::nullopt);
+}
+
+TEST_F(
+    CrashReportTest,
+    ReportCrashWithStackSignatureComputesAppFrameSignatureAndFiltersInternalFrames) {
+  ASSERT_TRUE(test_app::CallerReportCrashWithStackSignature("CHECK"));
+
+  const std::vector<RecordedCrash> recorded = GetRecorded();
+  ASSERT_EQ(recorded.size(), 1);
+  EXPECT_EQ(recorded[0].crash_type, "CHECK");
+  ASSERT_TRUE(recorded[0].crash_signature.has_value());
+  EXPECT_THAT(*recorded[0].crash_signature,
+              StartsWith("CHECK:test_app::LeafReportCrashWithStackSignature/"
+                         "test_app::CallerReportCrashWithStackSignature"));
+}
+
+TEST_F(CrashReportTest, SanitizerErrorSummaryPushesToOnCrashByDefault) {
+  InvokeSanitizerReportErrorSummary(
+      "SUMMARY: AddressSanitizer: heap-use-after-free some/file.cc:12:3");
+  InvokeSanitizerReportErrorSummary(
+      "SUMMARY: AddressSanitizer: stack-buffer-overflow other.cc:1:1");
+
+  const std::vector<RecordedCrash> recorded = GetRecorded();
+  ASSERT_EQ(recorded.size(), 1);
+  EXPECT_EQ(recorded[0].crash_type, "heap-use-after-free");
+  ASSERT_TRUE(recorded[0].crash_signature.has_value());
+  EXPECT_THAT(*recorded[0].crash_signature, StartsWith("heap-use-after-free"));
+}
+
+TEST_F(CrashReportTest, CustomSanitizerCallbackOverridesDefaultOnCrash) {
+  static std::string custom_seen;
+  custom_seen.clear();
+  FuzzTestSetSanitizerErrorSummaryCallback(
+      [](const char* crash_type_data, size_t crash_type_size) {
+        custom_seen.assign(crash_type_data, crash_type_size);
+      });
+
+  InvokeSanitizerReportErrorSummary(
+      "SUMMARY: AddressSanitizer: heap-use-after-free some/file.cc:12:3");
+  EXPECT_EQ(custom_seen, "heap-use-after-free");
+  EXPECT_THAT(GetRecorded(), IsEmpty());
+}
+
+TEST_F(CrashReportTest,
+       ConcurrentReportCrashInvokesOnCrashOnceWithConsistentSignature) {
+  std::vector<std::thread> threads;
+  threads.reserve(8);
+  for (int i = 0; i < 8; ++i) {
+    threads.emplace_back([i] {
+      const std::string type = "type_" + std::to_string(i);
+      const std::string sig = type + ":sig_" + std::to_string(i);
+      FuzzTestReportCrash(type.data(), type.size(), sig.data(), sig.size());
+    });
+  }
+  for (std::thread& t : threads) t.join();
+
+  const std::vector<RecordedCrash> recorded = GetRecorded();
+  ASSERT_EQ(recorded.size(), 1);
+  ASSERT_TRUE(recorded[0].crash_signature.has_value());
+  const absl::string_view type = recorded[0].crash_type;
+  const std::string idx(type.substr(5));
+  EXPECT_EQ(*recorded[0].crash_signature,
+            recorded[0].crash_type + ":sig_" + idx);
+}
+
+TEST_F(CrashReportTest,
+       ConcurrentSanitizerErrorsInvokeOnCrashOnceWithConsistentSignature) {
+  std::vector<std::string> crash_types;
+  crash_types.reserve(8);
+  for (int i = 0; i < 8; ++i) {
+    crash_types.push_back("crash-type-" + std::to_string(i));
+  }
+  std::vector<std::thread> threads;
+  threads.reserve(8);
+  for (const std::string& crash_type : crash_types) {
+    threads.emplace_back(
+        [&crash_type] { test_app::CallerSanitizerCrash(crash_type); });
+  }
+  for (std::thread& t : threads) t.join();
+
+  const std::vector<RecordedCrash> recorded = GetRecorded();
+  ASSERT_EQ(recorded.size(), 1);
+  ASSERT_TRUE(recorded[0].crash_signature.has_value());
+  EXPECT_THAT(
+      *recorded[0].crash_signature,
+      StartsWith(recorded[0].crash_type + ":test_app::LeafSanitizerCrash/"
+                                          "test_app::CallerSanitizerCrash"));
+}
+
+TEST_F(CrashReportTest, ResetCrashStateClearsPendingAssertionFailureKey) {
+  constexpr absl::string_view kPendingKey = "pending_key";
+  FuzzTestSetPendingAssertionFailureKey(kPendingKey.data(), kPendingKey.size());
+  EXPECT_EQ(GetPendingAssertionFailureKey(), kPendingKey);
+
+  FuzzTestResetCrashState();
+  EXPECT_EQ(GetPendingAssertionFailureKey(), std::nullopt);
+}
+
+TEST_F(CrashReportTest, ConcurrentReportAndResetIsDataRaceFree) {
+  std::atomic<bool> stop{false};
+  std::vector<std::thread> threads;
+  threads.reserve(3);
+  for (int i = 0; i < 2; ++i) {
+    threads.emplace_back([&stop, i] {
+      const std::string type = "type_" + std::to_string(i);
+      const std::string sig = type + ":sig_" + std::to_string(i);
+      for (int iter = 0; iter < 500 && !stop.load(std::memory_order_relaxed);
+           ++iter) {
+        FuzzTestReportCrash(type.data(), type.size(), sig.data(), sig.size());
+      }
+    });
+  }
+  threads.emplace_back([&stop] {
+    for (int iter = 0; iter < 500; ++iter) {
+      FuzzTestResetCrashState();
+    }
+    stop.store(true, std::memory_order_relaxed);
+  });
+  for (std::thread& t : threads) t.join();
+
+  for (const RecordedCrash& crash : GetRecorded()) {
+    ASSERT_TRUE(crash.crash_signature.has_value());
+    const std::string idx = crash.crash_type.substr(5);
+    EXPECT_EQ(*crash.crash_signature, crash.crash_type + ":sig_" + idx);
+  }
+}
+
+#if defined(__linux__) || defined(__APPLE__)
+
+using ::testing::_;
+#if defined(ABSL_HAVE_ADDRESS_SANITIZER)
+using ::testing::AllOf;
+using ::testing::Not;
+#endif
+using ::testing::ExitedWithCode;
+using ::testing::KilledBySignal;
+using ::testing::Matcher;
+
+template <typename ExitPredicate = ExitedWithCode>
+void RunInThreadsafeDeathTest(
+    const std::function<void()>& body,
+    ExitPredicate exit_predicate = ExitedWithCode(0),
+    const Matcher<const std::string&>& stderr_matcher = _) {
+  const std::string previous_death_test_style =
+      GTEST_FLAG_GET(death_test_style);
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_EXIT(
+      {
+        testing::UnitTest::GetInstance()->listeners().SuppressEventForwarding(
+            false);
+        body();
+        std::_Exit(testing::Test::HasFailure() ? 1 : 0);
+      },
+      exit_predicate, stderr_matcher);
+  GTEST_FLAG_SET(death_test_style, previous_death_test_style);
+}
+
+TEST(SignalHandlerTest,
+     InvokesOnCrashThenCrashReportAndChainsToPreviousHandler) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+    FuzzTestResetCrashState();
+
+    static int call_order = 0;
+    static int on_crash_order = 0;
+    static int report_order = 0;
+    static int old_handler_order = 0;
+    static int report_signum = 0;
+    static char emitted_type[32] = {};
+    static char emitted_sig[256] = {};
+
+    struct sigaction old_action = {};
+    old_action.sa_flags = SA_SIGINFO;
+    old_action.sa_sigaction = [](int, siginfo_t*, void*) {
+      old_handler_order = ++call_order;
+    };
+    ASSERT_EQ(sigaction(SIGABRT, &old_action, nullptr), 0);
+
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_crash = [](const char* crash_type, size_t crash_type_size,
+                         const char* crash_sig, size_t crash_sig_size) {
+      on_crash_order = ++call_order;
+      if (crash_type != nullptr) {
+        const size_t n = std::min(crash_type_size, sizeof(emitted_type) - 1);
+        std::memcpy(emitted_type, crash_type, n);
+        emitted_type[n] = '\0';
+      }
+      if (crash_sig != nullptr) {
+        const size_t n = std::min(crash_sig_size, sizeof(emitted_sig) - 1);
+        std::memcpy(emitted_sig, crash_sig, n);
+        emitted_sig[n] = '\0';
+      }
+    };
+    config.on_crash_report = [](int signum) {
+      report_order = ++call_order;
+      report_signum = signum;
+    };
+    FuzzTestInstallSignalHandlers(&config);
+
+    ASSERT_EQ(raise(SIGABRT), 0);
+    EXPECT_EQ(on_crash_order, 1);
+    EXPECT_EQ(report_order, 2);
+    EXPECT_EQ(old_handler_order, 3);
+    EXPECT_EQ(report_signum, SIGABRT);
+    EXPECT_STREQ(emitted_type, "SIGABRT");
+    EXPECT_THAT(emitted_sig, StartsWith("SIGABRT"));
+  });
+}
+
+TEST(SignalHandlerTest, PreReportedCrashSuppressesSignalOnCrash) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+    FuzzTestResetCrashState();
+
+    struct sigaction old_action = {};
+    old_action.sa_flags = SA_SIGINFO;
+    old_action.sa_sigaction = [](int, siginfo_t*, void*) {};
+    ASSERT_EQ(sigaction(SIGABRT, &old_action, nullptr), 0);
+
+    static int crash_count = 0;
+    static int report_count = 0;
+    static char seen_type[64] = {};
+    static char seen_sig[128] = {};
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_crash = [](const char* crash_type, size_t crash_type_size,
+                         const char* crash_sig, size_t crash_sig_size) {
+      ++crash_count;
+      if (crash_type != nullptr) {
+        const size_t n = std::min(crash_type_size, sizeof(seen_type) - 1);
+        std::memcpy(seen_type, crash_type, n);
+        seen_type[n] = '\0';
+      }
+      if (crash_sig != nullptr) {
+        const size_t n = std::min(crash_sig_size, sizeof(seen_sig) - 1);
+        std::memcpy(seen_sig, crash_sig, n);
+        seen_sig[n] = '\0';
+      }
+    };
+    config.on_crash_report = [](int) { ++report_count; };
+    FuzzTestInstallSignalHandlers(&config);
+
+    constexpr absl::string_view kCrashType = "GoogleTest assertion failure";
+    constexpr absl::string_view kCrashSig =
+        "GoogleTest assertion failure:custom_key";
+    ASSERT_TRUE(FuzzTestReportCrash(kCrashType.data(), kCrashType.size(),
+                                    kCrashSig.data(), kCrashSig.size()));
+    EXPECT_EQ(crash_count, 1);
+
+    // Subsequent SIGABRT must not re-invoke on_crash, and must still invoke
+    // on_crash_report.
+    ASSERT_EQ(raise(SIGABRT), 0);
+    EXPECT_EQ(crash_count, 1);
+    EXPECT_EQ(report_count, 1);
+    EXPECT_STREQ(seen_type, "GoogleTest assertion failure");
+    EXPECT_STREQ(seen_sig, "GoogleTest assertion failure:custom_key");
+  });
+}
+
+TEST(SignalHandlerTest, OnCrashFiresOnceAcrossSanitizerSummaryAndSignal) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+    FuzzTestResetCrashState();
+
+    struct sigaction old_action = {};
+    old_action.sa_flags = SA_SIGINFO;
+    old_action.sa_sigaction = [](int, siginfo_t*, void*) {};
+    ASSERT_EQ(sigaction(SIGABRT, &old_action, nullptr), 0);
+
+    static int crash_count = 0;
+    static int report_count = 0;
+    static char emitted_type[64] = {};
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_crash = [](const char* crash_type, size_t crash_type_size,
+                         const char*, size_t) {
+      ++crash_count;
+      if (crash_type != nullptr) {
+        const size_t n = std::min(crash_type_size, sizeof(emitted_type) - 1);
+        std::memcpy(emitted_type, crash_type, n);
+        emitted_type[n] = '\0';
+      }
+    };
+    config.on_crash_report = [](int) { ++report_count; };
+    FuzzTestInstallSignalHandlers(&config);
+
+    // Sanitizer summary pushes crash once.
+    InvokeSanitizerReportErrorSummary(
+        "SUMMARY: AddressSanitizer: heap-use-after-free foo.cc:10:1");
+    EXPECT_EQ(crash_count, 1);
+    EXPECT_EQ(report_count, 0);
+    EXPECT_STREQ(emitted_type, "heap-use-after-free");
+
+    // Subsequent SIGABRT must not double-fire on_crash, and still invokes
+    // on_crash_report.
+    ASSERT_EQ(raise(SIGABRT), 0);
+    EXPECT_EQ(crash_count, 1);
+    EXPECT_EQ(report_count, 1);
+    EXPECT_STREQ(emitted_type, "heap-use-after-free");
+
+    // Resetting crash state re-arms on_crash for the next input.
+    FuzzTestResetCrashState();
+    ASSERT_EQ(raise(SIGABRT), 0);
+    EXPECT_EQ(crash_count, 2);
+    EXPECT_EQ(report_count, 2);
+    EXPECT_STREQ(emitted_type, "SIGABRT");
+  });
+}
+
+#if defined(ABSL_HAVE_ADDRESS_SANITIZER)
+TEST(SignalHandlerTest, SanitizerDeathInvokesOnCrashAndReportWithZeroSignum) {
+  RunInThreadsafeDeathTest(
+      [] {
+        unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+        FuzzTestResetCrashState();
+        FuzzTestSignalHandlerConfig config = {};
+        config.on_crash = [](const char* crash_type, size_t crash_type_size,
+                             const char* crash_sig, size_t crash_sig_size) {
+          absl::FPrintF(stderr, "ON_CRASH:%s|%s\n",
+                        absl::string_view(crash_type, crash_type_size),
+                        absl::string_view(crash_sig, crash_sig_size));
+          std::fflush(stderr);
+        };
+        config.on_crash_report = [](int signum) {
+          absl::FPrintF(stderr, "CRASH_REPORT:signum=%d\n", signum);
+          std::fflush(stderr);
+        };
+        FuzzTestInstallSignalHandlers(&config);
+        test_app::CallerAsanHeapUseAfterFree();
+      },
+      [](int exit_status) { return !ExitedWithCode(0)(exit_status); },
+      AllOf(HasSubstr("ON_CRASH:heap-use-after-free|"
+                      "heap-use-after-free:test_app::LeafAsanHeapUseAfterFree/"
+                      "test_app::CallerAsanHeapUseAfterFree"),
+            HasSubstr("CRASH_REPORT:signum=0")));
+}
+
+TEST(SignalHandlerTest,
+     CustomSanitizerCallbackOverridesOnCrashThroughSanitizerDeath) {
+  RunInThreadsafeDeathTest(
+      [] {
+        unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+        FuzzTestResetCrashState();
+        FuzzTestSignalHandlerConfig config = {};
+        config.on_crash = [](const char*, size_t, const char*, size_t) {
+          absl::FPrintF(stderr, "UNEXPECTED_ON_CRASH\n");
+          std::fflush(stderr);
+        };
+        config.on_crash_report = [](int signum) {
+          absl::FPrintF(stderr, "CRASH_REPORT:signum=%d\n", signum);
+          std::fflush(stderr);
+        };
+        FuzzTestInstallSignalHandlers(&config);
+        FuzzTestSetSanitizerErrorSummaryCallback(
+            [](const char* crash_type, size_t crash_type_size) {
+              absl::FPrintF(stderr, "CUSTOM_SANITIZER:%s\n",
+                            absl::string_view(crash_type, crash_type_size));
+              std::fflush(stderr);
+            });
+        test_app::CallerAsanHeapUseAfterFree();
+      },
+      [](int exit_status) { return !ExitedWithCode(0)(exit_status); },
+      AllOf(HasSubstr("CUSTOM_SANITIZER:heap-use-after-free"),
+            HasSubstr("CRASH_REPORT:signum=0"),
+            Not(HasSubstr("UNEXPECTED_ON_CRASH"))));
+}
+#endif  // defined(ABSL_HAVE_ADDRESS_SANITIZER)
+
+TEST(SignalHandlerTest, SkipSignalsAndNullTerminationCallbackDoNotInstall) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+
+    struct sigaction custom_fpe = {};
+    custom_fpe.sa_flags = SA_SIGINFO;
+    custom_fpe.sa_sigaction = [](int, siginfo_t*, void*) {};
+    ASSERT_EQ(sigaction(SIGFPE, &custom_fpe, nullptr), 0);
+
+    struct sigaction custom_term = {};
+    custom_term.sa_flags = SA_SIGINFO;
+    custom_term.sa_sigaction = [](int, siginfo_t*, void*) {};
+    ASSERT_EQ(sigaction(SIGTERM, &custom_term, nullptr), 0);
+
+    const int skipped[] = {SIGFPE};
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_crash_report = [](int) {};
+    config.on_termination_signal = nullptr;
+    config.skip_signals = skipped;
+    config.num_skip_signals = 1;
+    FuzzTestInstallSignalHandlers(&config);
+
+    struct sigaction after_fpe = {};
+    ASSERT_EQ(sigaction(SIGFPE, nullptr, &after_fpe), 0);
+    EXPECT_EQ(after_fpe.sa_sigaction, custom_fpe.sa_sigaction);
+
+    struct sigaction after_term = {};
+    ASSERT_EQ(sigaction(SIGTERM, nullptr, &after_term), 0);
+    EXPECT_EQ(after_term.sa_sigaction, custom_term.sa_sigaction);
+  });
+}
+
+TEST(SignalHandlerTest, RespectsDisableSignalHandlersEnvVar) {
+  RunInThreadsafeDeathTest([] {
+    setenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS", "SIGABRT,SIGTERM",
+           /*overwrite=*/1);
+
+    EXPECT_FALSE(FuzzTestIsSignalHandlerDisabled(nullptr, 7));
+    EXPECT_FALSE(FuzzTestIsSignalHandlerDisabled("", 0));
+    EXPECT_TRUE(FuzzTestIsSignalHandlerDisabled("SIGABRT", 7));
+    EXPECT_TRUE(FuzzTestIsSignalHandlerDisabled("SIGTERM", 7));
+    EXPECT_FALSE(FuzzTestIsSignalHandlerDisabled("SIGSEGV", 7));
+
+    static int callback_count = 0;
+    static int old_handler_count = 0;
+    struct sigaction old_action = {};
+    old_action.sa_flags = SA_SIGINFO;
+    old_action.sa_sigaction = [](int, siginfo_t*, void*) {
+      ++old_handler_count;
+    };
+    ASSERT_EQ(sigaction(SIGABRT, &old_action, nullptr), 0);
+    ASSERT_EQ(sigaction(SIGTERM, &old_action, nullptr), 0);
+
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_crash_report = [](int) { ++callback_count; };
+    config.on_termination_signal = [](int) { ++callback_count; };
+    FuzzTestInstallSignalHandlers(&config);
+
+    ASSERT_EQ(raise(SIGABRT), 0);
+    ASSERT_EQ(raise(SIGTERM), 0);
+    EXPECT_EQ(callback_count, 0);
+    EXPECT_EQ(old_handler_count, 2);
+  });
+}
+
+TEST(SignalHandlerTest, InvokesTerminationCallbackWhenProvided) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+
+    static int received_signum = 0;
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_termination_signal = [](int signum) {
+      received_signum = signum;
+      errno = EAGAIN;
+    };
+    FuzzTestInstallSignalHandlers(&config);
+
+    errno = ENOENT;
+    ASSERT_EQ(raise(SIGTERM), 0);
+    EXPECT_EQ(errno, ENOENT);
+    EXPECT_EQ(received_signum, SIGTERM);
+  });
+}
+
+TEST(SignalHandlerTest, NullConfigDoesNotPreventSubsequentInstallation) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+
+    FuzzTestInstallSignalHandlers(nullptr);
+
+    static int received_signum = 0;
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_termination_signal = [](int signum) { received_signum = signum; };
+    FuzzTestInstallSignalHandlers(&config);
+
+    ASSERT_EQ(raise(SIGTERM), 0);
+    EXPECT_EQ(received_signum, SIGTERM);
+  });
+}
+
+TEST(SignalHandlerTest,
+     TerminationInstallDoesNotBlockCrashHandlersAndUpdatesCallback) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+    FuzzTestResetCrashState();
+
+    struct sigaction old_action = {};
+    old_action.sa_flags = SA_SIGINFO;
+    old_action.sa_sigaction = [](int, siginfo_t*, void*) {};
+    ASSERT_EQ(sigaction(SIGABRT, &old_action, nullptr), 0);
+
+    static int term_v1_count = 0;
+    static int term_v2_count = 0;
+    static int crash_count = 0;
+
+    // First install only termination handlers.
+    FuzzTestSignalHandlerConfig term_config1 = {};
+    term_config1.on_termination_signal = [](int) { ++term_v1_count; };
+    FuzzTestInstallSignalHandlers(&term_config1);
+    ASSERT_EQ(raise(SIGTERM), 0);
+    EXPECT_EQ(term_v1_count, 1);
+
+    // Subsequent call installing crash handlers + updated termination callback
+    // must install crash handlers and supersede the termination callback.
+    FuzzTestSignalHandlerConfig full_config = {};
+    full_config.on_crash = [](const char*, size_t, const char*, size_t) {
+      ++crash_count;
+    };
+    full_config.on_termination_signal = [](int) { ++term_v2_count; };
+    FuzzTestInstallSignalHandlers(&full_config);
+
+    ASSERT_EQ(raise(SIGABRT), 0);
+    EXPECT_EQ(crash_count, 1);
+    ASSERT_EQ(raise(SIGTERM), 0);
+    EXPECT_EQ(term_v1_count, 1);
+    EXPECT_EQ(term_v2_count, 1);
+  });
+}
+
+TEST(SignalHandlerTest,
+     CrashCallbacksAreInstalledOnceWhileTerminationCallbackUpdates) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+    FuzzTestResetCrashState();
+
+    struct sigaction old_action = {};
+    old_action.sa_flags = SA_SIGINFO;
+    old_action.sa_sigaction = [](int, siginfo_t*, void*) {};
+    ASSERT_EQ(sigaction(SIGABRT, &old_action, nullptr), 0);
+
+    static int crash_v1 = 0;
+    static int crash_v2 = 0;
+    static int report_v1 = 0;
+    static int report_v2 = 0;
+    static int term_v1 = 0;
+    static int term_v2 = 0;
+
+    // Install crash and termination handlers first (as `Runtime` does).
+    FuzzTestSignalHandlerConfig config1 = {};
+    config1.on_crash = [](const char*, size_t, const char*, size_t) {
+      ++crash_v1;
+    };
+    config1.on_crash_report = [](int) { ++report_v1; };
+    config1.on_termination_signal = [](int) { ++term_v1; };
+    FuzzTestInstallSignalHandlers(&config1);
+
+    // A subsequent call with different callbacks must keep the original crash
+    // and crash-report callbacks while superseding the termination callback.
+    FuzzTestSignalHandlerConfig config2 = {};
+    config2.on_crash = [](const char*, size_t, const char*, size_t) {
+      ++crash_v2;
+    };
+    config2.on_crash_report = [](int) { ++report_v2; };
+    config2.on_termination_signal = [](int) { ++term_v2; };
+    FuzzTestInstallSignalHandlers(&config2);
+
+    ASSERT_EQ(raise(SIGABRT), 0);
+    EXPECT_EQ(crash_v1, 1);
+    EXPECT_EQ(crash_v2, 0);
+    EXPECT_EQ(report_v1, 1);
+    EXPECT_EQ(report_v2, 0);
+
+    ASSERT_EQ(raise(SIGTERM), 0);
+    EXPECT_EQ(term_v1, 0);
+    EXPECT_EQ(term_v2, 1);
+  });
+}
+
+TEST(SignalHandlerTest,
+     CrashingSignalWaitsForInFlightOnCrashBeforeCrashReport) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+    FuzzTestResetCrashState();
+
+    struct sigaction old_action = {};
+    old_action.sa_flags = SA_SIGINFO;
+    old_action.sa_sigaction = [](int, siginfo_t*, void*) {};
+    ASSERT_EQ(sigaction(SIGABRT, &old_action, nullptr), 0);
+
+    static std::atomic<bool> entered_on_crash{false};
+    static std::atomic<bool> finished_on_crash{false};
+    static std::atomic<bool> saw_finished_in_report{false};
+    static std::atomic<int> on_crash_count{0};
+    static std::atomic<int> on_report_count{0};
+
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_crash = [](const char*, size_t, const char*, size_t) {
+      on_crash_count.fetch_add(1, std::memory_order_relaxed);
+      entered_on_crash.store(true, std::memory_order_release);
+      struct timespec req = {0, 50 * 1000 * 1000};
+      while (nanosleep(&req, &req) == -1 && errno == EINTR) {
+      }
+      finished_on_crash.store(true, std::memory_order_release);
+    };
+    config.on_crash_report = [](int) {
+      saw_finished_in_report.store(
+          finished_on_crash.load(std::memory_order_acquire),
+          std::memory_order_release);
+      on_report_count.fetch_add(1, std::memory_order_relaxed);
+    };
+    FuzzTestInstallSignalHandlers(&config);
+
+    std::thread signal_thread([] {
+      while (!entered_on_crash.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      ASSERT_EQ(raise(SIGABRT), 0);
+    });
+    ASSERT_TRUE(FuzzTestReportCrash("CHECK", 5, "CHECK:foo", 9));
+    signal_thread.join();
+
+    EXPECT_EQ(on_crash_count.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(on_report_count.load(std::memory_order_relaxed), 1);
+    EXPECT_TRUE(saw_finished_in_report.load(std::memory_order_acquire));
+  });
+}
+
+TEST(SignalHandlerTest, ReRaisesWithDefaultActionWhenNoPreviousHandler) {
+  RunInThreadsafeDeathTest(
+      [] {
+        unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+        FuzzTestResetCrashState();
+
+        struct sigaction dfl = {};
+        dfl.sa_handler = SIG_DFL;
+        ASSERT_EQ(sigaction(SIGABRT, &dfl, nullptr), 0);
+
+        FuzzTestSignalHandlerConfig config = {};
+        config.on_crash = [](const char* crash_type, size_t crash_type_size,
+                             const char*, size_t) {
+          constexpr char kPrefix[] = "on_crash:";
+          (void)write(STDERR_FILENO, kPrefix, sizeof(kPrefix) - 1);
+          if (crash_type != nullptr) {
+            (void)write(STDERR_FILENO, crash_type, crash_type_size);
+          }
+          (void)write(STDERR_FILENO, "\n", 1);
+        };
+        FuzzTestInstallSignalHandlers(&config);
+
+        raise(SIGABRT);
+      },
+      KilledBySignal(SIGABRT), HasSubstr("on_crash:SIGABRT"));
+}
+
+#if defined(__linux__)
+TEST(SignalHandlerTest, NonCrashingSigtrapChainsWithoutInvokingCrashCallbacks) {
+  RunInThreadsafeDeathTest([] {
+    unsetenv("FUZZTEST_DISABLE_SIGNAL_HANDLERS");
+    FuzzTestResetCrashState();
+
+    static int callback_count = 0;
+    static int old_sigtrap_count = 0;
+    struct sigaction old_sigtrap = {};
+    old_sigtrap.sa_flags = SA_SIGINFO;
+    old_sigtrap.sa_sigaction = [](int, siginfo_t*, void*) {
+      ++old_sigtrap_count;
+    };
+    ASSERT_EQ(sigaction(SIGTRAP, &old_sigtrap, nullptr), 0);
+
+    FuzzTestSignalHandlerConfig config = {};
+    config.on_crash = [](const char*, size_t, const char*, size_t) {
+      ++callback_count;
+    };
+    config.on_crash_report = [](int) { ++callback_count; };
+    FuzzTestInstallSignalHandlers(&config);
+
+    constexpr int kTrapPerf = 6;
+    siginfo_t sigtrap_info = {};
+    sigtrap_info.si_signo = SIGTRAP;
+    sigtrap_info.si_code = kTrapPerf;
+    ASSERT_EQ(syscall(SYS_rt_tgsigqueueinfo, getpid(), syscall(SYS_gettid),
+                      SIGTRAP, &sigtrap_info),
+              0);
+    EXPECT_EQ(callback_count, 0);
+    EXPECT_EQ(old_sigtrap_count, 1);
+  });
+}
+#endif  // defined(__linux__)
+
+#endif  // defined(__linux__) || defined(__APPLE__)
 
 }  // namespace
 }  // namespace fuzztest::internal

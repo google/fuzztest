@@ -24,6 +24,7 @@
 #include <cerrno>
 #endif
 
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -60,7 +61,7 @@ extern "C" void __sanitizer_report_error_summary(const char* error_summary);
 namespace test_app {
 
 // Reports a sanitizer error with `crash_type` to the sanitizer error summary
-// hook, which calls the callback registered by `Runtime`.
+// hook, which pushes the crash to `Runtime` via `on_crash`.
 ABSL_ATTRIBUTE_NOINLINE void LeafSanitizerCrash(absl::string_view crash_type) {
   const std::string error_summary =
       absl::StrCat("SUMMARY: AddressSanitizer: ", crash_type);
@@ -79,7 +80,6 @@ ABSL_ATTRIBUTE_NOINLINE void CallerSanitizerCrash(
 namespace fuzztest::internal {
 namespace {
 
-using ::testing::Contains;
 #if defined(__linux__) || defined(__APPLE__)
 using ::testing::AllOf;
 using ::testing::HasSubstr;
@@ -90,7 +90,7 @@ using ::testing::SizeIs;
 
 #if defined(__linux__)
 TEST(HandleCrashTest, NonCrashingSigtrapDoesNotSetCrashType) {
-  if (IsSignalHandlerDisabled("SIGTRAP")) {
+  if (FuzzTestIsSignalHandlerDisabled("SIGTRAP", sizeof("SIGTRAP") - 1)) {
     GTEST_SKIP() << "SIGTRAP handler is disabled";
   }
   const auto test_body = [] {
@@ -426,9 +426,9 @@ TEST(OnFailureTest, CrashMetadataListenerReceivesDescriptionAndSignature) {
 
   // crash_signature_ is explicitly set.
   enable_reporter();
-  runtime.SetCrashTypeIfUnset("SIGSEGV");
-  runtime.SetCrashSignatureIfUnset("SIGSEGV Foo bar.cc:10:5");
-  runtime.SetCrashSignatureIfUnset("ignored");
+  EXPECT_TRUE(
+      runtime.SetCrashMetadataIfUnset("SIGSEGV", "SIGSEGV Foo bar.cc:10:5"));
+  EXPECT_FALSE(runtime.SetCrashMetadataIfUnset("ignored", "ignored"));
   trigger_report();
   EXPECT_EQ(received->first,
             "SIGSEGV\n"
@@ -438,8 +438,8 @@ TEST(OnFailureTest, CrashMetadataListenerReceivesDescriptionAndSignature) {
   // Setup failure (current_args_ == nullptr) prefixes both description and
   // signature.
   enable_reporter();
-  runtime.SetCrashTypeIfUnset("SIGSEGV");
-  runtime.SetCrashSignatureIfUnset("SIGSEGV Foo bar.cc:10:5");
+  EXPECT_TRUE(
+      runtime.SetCrashMetadataIfUnset("SIGSEGV", "SIGSEGV Foo bar.cc:10:5"));
   runtime.UnsetCurrentArgs();
   trigger_report();
   EXPECT_EQ(received->first,
@@ -478,89 +478,6 @@ TEST(OnFailureTest, CrashMetadataListenerReceivesDescriptionAndSignature) {
   runtime.DisableReporter();
 }
 
-TEST(CrashMetadataTest, ConcurrentSetCrashTypeIfUnsetKeepsOneCompleteValue) {
-  auto& runtime = Runtime::instance();
-  runtime.ResetCrashType();
-  std::vector<std::string> values;
-  for (int i = 0; i < 8; ++i) {
-    values.push_back(std::string(100 + i, static_cast<char>('a' + i)));
-  }
-  std::vector<std::thread> threads;
-  for (const std::string& value : values) {
-    threads.emplace_back([&runtime, &value] {
-      runtime.SetCrashTypeIfUnset(value);
-      runtime.SetCrashSignatureIfUnset(value);
-    });
-  }
-  for (std::thread& thread : threads) thread.join();
-
-  const std::optional<absl::string_view> crash_type = runtime.crash_type();
-  ASSERT_TRUE(crash_type.has_value());
-  EXPECT_THAT(values, Contains(std::string(*crash_type)));
-  const std::optional<absl::string_view> crash_signature =
-      runtime.crash_signature();
-  ASSERT_TRUE(crash_signature.has_value());
-  EXPECT_THAT(values, Contains(std::string(*crash_signature)));
-  runtime.ResetCrashType();
-}
-
-TEST(CrashMetadataTest, ConcurrentSanitizerErrorsKeepOneCrashSignature) {
-  auto& runtime = Runtime::instance();
-  runtime.ResetCrashType();
-  std::vector<std::thread> threads;
-  for (int i = 0; i < 8; ++i) {
-    threads.emplace_back(
-        [] { test_app::CallerSanitizerCrash("heap-use-after-free"); });
-  }
-  for (std::thread& thread : threads) thread.join();
-
-  const std::optional<absl::string_view> crash_signature =
-      runtime.crash_signature();
-  ASSERT_TRUE(crash_signature.has_value());
-  EXPECT_TRUE(absl::StartsWith(*crash_signature,
-                               "heap-use-after-free:test_app::"
-                               "LeafSanitizerCrash/test_app::"
-                               "CallerSanitizerCrash"))
-      << "Actual signature: " << *crash_signature;
-  runtime.ResetCrashType();
-}
-
-TEST(CrashMetadataTest, SetCrashTypeIfUnsetReturnsWhetherItSetTheType) {
-  auto& runtime = Runtime::instance();
-  runtime.ResetCrashType();
-  EXPECT_TRUE(runtime.SetCrashTypeIfUnset("SIGSEGV"));
-  EXPECT_FALSE(runtime.SetCrashTypeIfUnset("SIGABRT"));
-  EXPECT_EQ(runtime.crash_type(), "SIGSEGV");
-  runtime.ResetCrashType();
-}
-
-TEST(CrashMetadataTest, ConcurrentFailuresKeepCrashTypeAndSignatureConsistent) {
-  auto& runtime = Runtime::instance();
-  runtime.ResetCrashType();
-  std::vector<std::string> crash_types;
-  for (int i = 0; i < 8; ++i) {
-    crash_types.push_back(absl::StrCat("crash-type-", i));
-  }
-  std::vector<std::thread> threads;
-  for (const std::string& crash_type : crash_types) {
-    threads.emplace_back(
-        [&crash_type] { test_app::CallerSanitizerCrash(crash_type); });
-  }
-  for (std::thread& thread : threads) thread.join();
-
-  // The signature must be computed by the thread that set the crash type.
-  const std::optional<absl::string_view> crash_type = runtime.crash_type();
-  const std::optional<absl::string_view> crash_signature =
-      runtime.crash_signature();
-  ASSERT_TRUE(crash_type.has_value());
-  ASSERT_TRUE(crash_signature.has_value());
-  EXPECT_TRUE(absl::StartsWith(*crash_signature,
-                               absl::StrCat(*crash_type, ":test_app::")))
-      << "Crash type: " << *crash_type
-      << ", crash signature: " << *crash_signature;
-  runtime.ResetCrashType();
-}
-
 TEST(CrashMetadataTest, AssertionFailureKeyFormatsSignatureAndPrintsInReport) {
   auto& runtime = Runtime::instance();
   runtime.ResetCrashType();
@@ -592,9 +509,8 @@ TEST(CrashMetadataTest, AssertionFailureKeyFormatsSignatureAndPrintsInReport) {
   size_t key_size = 0;
   const char* key_data = FuzzTestGetPendingAssertionFailureKey(&key_size);
   ASSERT_NE(key_data, nullptr);
-  ASSERT_TRUE(runtime.SetCrashTypeIfUnset("GoogleTest assertion failure"));
-  runtime.SetAssertionCrashSignatureIfUnset(
-      "GoogleTest assertion failure", absl::string_view(key_data, key_size));
+  ASSERT_TRUE(runtime.RecordAssertionFailure(
+      "GoogleTest assertion failure", absl::string_view(key_data, key_size)));
   FuzzTestClearPendingAssertionFailureKey();
   EXPECT_EQ(runtime.assertion_failure_key(), "key_with_newline");
   std::string report;
@@ -612,8 +528,8 @@ TEST(CrashMetadataTest, AssertionFailureKeyFormatsSignatureAndPrintsInReport) {
   // Empty assertion failure key leaves `assertion_failure_key()` unset and uses
   // `<crash_type>`.
   runtime.EnableReporter(&stats, [] { return absl::FromUnixNanos(1979); });
-  ASSERT_TRUE(runtime.SetCrashTypeIfUnset("GoogleTest assertion failure"));
-  runtime.SetAssertionCrashSignatureIfUnset("GoogleTest assertion failure", "");
+  ASSERT_TRUE(
+      runtime.RecordAssertionFailure("GoogleTest assertion failure", ""));
   EXPECT_EQ(runtime.assertion_failure_key(), std::nullopt);
   report.clear();
   runtime.PrintReport(&report, /*is_fatal=*/true);
@@ -627,9 +543,8 @@ TEST(CrashMetadataTest, AssertionFailureKeyFormatsSignatureAndPrintsInReport) {
   // as well.
   runtime.UnsetCurrentArgs();
   runtime.EnableReporter(&stats, [] { return absl::FromUnixNanos(1979); });
-  ASSERT_TRUE(runtime.SetCrashTypeIfUnset("GoogleTest assertion failure"));
-  runtime.SetAssertionCrashSignatureIfUnset("GoogleTest assertion failure",
-                                            "setup_key");
+  ASSERT_TRUE(runtime.RecordAssertionFailure("GoogleTest assertion failure",
+                                             "setup_key"));
   report.clear();
   runtime.PrintReport(&report, /*is_fatal=*/true);
   EXPECT_EQ(received->first,
@@ -664,9 +579,7 @@ TEST(CrashMetadataTest,
       ASSERT_NE(consumed_data, nullptr);
       const absl::string_view consumed(consumed_data, consumed_size);
       EXPECT_EQ(consumed, key);
-      if (runtime.SetCrashTypeIfUnset(crash_type)) {
-        runtime.SetAssertionCrashSignatureIfUnset(crash_type, consumed);
-      }
+      runtime.RecordAssertionFailure(crash_type, consumed);
       FuzzTestClearPendingAssertionFailureKey();
     });
   }
@@ -842,10 +755,10 @@ TEST(CrashMetadataTest, FormatCrashMetadataMatchesPrintReport) {
         runtime.EnableReporter(&stats,
                                [] { return absl::FromUnixNanos(1979); });
         if (crash_type.has_value()) {
-          ASSERT_TRUE(runtime.SetCrashTypeIfUnset(*crash_type));
-        }
-        if (crash_signature.has_value()) {
-          ASSERT_TRUE(runtime.SetCrashSignatureIfUnset(*crash_signature));
+          ASSERT_TRUE(runtime.SetCrashMetadataIfUnset(
+              *crash_type, crash_signature.value_or("")));
+        } else {
+          ASSERT_FALSE(crash_signature.has_value());
         }
         std::pair<std::string, std::string> formatted;
         runtime.FormatCrashMetadata(
@@ -877,6 +790,92 @@ TEST(CrashMetadataTest, FormatCrashMetadataMatchesPrintReport) {
       /*is_setup_failure=*/true, "Remote crash", "Remote crash:foo",
       "SETUP FAILURE: Remote crash\nCRASH_SIGNATURE=Remote crash:foo",
       "SETUP FAILURE: Remote crash:foo");
+}
+
+TEST(CrashMetadataTest,
+     ConcurrentSetCrashMetadataAndSanitizerCrashKeepMetadataConsistent) {
+  auto& runtime = Runtime::instance();
+  FuzzTest test({"SUITE_NAME", "TEST_NAME", "FILE", 123}, nullptr);
+  Configuration configuration;
+  const RuntimeStats stats = {absl::FromUnixNanos(0), 1, 2, 3, 4, 5};
+  runtime.SetRunMode(RunMode::kFuzz);
+  runtime.SetCurrentTest(&test, &configuration);
+  absl::Cleanup restore_runtime = [&runtime] {
+    runtime.DisableReporter();
+    runtime.ResetCrashType();
+    runtime.SetCurrentTest(nullptr, nullptr);
+    runtime.SetRunMode(RunMode::kUnitTest);
+  };
+  runtime.EnableReporter(&stats, [] { return absl::FromUnixNanos(1979); });
+
+  for (int iter = 0; iter < 50; ++iter) {
+    runtime.ResetCrashType();
+    std::atomic<int> manual_wins{0};
+    std::atomic<bool> observed_mismatch{false};
+    std::atomic<bool> writers_done{false};
+
+    std::vector<std::thread> writers;
+    std::vector<std::thread> readers;
+    writers.reserve(4);
+    readers.reserve(2);
+    for (int i = 0; i < 2; ++i) {
+      writers.emplace_back([&runtime, &manual_wins] {
+        if (runtime.SetCrashMetadataIfUnset("Manual crash",
+                                            "Manual crash:custom", "custom")) {
+          manual_wins.fetch_add(1, std::memory_order_relaxed);
+        }
+      });
+      writers.emplace_back(
+          [] { test_app::CallerSanitizerCrash("heap-use-after-free"); });
+      readers.emplace_back([&runtime, &observed_mismatch, &writers_done] {
+        while (!writers_done.load(std::memory_order_acquire)) {
+          const std::optional<absl::string_view> type = runtime.crash_type();
+          if (!type.has_value()) {
+            std::this_thread::yield();
+            continue;
+          }
+          const std::optional<absl::string_view> sig =
+              runtime.crash_signature();
+          const bool valid_manual =
+              *type == "Manual crash" && sig == "Manual crash:custom";
+          const bool valid_sanitizer =
+              *type == "heap-use-after-free" && sig.has_value() &&
+              absl::StartsWith(*sig,
+                               "heap-use-after-free:test_app::"
+                               "LeafSanitizerCrash/"
+                               "test_app::CallerSanitizerCrash");
+          if (!valid_manual && !valid_sanitizer) {
+            observed_mismatch.store(true, std::memory_order_relaxed);
+          }
+          break;
+        }
+      });
+    }
+    for (std::thread& t : writers) t.join();
+    writers_done.store(true, std::memory_order_release);
+    for (std::thread& t : readers) t.join();
+
+    EXPECT_FALSE(observed_mismatch.load(std::memory_order_relaxed));
+    const std::optional<absl::string_view> final_type = runtime.crash_type();
+    const std::optional<absl::string_view> final_sig =
+        runtime.crash_signature();
+    ASSERT_TRUE(final_type.has_value());
+    ASSERT_TRUE(final_sig.has_value());
+    if (*final_type == "Manual crash") {
+      EXPECT_EQ(manual_wins.load(std::memory_order_relaxed), 1);
+      EXPECT_EQ(*final_sig, "Manual crash:custom");
+      EXPECT_EQ(runtime.assertion_failure_key(), "custom");
+    } else {
+      EXPECT_EQ(manual_wins.load(std::memory_order_relaxed), 0);
+      EXPECT_EQ(*final_type, "heap-use-after-free");
+      EXPECT_TRUE(
+          absl::StartsWith(*final_sig,
+                           "heap-use-after-free:test_app::LeafSanitizerCrash/"
+                           "test_app::CallerSanitizerCrash"))
+          << *final_sig;
+      EXPECT_EQ(runtime.assertion_failure_key(), std::nullopt);
+    }
+  }
 }
 
 #if defined(__linux__) || defined(__APPLE__)

@@ -107,15 +107,13 @@ class GTest_EventListener : public ::testing::EmptyTestEventListener {
       const ::testing::TestPartResult& test_part_result) override {
     Runtime& runtime = Runtime::instance();
     if (test_part_result.failed() && runtime.reporter_enabled()) {
-      if (runtime.SetCrashTypeIfUnset("GoogleTest assertion failure")) {
-        size_t key_size = 0;
-        const char* key_data = FuzzTestGetPendingAssertionFailureKey(&key_size);
-        const absl::string_view assertion_failure_key =
-            key_data != nullptr ? absl::string_view(key_data, key_size)
-                                : absl::string_view();
-        runtime.SetAssertionCrashSignatureIfUnset(
-            "GoogleTest assertion failure", assertion_failure_key);
-      }
+      size_t key_size = 0;
+      const char* key_data = FuzzTestGetPendingAssertionFailureKey(&key_size);
+      const absl::string_view assertion_failure_key =
+          key_data != nullptr ? absl::string_view(key_data, key_size)
+                              : absl::string_view();
+      runtime.RecordAssertionFailure("GoogleTest assertion failure",
+                                     assertion_failure_key);
       FuzzTestClearPendingAssertionFailureKey();
       if (runtime.run_mode() == RunMode::kFuzz) {
         if (runtime.should_terminate_on_non_fatal_failure()) {
