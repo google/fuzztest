@@ -234,6 +234,28 @@ TEST_F(UnitTestModeTest, UnitTestModeLimitsNumberOfIterationsByWallTime) {
   EXPECT_THAT(status, Eq(ExitCode(0)));
 }
 
+TEST_F(UnitTestModeTest, LLVMFuzzerWrapperLoadsCommaSeparatedCorpusPaths) {
+  TempDir temp_dir;
+  const std::string dir1 = temp_dir.path() / "corpus1";
+  const std::string seed2_file = temp_dir.path() / "seed2";
+  ASSERT_TRUE(WriteFile(absl::StrCat(dir1, "/seed1"), "hello"));
+  ASSERT_TRUE(WriteFile(seed2_file, "ahmfn_extra"));
+
+  RunOptions options;
+  options.flags = {
+      {GTEST_FLAG_PREFIX_ "filter", "LLVMFuzzer.TestOneInput"},
+      {"symbolize_stacktrace", "0"},
+      {"llvm_fuzzer_wrapper_corpus_dir", absl::StrCat(dir1, ",,", seed2_file)},
+      {"llvm_fuzzer_wrapper_max_input_size", "5"},
+  };
+  options.fuzztest_flags = {{"fuzz_for", "0s"}, {"corpus_database", ""}};
+  options.env = WithTestSanitizerOptions({});
+  auto [status, std_out, std_err] = RunBinary(
+      BinaryPath("testdata/llvm_fuzzer_with_custom_mutator"), options);
+  EXPECT_THAT_LOG(std_err, HasSubstr("argument 0: \"ahmfn\""));
+  ExpectTargetAbort(status, std_err);
+}
+
 RE2 MakeReproducerRegex(absl::string_view suite_name,
                         absl::string_view test_name, absl::string_view args) {
   return RE2(
@@ -2333,7 +2355,8 @@ class FuzzingModeCrashFindingTest
   RunResults Run(absl::string_view test_name,
                  absl::string_view target_binary = kDefaultTargetBinary,
                  absl::flat_hash_map<std::string, std::string> env = {},
-                 absl::Duration timeout = absl::InfiniteDuration()) {
+                 absl::Duration timeout = absl::InfiniteDuration(),
+                 absl::flat_hash_map<std::string, std::string> flags = {}) {
     // We start the test binaries with `env` passed by the caller, but without
     // propagating env vars set by Bazel, such as TEST_SHARD_INDEX,
     // TEST_TOTAL_SHARDS, TEST_PREMATURE_EXIT_FILE, TEST_WARNINGS_OUTPUT_FILE,
@@ -2344,22 +2367,27 @@ class FuzzingModeCrashFindingTest
     env = WithTestSanitizerOptions(std::move(env));
     if (GetParam() == ExecutionModelParam::kCentipedeBinary) {
       TempDir workdir;
+      std::string binary_cmd = absl::StrCat(
+          BinaryPath(target_binary), " ", CreateFuzzTestFlag("fuzz", test_name),
+          " ", CreateFuzzTestFlag("corpus_database", ""));
+      for (const auto& [key, value] : flags) {
+        absl::StrAppend(&binary_cmd, " ",
+                        ShellEscape(absl::StrCat("--", key, "=", value)));
+      }
       RunOptions run_options;
-      run_options.flags = {
-          {"exit_on_crash", "true"},
-          // Needed when built without PC tables.
-          {"populate_binary_info", "false"},
-          {"timeout_per_input", "0"},
-          {"stop_at", absl::StrCat(absl::Now() + timeout)},
-          {"workdir", workdir.path()},
-          {"binary", absl::StrCat(BinaryPath(target_binary), " ",
-                                  CreateFuzzTestFlag("fuzz", test_name), " ",
-                                  CreateFuzzTestFlag("corpus_database", ""))}};
+      run_options.flags = {{"exit_on_crash", "true"},
+                           // Needed when built without PC tables.
+                           {"populate_binary_info", "false"},
+                           {"timeout_per_input", "0"},
+                           {"stop_at", absl::StrCat(absl::Now() + timeout)},
+                           {"workdir", workdir.path()},
+                           {"binary", std::move(binary_cmd)}};
       run_options.env = std::move(env);
       run_options.timeout = timeout + absl::Seconds(10);
       return RunBinary(CentipedePath(), run_options);
     }
     RunOptions run_options;
+    run_options.flags = std::move(flags);
     run_options.fuzztest_flags = {{"fuzz", std::string(test_name)},
                                   {"fuzz_for", absl::StrCat(timeout)},
                                   {"corpus_database", ""}};
@@ -3018,6 +3046,39 @@ TEST_P(FuzzingModeCrashFindingTest,
           /*timeout=*/absl::Seconds(30));
   EXPECT_THAT_LOG(std_err, HasSubstr("argument 0: \"ahmfn\""));
   ExpectTargetAbort(status, std_err);
+}
+
+TEST_P(FuzzingModeCrashFindingTest,
+       LLVMFuzzerWrapperLoadsCommaSeparatedDictFiles) {
+  TempDir temp_dir;
+  const std::string dict1 = temp_dir.path() / "dict1.dict";
+  const std::string dict2 = temp_dir.path() / "dict2.dict";
+  const std::string bad_dict = temp_dir.path() / "bad.dict";
+  ASSERT_TRUE(WriteFile(dict1, "\"foo\"\n"));
+  ASSERT_TRUE(WriteFile(dict2, "\"bingo\"\n"));
+  ASSERT_TRUE(WriteFile(bad_dict, "invalid_unquoted_entry\n"));
+
+  auto [valid_status, valid_out, valid_err] = Run(
+      "LLVMFuzzer.TestOneInput", "testdata/llvm_fuzzer_with_custom_mutator",
+      /*env=*/
+      {
+      },
+      /*timeout=*/absl::Seconds(30),
+      /*flags=*/
+      {{"llvm_fuzzer_wrapper_dict_file", absl::StrCat(dict1, ",,", dict2)}});
+  EXPECT_THAT_LOG(valid_err, HasSubstr("argument 0: \"ahmfn\""));
+  ExpectTargetAbort(valid_status, valid_err);
+
+  auto [invalid_status, invalid_out, invalid_err] = Run(
+      "LLVMFuzzer.TestOneInput", "testdata/llvm_fuzzer_with_custom_mutator",
+      /*env=*/
+      {
+      },
+      /*timeout=*/absl::Seconds(30),
+      /*flags=*/
+      {{"llvm_fuzzer_wrapper_dict_file", absl::StrCat(dict1, ",", bad_dict)}});
+  EXPECT_THAT_LOG(invalid_err, HasSubstr("Could not parse dictionary file"));
+  EXPECT_THAT(invalid_status, Ne(ExitCode(0)));
 }
 
 TEST_P(FuzzingModeCrashFindingTest, FlatbuffersFailsWhenFieldsAreNotDefault) {
