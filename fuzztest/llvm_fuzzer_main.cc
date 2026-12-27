@@ -10,11 +10,13 @@ extern "C" int __attribute__((weak)) LLVMFuzzerInitialize(int* argc,
                                                           char*** argv);
 
 ABSL_FLAG(std::string, llvm_fuzzer_wrapper_dict_file, "",
-          "Path to dictionary file used by the wrapped legacy LLVMFuzzer "
-          "target (https://llvm.org/docs/LibFuzzer.html#fuzz-target).");
+          "Comma-separated paths to dictionary files or directories used by "
+          "the wrapped legacy LLVMFuzzer target "
+          "(https://llvm.org/docs/LibFuzzer.html#fuzz-target).");
 ABSL_FLAG(std::string, llvm_fuzzer_wrapper_corpus_dir, "",
-          "Path to seed corpus directory used by the wrapped legacy LLVMFuzzer "
-          "target (https://llvm.org/docs/LibFuzzer.html#fuzz-target).");
+          "Comma-separated paths to seed corpus files or directories used by "
+          "the wrapped legacy LLVMFuzzer target "
+          "(https://llvm.org/docs/LibFuzzer.html#fuzz-target).");
 ABSL_FLAG(size_t, llvm_fuzzer_wrapper_max_input_size, 4096,
           "Maximum input size for the wrapped legacy LLVMFuzzer target "
           "(https://llvm.org/docs/LibFuzzer.html#fuzz-target).");
