@@ -247,6 +247,9 @@ fuzztest_cc_library(
     absl::flags
     absl::random_random
     absl::random_bit_gen_ref
+    absl::statusor
+    absl::strings
+    absl::string_view
     absl::synchronization
     fuzztest::common_logging
     fuzztest::io
