@@ -14,9 +14,10 @@
 
 #include "./centipede/byte_array_mutator.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -94,18 +95,35 @@ TEST(ByteArrayMutator, RoundDownToRemoveCorrectly) {
 namespace {
 
 TEST(DictEntry, DictEntry) {
-  uint8_t bytes[129];
-  std::iota(bytes, bytes + 129, 0);
+  std::array<uint8_t, 256> bytes;
+  std::iota(bytes.begin(), bytes.end(), 0);
+  const ByteSpan bytes_span = bytes;
 
-  DictEntry a_0_10({bytes + 0, 10});
-  DictEntry a_0_4({bytes + 0, 4});
-  DictEntry a_1_8({bytes + 1, 8});
+  DictEntry a_0_10(bytes_span.subspan(0, 10));
+  DictEntry a_0_4(bytes_span.subspan(0, 4));
+  DictEntry a_1_8(bytes_span.subspan(1, 8));
 
   EXPECT_LT(a_0_4, a_0_10);
   EXPECT_LT(a_0_10, a_1_8);
-  EXPECT_EQ(memcmp(a_0_10.begin(), bytes, a_0_10.end() - a_0_10.begin()), 0);
+  EXPECT_EQ(a_0_10.bytes(), bytes_span.subspan(0, 10));
+  EXPECT_EQ(a_0_10.size(), 10);
 
-  EXPECT_DEATH({ DictEntry a_0_10({bytes, 129}); }, "");
+  // Lexicographic ordering handles empty, max-size, and trailing-zero prefixes.
+  const std::array<uint8_t, 3> prefix_with_zero = {0, 1, 0};
+  const std::array<uint8_t, 3> prefix_with_nonzero = {0, 1, 2};
+  DictEntry empty_entry(ByteSpan{});
+  DictEntry short_prefix(ByteSpan(prefix_with_zero).first(2));
+  DictEntry zero_extended(prefix_with_zero);
+  DictEntry nonzero_extended(prefix_with_nonzero);
+  DictEntry max_entry(bytes_span.first(DictEntry::kMaxEntrySize));
+  EXPECT_LT(empty_entry, short_prefix);
+  EXPECT_LT(short_prefix, zero_extended);
+  EXPECT_LT(zero_extended, nonzero_extended);
+  EXPECT_FALSE(short_prefix < short_prefix);
+  EXPECT_EQ(max_entry.bytes(), bytes_span.first(DictEntry::kMaxEntrySize));
+
+  EXPECT_DEATH({ DictEntry too_large(bytes_span.first(129)); }, "");
+  EXPECT_DEATH({ DictEntry uint8_wrap(bytes_span); }, "");
 }
 
 TEST(CmpDictionary, CmpDictionary) {
@@ -163,17 +181,20 @@ TEST(CmpDictionary, CmpDictionary) {
 TEST(CmpDictionary, CmpDictionaryIsCompatibleWithCmpTrace) {
   CmpTrace<0, 13> traceN = {};
   traceN.Clear();
-  constexpr uint8_t long_array[20] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,
-                                      10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
-  traceN.Capture(20, long_array, long_array);
+  constexpr std::array<uint8_t, 20> long_array = {
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19};
+  traceN.Capture(long_array.size(), long_array.data(), long_array.data());
 
   ExecutionMetadata metadata;
   bool append_failed = false;
   int count = 0;
   traceN.ForEachNonZero(
-      [&](uint8_t size, const uint8_t *v0, const uint8_t *v1) {
-        if (!metadata.AppendCmpEntry({v0, size}, {v1, size}))
-          append_failed = true;
+      [&](uint8_t size, const uint8_t* v0, const uint8_t* v1) {
+        ByteArray a(size);
+        ByteArray b(size);
+        std::copy_n(v0, size, a.begin());
+        std::copy_n(v1, size, b.begin());
+        if (!metadata.AppendCmpEntry(a, b)) append_failed = true;
         count++;
       });
   EXPECT_FALSE(append_failed);
@@ -188,9 +209,9 @@ TEST(CmpDictionary, CmpDictionaryIsCompatibleWithCmpTrace) {
 // results.
 TEST(ByteArrayMutator, Randomness) {
   Knobs knobs;
-  ByteArrayMutator mutator[2]{{knobs, 1}, {knobs, 2}};
+  std::array<ByteArrayMutator, 2> mutator{{{knobs, 1}, {knobs, 2}}};
 
-  std::vector<ByteArray> res[2];
+  std::array<std::vector<ByteArray>, 2> res;
   for (size_t i = 0; i < 2; i++) {
     ByteArray seed = {0};
     // Just run a few iterations.

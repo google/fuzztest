@@ -56,7 +56,8 @@ void CmpDictionary::SuggestReplacement(
   // This is not supper efficient.
   // We need to see the real usage before optimizing.
   // TODO(kcc): investigate using absl/container/btree_map.h instead.
-  DictEntry prefix({bytes.begin(), kMinEntrySize});
+  const ByteSpan prefix_bytes = bytes.first(kMinEntrySize);
+  DictEntry prefix(prefix_bytes);
   auto iter = std::lower_bound(
       dictionary_.begin(), dictionary_.end(), Pair{prefix, prefix},
       [](const Pair &a, const Pair &b) { return a.first < b.first; });
@@ -68,13 +69,12 @@ void CmpDictionary::SuggestReplacement(
     // Check if `suggestions` is out of capacity.
     if (suggestions.size() == suggestions.capacity()) break;
     // Check if the first kMinEntrySize bytes are still the same.
-    if (!std::equal(bytes.begin(), bytes.begin() + kMinEntrySize, a.begin()))
-      break;
+    if (!std::equal(prefix_bytes.begin(), prefix_bytes.end(), a.begin())) break;
     // Check if we have enough bytes to compare with `a`.
     if (bytes.size() < a.size()) continue;
     // If all bytes are the same as `a`, suggest `b`.
     if (std::equal(a.begin(), a.end(), bytes.begin()))
-      suggestions.emplace_back(b.begin(), b.size());
+      suggestions.push_back(b.bytes());
   }
 }
 
@@ -204,8 +204,8 @@ bool ByteArrayMutator::InsertBytes(ByteArray &data) {
   // Fixed array to avoid memory allocation.
   std::array<uint8_t, kMaxInsertSize> new_bytes;
   for (size_t i = 0; i < num_new_bytes; i++) new_bytes[i] = rng_();
-  data.insert(data.begin() + pos, new_bytes.begin(),
-              new_bytes.begin() + num_new_bytes);
+  const ByteSpan inserted = absl::MakeConstSpan(new_bytes).first(num_new_bytes);
+  data.insert(data.begin() + pos, inserted.begin(), inserted.end());
   return true;
 }
 
@@ -251,7 +251,7 @@ bool ByteArrayMutator::OverwriteFromCmpDictionary(ByteArray &data) {
   for (size_t i = 0; i < data.size(); i++) {
     size_t idx = (search_start_idx + i) % data.size();
     if (idx + CmpDictionary::kMinEntrySize >= data.size()) continue;
-    ByteSpan tail{&data[idx], data.size() - idx};
+    ByteSpan tail = ByteSpan(data).subspan(idx);
     cmp_dictionary_.SuggestReplacement(tail, suggestions);
     if (suggestions.empty()) continue;
     auto suggestion = suggestions[rng_() % suggestions.size()];
