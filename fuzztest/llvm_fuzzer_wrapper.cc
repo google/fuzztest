@@ -14,6 +14,9 @@
 #include "absl/flags/flag.h"
 #include "absl/random/bit_gen_ref.h"
 #include "absl/random/random.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_split.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "./common/logging.h"
 #include "./fuzztest/fuzztest_macros.h"
@@ -51,18 +54,17 @@ extern "C" [[maybe_unused]] void FuzzTestForceLinkLLVMFuzzerRegistration() {}
 std::vector<std::vector<uint8_t>> ReadByteArraysFromDirectory() {
   const std::string flag = absl::GetFlag(FLAGS_llvm_fuzzer_wrapper_corpus_dir);
   if (flag.empty()) return {};
-  std::vector<fuzztest::internal::FilePathAndData> files =
-      fuzztest::internal::ReadFileOrDirectory(flag);
-
+  const size_t max_input_size =
+      absl::GetFlag(FLAGS_llvm_fuzzer_wrapper_max_input_size);
   std::vector<std::vector<uint8_t>> out;
-  out.reserve(files.size());
-  for (const fuzztest::internal::FilePathAndData& file : files) {
-    out.push_back(
-        {file.data.begin(),
-         file.data.begin() +
-             std::min(
-                 file.data.size(),
-                 absl::GetFlag(FLAGS_llvm_fuzzer_wrapper_max_input_size))});
+  for (absl::string_view path : absl::StrSplit(flag, ',', absl::SkipEmpty())) {
+    std::vector<fuzztest::internal::FilePathAndData> files =
+        fuzztest::internal::ReadFileOrDirectory(path);
+    for (const fuzztest::internal::FilePathAndData& file : files) {
+      out.push_back(
+          {file.data.begin(),
+           file.data.begin() + std::min(file.data.size(), max_input_size)});
+    }
   }
   return out;
 }
@@ -70,21 +72,21 @@ std::vector<std::vector<uint8_t>> ReadByteArraysFromDirectory() {
 std::vector<std::vector<uint8_t>> ReadByteArrayDictionaryFromFile() {
   const std::string flag = absl::GetFlag(FLAGS_llvm_fuzzer_wrapper_dict_file);
   if (flag.empty()) return {};
-  std::vector<fuzztest::internal::FilePathAndData> files =
-      fuzztest::internal::ReadFileOrDirectory(flag);
-
   std::vector<std::vector<uint8_t>> out;
-  out.reserve(files.size());
   // Dictionary must be in the format specified at
   // https://llvm.org/docs/LibFuzzer.html#dictionaries
-  for (const fuzztest::internal::FilePathAndData& file : files) {
-    absl::StatusOr<std::vector<std::string>> parsed_entries =
-        fuzztest::ParseDictionary(file.data);
-    FUZZTEST_CHECK(parsed_entries.status().ok())
-        << "Could not parse dictionary file " << file.path << ": "
-        << parsed_entries.status();
-    for (const std::string& parsed_entry : *parsed_entries) {
-      out.emplace_back(parsed_entry.begin(), parsed_entry.end());
+  for (absl::string_view path : absl::StrSplit(flag, ',', absl::SkipEmpty())) {
+    std::vector<fuzztest::internal::FilePathAndData> files =
+        fuzztest::internal::ReadFileOrDirectory(path);
+    for (const fuzztest::internal::FilePathAndData& file : files) {
+      absl::StatusOr<std::vector<std::string>> parsed_entries =
+          fuzztest::ParseDictionary(file.data);
+      FUZZTEST_CHECK(parsed_entries.status().ok())
+          << "Could not parse dictionary file " << file.path << ": "
+          << parsed_entries.status();
+      for (const std::string& parsed_entry : *parsed_entries) {
+        out.emplace_back(parsed_entry.begin(), parsed_entry.end());
+      }
     }
   }
   return out;
