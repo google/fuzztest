@@ -1111,6 +1111,7 @@ extern "C" void CentipedeFinalizeProcessing() {
   if (fuzztest::internal::state->input_start_time.exchange(0) != 0) {
     SanCovRuntimePostProcessCoverage(/*reject_input=*/false);
   }
+  fuzztest::internal::WaitWatchdogThreadIdle();
 }
 
 extern "C" size_t CentipedeGetExecutionResult(uint8_t* data, size_t capacity) {

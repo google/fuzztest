@@ -1348,6 +1348,7 @@ cc_test(
         ":stop",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
         "@com_google_fuzztest//common:defs",
         "@com_google_fuzztest//framework_shared:sancov_runtime",
         "@com_google_fuzztest//framework_shared/internal:execution_metadata",

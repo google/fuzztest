@@ -17,7 +17,9 @@
 // This is separated from other engine tests because linking the runner brings
 // in its process-global state.
 
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -27,6 +29,8 @@
 #include "gtest/gtest.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "./centipede/engine_abi.h"
 #include "./centipede/environment.h"
 #include "./centipede/in_process_centipede_callbacks.h"
@@ -41,6 +45,9 @@
 namespace fuzztest::internal {
 namespace {
 
+using ::testing::AllOf;
+using ::testing::HasSubstr;
+using ::testing::Not;
 using ::testing::SizeIs;
 
 ByteArray ToByteArray(std::string_view sv) {
@@ -336,6 +343,68 @@ TEST(CreateFuzzTestAdapterManagerDeathTest,
   EXPECT_DEATH(callbacks.Mutate(mutation_inputs, /*num_mutants=*/1),
                "no custom mutator, and no outputs blobseq specified to notify "
                "the engine");
+}
+
+TEST(CreateFuzzTestAdapterManagerDeathTest,
+     CentipedeFinalizeProcessingWaitsForInFlightWatchdogFailure) {
+  const std::string previous_death_test_style =
+      GTEST_FLAG_GET(death_test_style);
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const absl::Cleanup restore_death_test_style = [&previous_death_test_style] {
+    GTEST_FLAG_SET(death_test_style, previous_death_test_style);
+  };
+
+  const auto test_body = [] {
+    struct WatchdogSync {
+      std::atomic<bool> in_emit_finding{false};
+      std::atomic<bool> finalize_entered{false};
+    } sync;
+
+    FuzzTestDiagnosticSink diagnostic_sink = {
+        /*ctx=*/reinterpret_cast<FuzzTestDiagnosticSinkCtx*>(&sync),
+        /*EmitError=*/
+        +[](FuzzTestDiagnosticSinkCtx*, const FuzzTestBytesView*) {},
+        /*EmitWarning=*/
+        +[](FuzzTestDiagnosticSinkCtx*, const FuzzTestBytesView*) {},
+        /*EmitFinding=*/
+        +[](FuzzTestDiagnosticSinkCtx* ctx, const FuzzTestBytesView*,
+            const FuzzTestBytesView*) {
+          auto* state = reinterpret_cast<WatchdogSync*>(ctx);
+          state->in_emit_finding.store(true, std::memory_order_release);
+          while (!state->finalize_entered.load(std::memory_order_acquire)) {
+            absl::SleepFor(absl::Milliseconds(1));
+          }
+          // Give an unblocked CentipedeFinalizeProcessing() ample time to
+          // erroneously return before the watchdog calls std::abort().
+          absl::SleepFor(absl::Milliseconds(200));
+        },
+    };
+
+    FakeRunnerCallbacks runner_callbacks;
+    const FuzzTestAdapterManager manager =
+        CreateFuzzTestAdapterManager(&runner_callbacks);
+    FuzzTestAdapter adapter = {};
+    manager.ConstructAdapter(manager.ctx, &diagnostic_sink, &adapter);
+
+    // Ensure peak RSS exceeds the 1 MB limit before arming the timer.
+    std::vector<uint8_t> allocation(4 << 20, 1);
+    volatile uint8_t sink = allocation[0];
+    (void)sink;
+
+    CentipedeSetRssLimit(1);
+    CentipedePrepareProcessing();
+    while (!sync.in_emit_finding.load(std::memory_order_acquire)) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    sync.finalize_entered.store(true, std::memory_order_release);
+    CentipedeFinalizeProcessing();
+    std::fprintf(stderr, "FINALIZE_RETURNED\n");
+    std::fflush(stderr);
+    adapter.FreeCtx(adapter.ctx);
+  };
+
+  EXPECT_DEATH(test_body(), AllOf(HasSubstr("RSS limit exceeded"),
+                                  Not(HasSubstr("FINALIZE_RETURNED"))));
 }
 
 }  // namespace
