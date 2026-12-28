@@ -812,7 +812,7 @@ class ProtobufDomainUntypedImpl
       uint64_t selected_field_index) {
     uint64_t field_counter = 0;
     if (GetFieldCount() == 0) return field_counter;
-    int64_t fields_count = CountNumberOfFields(val);
+    uint64_t fields_count = CountNumberOfFields(val);
     if (fields_count < selected_field_index) return fields_count;
     val.erase(kFieldCountIndex);  // Mutation invalidates the cache value.
 
@@ -1221,7 +1221,7 @@ class ProtobufDomainUntypedImpl
         // TODO(b/564069870): Replace with FUZZTEST_CHECK when possible.
         static_cast<void>(
             v->ParsePartialFromString(v->SerializePartialAsString()));
-        if (v->GetReflection()->FieldSize(*v, field) ==
+        if (static_cast<size_t>(v->GetReflection()->FieldSize(*v, field)) ==
             domain.GetValue(copy).size()) {
           // The number of entries is the same, so accept the change.
           it->second = std::move(copy);

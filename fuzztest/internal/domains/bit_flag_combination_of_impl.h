@@ -15,6 +15,7 @@
 #ifndef FUZZTEST_FUZZTEST_INTERNAL_DOMAINS_BIT_FLAG_COMBINATION_OF_IMPL_H_
 #define FUZZTEST_FUZZTEST_INTERNAL_DOMAINS_BIT_FLAG_COMBINATION_OF_IMPL_H_
 
+#include <cstddef>
 #include <type_traits>
 #include <vector>
 
@@ -40,11 +41,11 @@ class BitFlagCombinationOfImpl
         << "BitFlagCombinationOf requires a non empty list.";
     // Make sure they are mutually exclusive metadata, only_shrink and none are
     // empty.
-    for (int i = 0; i < flags.size(); ++i) {
+    for (size_t i = 0; i < flags.size(); ++i) {
       T v1 = flags[i];
       FUZZTEST_PRECONDITION(v1 != T{})
           << "BitFlagCombinationOf requires non zero flags.";
-      for (int j = i + 1; j < flags.size(); ++j) {
+      for (size_t j = i + 1; j < flags.size(); ++j) {
         T v2 = flags[j];
         FUZZTEST_PRECONDITION(BitAnd(v1, v2) == T{})
             << "BitFlagCombinationOf requires flags to be mutually exclusive.";
