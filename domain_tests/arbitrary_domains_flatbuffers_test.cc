@@ -145,7 +145,7 @@ const internal::DefaultTable* CreateDefaultTable(
 // TODO: b/430818627 - Remove and replace usages with GenerateNonUniqueValues.
 template <typename Domain>
 std::vector<typename Domain::corpus_type> GenerateNonUniqueCorpusValues(
-    Domain domain, int num_seeds = 10, int num_mutations = 100,
+    Domain domain, size_t num_seeds = 10, size_t num_mutations = 100,
     const domain_implementor::MutationMetadata& metadata = {},
     bool only_shrink = false) {
   using CorpusT = typename Domain::corpus_type;
@@ -259,8 +259,8 @@ TEST(FlatbuffersTableDomainImplTest, DefaultTableValueRoundTrip) {
   EXPECT_EQ(new_table->i64(), 4);
   EXPECT_EQ(new_table->u8(), 5);
   EXPECT_EQ(new_table->u16(), 6);
-  EXPECT_EQ(new_table->u32(), 7);
-  EXPECT_EQ(new_table->u64(), 8);
+  EXPECT_EQ(new_table->u32(), 7u);
+  EXPECT_EQ(new_table->u64(), 8u);
   EXPECT_EQ(new_table->f(), 9.0);
   EXPECT_EQ(new_table->d(), 10.0);
   EXPECT_EQ(new_table->str()->str(), "foo bar baz");
@@ -304,8 +304,8 @@ TEST(FlatbuffersTableDomainImplTest, CanMutateAnyTableField) {
   auto domain = Arbitrary<const DefaultTable*>();
 
   absl::BitGen bitgen;
-  for (size_t i = 0; i < IterationsToHitAll(mutated_fields.size(),
-                                            1.0 / mutated_fields.size());
+  for (int i = 0; i < IterationsToHitAll(mutated_fields.size(),
+                                         1.0 / mutated_fields.size());
        ++i) {
     Value initial_val(domain, bitgen);
     Value val(initial_val);
@@ -390,7 +390,7 @@ TEST(FlatbuffersTableDomainImplTest, OptionalTableEventuallyBecomeEmpty) {
   // Optional fields are mutated to null with probability 1/100.
   const int iterations =
       IterationsToHitAll(null_fields.size(), .01 / null_fields.size());
-  for (size_t i = 0; i < iterations; ++i) {
+  for (int i = 0; i < iterations; ++i) {
     val.Mutate(domain, bitgen, /*metadata=*/{}, /*only_shrink=*/true);
     const auto& v = val.user_value;
 
@@ -490,7 +490,7 @@ TEST(FlatbuffersTableDomainImplTest, UnsupportedTypesRemainNull) {
   auto domain = Arbitrary<const UnsupportedTypesTable*>();
 
   absl::BitGen bitgen;
-  for (size_t i = 0;
+  for (int i = 0;
        i < IterationsToHitAll(null_fields.size(), 1.0 / null_fields.size());
        ++i) {
     Value val(domain, bitgen);
@@ -554,7 +554,7 @@ TEST(FlatbuffersTableDomainImplTest, MutateAlwaysChangesValues) {
 TEST(FlatbuffersTableDomainImplTest, UnsupportedFieldsCountIsZero) {
   auto domain = Arbitrary<const UnsupportedTypesTable*>();
   auto corpus = domain.Init(absl::BitGen());
-  EXPECT_EQ(domain.CountNumberOfFields(corpus), 0);
+  EXPECT_EQ(domain.CountNumberOfFields(corpus), 0u);
 }
 
 TEST(FlatbuffersTableDomainImplTest, CountNumberOfFieldsWithNull) {
@@ -566,7 +566,7 @@ TEST(FlatbuffersTableDomainImplTest, CountNumberOfFieldsWithNull) {
   auto domain = Arbitrary<const OptionalTable*>();
   auto corpus = domain.FromValue(table);
   ASSERT_TRUE(corpus.has_value());
-  EXPECT_EQ(domain.CountNumberOfFields(corpus.value()), 21);
+  EXPECT_EQ(domain.CountNumberOfFields(corpus.value()), 21u);
 }
 
 TEST(FlatbuffersTableDomainImplTest, RecursiveTable) {

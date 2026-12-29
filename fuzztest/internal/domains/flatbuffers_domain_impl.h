@@ -252,8 +252,16 @@ class FlatbuffersEnumDomainImpl
     std::vector<value_type> values;
     values.reserve(enum_def->values()->size());
     for (const auto* value : *enum_def->values()) {
-      FUZZTEST_CHECK(value->value() >= std::numeric_limits<value_type>::min() &&
-                     value->value() <= std::numeric_limits<value_type>::max())
+      const int64_t raw_value = value->value();
+      bool in_range;
+      if constexpr (std::is_unsigned_v<value_type>) {
+        in_range = raw_value >= 0 && static_cast<uint64_t>(raw_value) <=
+                                         std::numeric_limits<value_type>::max();
+      } else {
+        in_range = raw_value >= std::numeric_limits<value_type>::min() &&
+                   raw_value <= std::numeric_limits<value_type>::max();
+      }
+      FUZZTEST_CHECK(in_range)
           << "Enum value from reflection is out of range for the target type.";
       if (std::find(excluded_values.begin(), excluded_values.end(),
                     value->value()) == excluded_values.end()) {

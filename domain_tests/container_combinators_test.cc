@@ -71,7 +71,7 @@ TEST(ContainerCombinatorTest, ValueTypeOfVectorContainerIsInferred) {
                           .WithMaxSize(5))) {
     static_assert(
         std::is_same_v<decltype(value.user_value), std::vector<float>>);
-    ASSERT_THAT(value.user_value, SizeIs(IsInClosedRange(2, 5)));
+    ASSERT_THAT(value.user_value, SizeIs(IsInClosedRange(2u, 5u)));
     ASSERT_THAT(value.user_value, Each(IsInClosedRange(-6.0, 6.0)));
   }
 }
@@ -188,7 +188,7 @@ TEST(ContainerCombinatorTest, UnorderedMapOf) {
                .WithMaxSize(50))) {
     static_assert(std::is_same_v<decltype(value.user_value),
                                  std::unordered_map<float, int>>);
-    ASSERT_THAT(value.user_value, SizeIs(IsInClosedRange(10, 50)));
+    ASSERT_THAT(value.user_value, SizeIs(IsInClosedRange(10u, 50u)));
     ASSERT_THAT(value.user_value, Each(Pair(IsInClosedRange(-500.0F, 0.0F),
                                             IsInClosedRange(1, 1000))));
   }
@@ -267,7 +267,7 @@ TEST(ContainerCombinatorTest, UniqueElementsVectorOfElementOf) {
                                               .WithMaxSize(2))) {
     static_assert(
         std::is_same_v<decltype(value.user_value), std::vector<std::string>>);
-    ASSERT_THAT(value.user_value, SizeIs(IsInClosedRange(1, 2)));
+    ASSERT_THAT(value.user_value, SizeIs(IsInClosedRange(1u, 2u)));
     ASSERT_THAT(value.user_value, ElementsAreUnique());
     for (const auto& elem : value.user_value) {
       ASSERT_THAT(candidates_set, Contains(elem));

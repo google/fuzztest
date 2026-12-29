@@ -15,6 +15,7 @@
 // Tests of Arbitrary<T> domains.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <optional>
@@ -161,7 +162,7 @@ TEST(ProtocolBuffer,
   // We verify that the object actually has things in it. This can technically
   // fail if the very last operation done above was to unset the very last set
   // field, but it is very unlikely.
-  ASSERT_NE(val.user_value.ByteSizeLong(), 0);
+  ASSERT_NE(val.user_value.ByteSizeLong(), 0u);
 
   // ByteSizeLong() == 0 is a simple way to determine that all fields are unset.
   for (int iteration = 0;
@@ -171,7 +172,7 @@ TEST(ProtocolBuffer,
     ASSERT_TRUE(TowardsZero(prev.user_value, val.user_value))
         << prev << " -vs- " << val;
   }
-  EXPECT_EQ(val.user_value.ByteSizeLong(), 0);
+  EXPECT_EQ(val.user_value.ByteSizeLong(), 0u);
 }
 
 TEST(ProtocolBufferWithRequiredFields, OptionalFieldIsEventuallySet) {
@@ -638,7 +639,9 @@ TEST(ProtocolBufferEnum, Arbitrary) {
   Value val(domain, bitgen);
 
   Set<TestProtobuf_Enum> s;
-  while (s.size() < internal::TestProtobuf_Enum_descriptor()->value_count()) {
+  while (s.size() <
+         static_cast<size_t>(
+             internal::TestProtobuf_Enum_descriptor()->value_count())) {
     s.insert(val.user_value);
     val.Mutate(domain, bitgen, {}, false);
   }
@@ -665,25 +668,25 @@ TEST(ProtocolBuffer, CountNumberOfFieldsCorrect) {
   T v;
   auto corpus_v_uninitialized = domain.FromValue(v);
   EXPECT_TRUE(corpus_v_uninitialized != std::nullopt);
-  EXPECT_EQ(domain.CountNumberOfFields(corpus_v_uninitialized.value()), 26);
+  EXPECT_EQ(domain.CountNumberOfFields(corpus_v_uninitialized.value()), 26u);
   v.set_allocated_subproto(new SubT());
   auto corpus_v_initizalize_one_optional_proto = domain.FromValue(v);
   EXPECT_TRUE(corpus_v_initizalize_one_optional_proto != std::nullopt);
   EXPECT_EQ(domain.CountNumberOfFields(
                 corpus_v_initizalize_one_optional_proto.value()),
-            28);
+            28u);
   v.add_rep_subproto();
   auto corpus_v_initizalize_one_repeated_proto_1 = domain.FromValue(v);
   EXPECT_TRUE(corpus_v_initizalize_one_repeated_proto_1 != std::nullopt);
   EXPECT_EQ(domain.CountNumberOfFields(
                 corpus_v_initizalize_one_repeated_proto_1.value()),
-            30);
+            30u);
   v.add_rep_subproto();
   auto corpus_v_initizalize_one_repeated_proto_2 = domain.FromValue(v);
   EXPECT_TRUE(corpus_v_initizalize_one_repeated_proto_2 != std::nullopt);
   EXPECT_EQ(domain.CountNumberOfFields(
                 corpus_v_initizalize_one_repeated_proto_2.value()),
-            32);
+            32u);
 }
 
 TEST(ProtocolBuffer, MutateSelectedFieldMutatesDirectDomain) {
@@ -694,7 +697,7 @@ TEST(ProtocolBuffer, MutateSelectedFieldMutatesDirectDomain) {
   ASSERT_TRUE(corpus.has_value());
 
   const uint64_t n_fields = domain.CountNumberOfFields(*corpus);
-  ASSERT_GT(n_fields, 0);
+  ASSERT_GT(n_fields, 0u);
   int mutated_fields = 0;
   for (uint64_t k = 1; k <= n_fields; ++k) {
     auto v = *corpus;
@@ -720,7 +723,7 @@ TEST(ProtocolBuffer, MutateSelectedFieldPropagatesOnlyShrink) {
   EXPECT_EQ(domain.MutateSelectedField(*nonzero_corpus, bitgen, {},
                                        /*only_shrink=*/true,
                                        /*selected_field_index=*/1),
-            1);
+            1u);
   const SingleInt32Field shrunk = domain.GetValue(*nonzero_corpus);
   EXPECT_TRUE(shrunk.has_i32());
   EXPECT_THAT(shrunk.i32(), IsInClosedRange(0, 41));
@@ -732,7 +735,7 @@ TEST(ProtocolBuffer, MutateSelectedFieldPropagatesOnlyShrink) {
   EXPECT_EQ(domain.MutateSelectedField(*zero_corpus, bitgen, {},
                                        /*only_shrink=*/true,
                                        /*selected_field_index=*/1),
-            1);
+            1u);
   const SingleInt32Field after_shrink = domain.GetValue(*zero_corpus);
   EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(after_shrink, zero))
       << after_shrink.DebugString();
@@ -740,7 +743,7 @@ TEST(ProtocolBuffer, MutateSelectedFieldPropagatesOnlyShrink) {
   EXPECT_EQ(domain.MutateSelectedField(*zero_corpus, bitgen, {},
                                        /*only_shrink=*/false,
                                        /*selected_field_index=*/1),
-            1);
+            1u);
   const SingleInt32Field mutated = domain.GetValue(*zero_corpus);
   EXPECT_FALSE(google::protobuf::util::MessageDifferencer::Equals(mutated, zero))
       << mutated.DebugString();
@@ -757,7 +760,7 @@ TEST(ProtocolBuffer, MutateSelectedFieldWorksThroughOptionalOf) {
   EXPECT_EQ(domain.MutateSelectedField(*corpus, bitgen, {},
                                        /*only_shrink=*/false,
                                        /*selected_field_index=*/1),
-            1);
+            1u);
 
   const std::optional<SingleInt32Field> mutated = domain.GetValue(*corpus);
   ASSERT_TRUE(mutated.has_value());
@@ -776,7 +779,7 @@ TEST(ProtocolBuffer, MutateSelectedFieldWorksThroughVectorOf) {
   EXPECT_EQ(domain.MutateSelectedField(*corpus, bitgen, {},
                                        /*only_shrink=*/false,
                                        /*selected_field_index=*/2),
-            2);
+            2u);
 
   const std::vector<SingleInt32Field> mutated = domain.GetValue(*corpus);
   ASSERT_THAT(mutated, SizeIs(2));
@@ -873,7 +876,7 @@ TEST(ProtocolBuffer, MutationInParallelIsEfficient) {
   std::vector<std::thread> workers;
   std::vector<absl::Duration> durations(num_threads);
   workers.reserve(num_threads);
-  for (int i = 0; i < num_threads; ++i) {
+  for (unsigned int i = 0; i < num_threads; ++i) {
     workers.emplace_back(
         [&durations, &seed_seq, i] { durations[i] = DoMutations(seed_seq); });
   }

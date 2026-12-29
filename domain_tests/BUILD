@@ -21,9 +21,17 @@ package(default_visibility = ["//visibility:private"])
 
 licenses(["notice"])
 
+# Catch -Wsign-compare regressions in public domain headers for downstream
+# builds with the warning enabled (e.g. Chromium, https://crbug.com/527094632).
+SIGN_COMPARE_COPTS = [
+    "-Wsign-compare",
+    "-Werror=sign-compare",
+]
+
 cc_test(
     name = "aggregate_combinators_test",
     srcs = ["aggregate_combinators_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_set",
@@ -41,6 +49,7 @@ cc_test(
 cc_test(
     name = "arbitrary_domains_flatbuffers_test",
     srcs = ["arbitrary_domains_flatbuffers_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_map",
@@ -58,6 +67,7 @@ cc_test(
 cc_test(
     name = "arbitrary_domains_protobuf_test",
     srcs = ["arbitrary_domains_protobuf_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     tags = ["cpu:4"],
     deps = [
         ":domain_testing",
@@ -79,6 +89,7 @@ cc_test(
 cc_test(
     name = "arbitrary_domains_test",
     srcs = ["arbitrary_domains_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_set",
@@ -99,6 +110,7 @@ cc_test(
 cc_test(
     name = "bitgen_ref_domain_test",
     srcs = ["bitgen_ref_domain_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_set",
@@ -113,6 +125,7 @@ cc_test(
 cc_test(
     name = "container_combinators_test",
     srcs = ["container_combinators_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_map",
@@ -128,6 +141,7 @@ cc_test(
 cc_test(
     name = "container_test",
     srcs = ["container_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_map",
@@ -168,6 +182,7 @@ cc_library(
 cc_test(
     name = "in_grammar_domain_test",
     srcs = ["in_grammar_domain_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_set",
@@ -183,6 +198,7 @@ cc_test(
 cc_test(
     name = "in_regexp_domain_test",
     srcs = ["in_regexp_domain_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_set",
@@ -196,6 +212,7 @@ cc_test(
 cc_test(
     name = "map_filter_combinator_test",
     srcs = ["map_filter_combinator_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/algorithm:container",
@@ -210,6 +227,7 @@ cc_test(
 cc_test(
     name = "misc_domains_test",
     srcs = ["misc_domains_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_set",
@@ -228,6 +246,7 @@ cc_test(
 cc_test(
     name = "numeric_domains_test",
     srcs = ["numeric_domains_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_set",
@@ -244,6 +263,7 @@ cc_test(
 cc_test(
     name = "pointer_domains_test",
     srcs = ["pointer_domains_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/random",
@@ -255,6 +275,7 @@ cc_test(
 cc_test(
     name = "recursive_domains_test",
     srcs = ["recursive_domains_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/random",
@@ -267,6 +288,7 @@ cc_test(
 cc_test(
     name = "specific_value_domains_test",
     srcs = ["specific_value_domains_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_set",
@@ -281,6 +303,7 @@ cc_test(
 cc_test(
     name = "string_domains_test",
     srcs = ["string_domains_test.cc"],
+    copts = SIGN_COMPARE_COPTS,
     deps = [
         ":domain_testing",
         "@abseil-cpp//absl/container:flat_hash_set",

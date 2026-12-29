@@ -3,6 +3,9 @@ fuzztest_cc_test(
     aggregate_combinators_test
   SRCS
     "aggregate_combinators_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_set
@@ -22,6 +25,9 @@ if (FUZZTEST_BUILD_FLATBUFFERS)
       arbitrary_domains_flatbuffers_test
     SRCS
       "arbitrary_domains_flatbuffers_test.cc"
+    COPTS
+      "-Wsign-compare"
+      "-Werror=sign-compare"
     DEPS
       absl::flat_hash_set
       absl::random_bit_gen_ref
@@ -44,6 +50,9 @@ fuzztest_cc_test(
     arbitrary_domains_protobuf_test
   SRCS
     "arbitrary_domains_protobuf_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_set
@@ -63,6 +72,9 @@ fuzztest_cc_test(
     arbitrary_domains_test
   SRCS
     "arbitrary_domains_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::cord
@@ -83,6 +95,9 @@ fuzztest_cc_test(
     bitgen_ref_domain_test
   SRCS
     "bitgen_ref_domain_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_set
@@ -99,6 +114,9 @@ fuzztest_cc_test(
     container_combinators_test
   SRCS
     "container_combinators_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_map
@@ -115,6 +133,9 @@ fuzztest_cc_test(
     container_test
   SRCS
     "container_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_map
@@ -156,6 +177,9 @@ fuzztest_cc_test(
     in_grammar_domain_test
   SRCS
     "in_grammar_domain_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_set
@@ -172,6 +196,9 @@ fuzztest_cc_test(
     in_regexp_domain_test
   SRCS
     "in_regexp_domain_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_set
@@ -186,6 +213,9 @@ fuzztest_cc_test(
     map_filter_combinator_test
   SRCS
     "map_filter_combinator_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::algorithm_container
@@ -200,6 +230,9 @@ fuzztest_cc_test(
     misc_domains_test
   SRCS
     "misc_domains_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_set
@@ -218,6 +251,9 @@ fuzztest_cc_test(
     numeric_domains_test
   SRCS
     "numeric_domains_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_set
@@ -235,6 +271,9 @@ fuzztest_cc_test(
     pointer_domains_test
   SRCS
     "pointer_domains_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::random_random
@@ -247,6 +286,9 @@ fuzztest_cc_test(
     recursive_domains_test
   SRCS
     "recursive_domains_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::random_random
@@ -260,6 +302,9 @@ fuzztest_cc_test(
     specific_value_domains_test
   SRCS
     "specific_value_domains_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_set
@@ -275,6 +320,9 @@ fuzztest_cc_test(
     string_domains_test
   SRCS
     "string_domains_test.cc"
+  COPTS
+    "-Wsign-compare"
+    "-Werror=sign-compare"
   DEPS
     fuzztest::domain_testing
     absl::flat_hash_set

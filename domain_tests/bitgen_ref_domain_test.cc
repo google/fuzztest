@@ -45,7 +45,7 @@ TEST(BitGenRefDomainTest, DistinctVariatesGeneratedByCallOperator) {
     for (auto& v : values) {
       s.insert(v.user_value());
     }
-    EXPECT_NE(s.size(), 1) << *s.begin();
+    EXPECT_NE(s.size(), 1u) << *s.begin();
   }
 }
 
