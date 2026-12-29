@@ -1062,5 +1062,48 @@ TEST(InProcessCentipedeCallbacksTest,
   EXPECT_EQ(desc_content, "some_failure_description");
 }
 
+TEST(InProcessCentipedeCallbacksFactoryDeathTest, FailsWhenNumThreadsIsNotOne) {
+  EXPECT_DEATH(
+      {
+        FakeAdapterState state;
+        const FuzzTestAdapterManager manager = MakeFakeAdapterManager(&state);
+        InProcessCentipedeCallbacksFactory factory(&manager);
+        Environment env;
+        env.num_threads = 2;
+        StopCondition stop_condition;
+        (void)factory.create(env, stop_condition);
+      },
+      "requires num_threads == 1");
+}
+
+TEST(InProcessCentipedeCallbacksFactoryDeathTest,
+     FailsWhenCreatedOffOwnerThread) {
+  EXPECT_DEATH(
+      {
+        FakeAdapterState state;
+        const FuzzTestAdapterManager manager = MakeFakeAdapterManager(&state);
+        InProcessCentipedeCallbacksFactory factory(&manager);
+        Environment env;
+        StopCondition stop_condition;
+        std::thread([&] { (void)factory.create(env, stop_condition); }).join();
+      },
+      "must be created on the owning thread");
+}
+
+TEST(InProcessCentipedeCallbacksFactoryDeathTest,
+     FailsWhenDestroyedOffOwnerThread) {
+  EXPECT_DEATH(
+      {
+        FakeAdapterState state;
+        const FuzzTestAdapterManager manager = MakeFakeAdapterManager(&state);
+        InProcessCentipedeCallbacksFactory factory(&manager);
+        Environment env;
+        StopCondition stop_condition;
+        auto* callbacks = factory.create(env, stop_condition);
+        std::thread([&] { factory.destroy(callbacks); }).join();
+      },
+      "must be destroyed on the owning thread");
+}
+
 }  // namespace
 }  // namespace fuzztest::internal

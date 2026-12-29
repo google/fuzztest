@@ -20,21 +20,29 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>  // NOLINT
 #include <string>
 #include <system_error>  // NOLINT
+#include <utility>
 #include <vector>
 
 #include "absl/base/no_destructor.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/flags/marshalling.h"
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "./centipede/feature.h"
 #include "./centipede/knobs.h"
-#include "./centipede/util.h"
 #include "./common/defs.h"
+#include "./common/hash.h"
 #include "./common/logging.h"
 #include "./common/remote_file.h"
 #include "./common/status_macros.h"
@@ -60,6 +68,32 @@ size_t ComputeTimeoutPerBatch(size_t timeout_per_input, size_t batch_size) {
   const double estimated_mean_time_per_input =
       std::max(timeout_per_input / kScale, 1.0);
   return std::ceil(std::log(estimated_mean_time_per_input + 1.0) * batch_size);
+}
+
+absl::Status ReadBinaryHash(absl::string_view coverage_binary,
+                            absl::string_view flag_name,
+                            std::string& binary_hash) {
+  std::string file_contents;
+  if (absl::Status status =
+          RemoteFileGetContents(coverage_binary, file_contents);
+      !status.ok()) {
+    return absl::Status(status.code(),
+                        absl::StrCat("Failed to read ", flag_name, " '",
+                                     coverage_binary, "': ", status.message()));
+  }
+  binary_hash = Hash(file_contents);
+  return absl::OkStatus();
+}
+
+absl::Status ReadKnobsFile(absl::string_view knobs_file_path,
+                           ByteArray& knob_bytes) {
+  if (absl::Status status = RemoteFileGetContents(knobs_file_path, knob_bytes);
+      !status.ok()) {
+    return absl::Status(status.code(),
+                        absl::StrCat("Failed to read --knobs_file '",
+                                     knobs_file_path, "': ", status.message()));
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace
@@ -223,20 +257,88 @@ void Environment::UpdateForExperiment() {
   load_other_shard_frequency = 0;  // The experiments should be independent.
 }
 
-void Environment::ReadKnobsFileIfSpecified() {
-  const std::string_view knobs_file_path = knobs_file;
-  if (knobs_file_path.empty()) return;
+absl::Status Environment::PostProcessFromFlags() {
+  size_t resolved_total_shards = total_shards;
+  size_t resolved_num_threads = num_threads;
+  size_t resolved_my_shard_index = my_shard_index;
+  if (j != 0) {
+    resolved_total_shards = j;
+    resolved_num_threads = j;
+    resolved_my_shard_index = 0;
+  }
+  if (resolved_total_shards < 1) {
+    return absl::InvalidArgumentError("total_shards must be at least 1");
+  }
+  if (batch_size < 1) {
+    return absl::InvalidArgumentError("batch_size must be at least 1");
+  }
+  if (resolved_num_threads < 1) {
+    return absl::InvalidArgumentError("num_threads must be at least 1");
+  }
+  if (resolved_num_threads > resolved_total_shards) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "num_threads (", resolved_num_threads,
+        ") must not exceed total_shards (", resolved_total_shards, ")"));
+  }
+  if (resolved_my_shard_index > resolved_total_shards - resolved_num_threads) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "my_shard_index (", resolved_my_shard_index, ") + num_threads (",
+        resolved_num_threads, ") must not exceed total_shards (",
+        resolved_total_shards, ")"));
+  }
+
+  const bool derived_coverage_binary = coverage_binary.empty();
+  std::string resolved_coverage_binary =
+      derived_coverage_binary
+          ? std::string(*absl::StrSplit(binary, ' ').begin())
+          : coverage_binary;
+  std::string resolved_binary_hash = binary_hash;
+  if (resolved_binary_hash.empty() && !resolved_coverage_binary.empty()) {
+    RETURN_IF_NOT_OK(ReadBinaryHash(
+        resolved_coverage_binary,
+        derived_coverage_binary ? "--binary" : "--coverage_binary",
+        resolved_binary_hash));
+  }
+
   ByteArray knob_bytes;
-  auto *f = ValueOrDie(RemoteFileOpen(knobs_file, "r"));
-  FUZZTEST_CHECK(f) << "Failed to open remote file " << knobs_file;
-  FUZZTEST_CHECK_OK(RemoteFileRead(f, knob_bytes));
-  FUZZTEST_CHECK_OK(RemoteFileClose(f));
-  FUZZTEST_VLOG(1) << "Knobs: " << knob_bytes.size() << " knobs read from "
-                   << knobs_file;
-  knobs.Set(knob_bytes);
-  knobs.ForEachKnob([](std::string_view name, Knobs::value_type value) {
-    FUZZTEST_VLOG(1) << "knob " << name << ": " << static_cast<uint32_t>(value);
-  });
+  if (!knobs_file.empty()) {
+    RETURN_IF_NOT_OK(ReadKnobsFile(knobs_file, knob_bytes));
+  }
+
+  // All fallible checks and file reads have succeeded; commit updates.
+  total_shards = resolved_total_shards;
+  num_threads = resolved_num_threads;
+  my_shard_index = resolved_my_shard_index;
+  coverage_binary = std::move(resolved_coverage_binary);
+  binary_name = std::filesystem::path(coverage_binary).filename().string();
+  binary_hash = std::move(resolved_binary_hash);
+  if (!knobs_file.empty()) {
+    FUZZTEST_VLOG(1) << "Knobs: " << knob_bytes.size() << " knobs read from "
+                     << knobs_file;
+    knobs.Set(knob_bytes);
+    knobs.ForEachKnob([](absl::string_view name, Knobs::value_type value) {
+      FUZZTEST_VLOG(1) << "knob " << name << ": "
+                       << static_cast<uint32_t>(value);
+    });
+  }
+
+  UpdateTimeoutPerBatchIfEqualTo(Default().timeout_per_batch);
+
+  if (!clang_coverage_binary.empty() &&
+      std::find(extra_binaries.begin(), extra_binaries.end(),
+                clang_coverage_binary) == extra_binaries.end()) {
+    extra_binaries.push_back(clang_coverage_binary);
+  }
+
+  if (absl::StrContains(binary, "@@")) {
+    FUZZTEST_LOG(INFO)
+        << "@@ detected; running in standalone mode with batch_size=1";
+    has_input_wildcards = true;
+    batch_size = 1;
+    // TODO(kcc): do we need to check if extra_binaries have @@?
+  }
+
+  return absl::OkStatus();
 }
 
 void Environment::UpdateWithTargetConfig(
@@ -340,12 +442,6 @@ void Environment::UpdateTimeoutPerBatchIfEqualTo(size_t val) {
                    << " sec (see --help for details)";
 }
 
-void Environment::UpdateBinaryHashIfEmpty() {
-  if (binary_hash.empty()) {
-    binary_hash = HashOfFileContents(coverage_binary);
-  }
-}
-
 std::vector<std::string> Environment::CreateFlags() const {
   std::vector<std::string> flags;
 #define CENTIPEDE_FLAG(_TYPE, NAME, _DEFAULT, _DESC)                        \
@@ -355,6 +451,64 @@ std::vector<std::string> Environment::CreateFlags() const {
 #include "./centipede/centipede_flags.inc"
 #undef CENTIPEDE_FLAG
   return flags;
+}
+
+absl::StatusOr<Environment> Environment::CreateFromFlags(
+    absl::Span<const absl::string_view> flags) {
+  using FlagParser = absl::Status (*)(absl::string_view, Environment&);
+  static const absl::NoDestructor<
+      absl::flat_hash_map<absl::string_view, FlagParser>>
+      kParsers({
+#define CENTIPEDE_FLAG(_TYPE, NAME, _DEFAULT, _DESC)                       \
+  {#NAME, +[](absl::string_view value, Environment& env) -> absl::Status { \
+     std::string error;                                                    \
+     if (!absl::ParseFlag(value, &env.NAME, &error)) {                     \
+       return absl::InvalidArgumentError(absl::StrCat(                     \
+           "Failed to parse value '", value, "' for flag --" #NAME,        \
+           error.empty() ? "" : absl::StrCat(": ", error)));               \
+     }                                                                     \
+     return absl::OkStatus();                                              \
+   }},
+#include "./centipede/centipede_flags.inc"
+#undef CENTIPEDE_FLAG
+      });
+
+  Environment env;
+  absl::flat_hash_map<absl::string_view, absl::string_view> unknown_flags;
+  for (const absl::string_view arg : flags) {
+    absl::string_view stripped = arg;
+    if (!absl::ConsumePrefix(&stripped, "--")) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected flag in --flag=value format, got: ", arg));
+    }
+    const size_t eq_pos = stripped.find('=');
+    if (eq_pos == absl::string_view::npos || eq_pos == 0) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Expected flag in --flag=value format, got: ", arg));
+    }
+    const absl::string_view name = stripped.substr(0, eq_pos);
+    const absl::string_view value = stripped.substr(eq_pos + 1);
+    const auto it = kParsers->find(name);
+    if (it == kParsers->end()) {
+      unknown_flags[name] = value;
+      continue;
+    }
+    RETURN_IF_NOT_OK(it->second(value, env));
+  }
+
+  if (!unknown_flags.empty()) {
+    std::vector<std::string> unknown;
+    unknown.reserve(unknown_flags.size());
+    for (const auto& [flag_name, value_str] : unknown_flags) {
+      unknown.push_back(absl::StrCat("--", flag_name, "=", value_str));
+    }
+    std::sort(unknown.begin(), unknown.end());
+    return absl::InvalidArgumentError(
+        absl::StrCat("Unknown Centipede flag: ", absl::StrJoin(unknown, ", ")));
+  }
+
+  RETURN_IF_NOT_OK(env.PostProcessFromFlags());
+  return env;
 }
 
 }  // namespace fuzztest::internal
