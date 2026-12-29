@@ -24,6 +24,7 @@
 #include <string_view>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/time/time.h"
 #include "./centipede/feature.h"
 #include "./centipede/knobs.h"
@@ -54,7 +55,7 @@ struct Environment {
 
   // Other ---------------------------------------------------------------------
 
-  Knobs knobs;  // Read from a file by `ReadKnobsFileIfSpecified`, see knobs.h.
+  Knobs knobs;  // Read from a file by `PostProcessFromFlags`, see knobs.h.
 
   // Defines internal logging level. Set to zero to reduce logging in tests.
   // TODO(ussuri): Retire in favor of FUZZTEST_VLOGs?
@@ -120,8 +121,15 @@ struct Environment {
 
   // Other ---------------------------------------------------------------------
 
-  // Reads `knobs` from `knobs_file`. Does nothing if the `knobs_file` is empty.
-  void ReadKnobsFileIfSpecified();
+  // Validates and updates fields from `centipede_flags.inc`, reads
+  // `coverage_binary` and `knobs_file` if needed, and populates derived fields.
+  //
+  // Call this after setting the flag fields externally. If a call returns an
+  // error, no fields are modified, so callers may fix fields and retry.
+  // Calling this again on an already-processed `Environment` re-validates all
+  // fields and avoids appending duplicate `clang_coverage_binary` entries to
+  // `extra_binaries`.
+  absl::Status PostProcessFromFlags();
   // Updates `this` with `config` obtained from the target binary.
   // FUZZTEST_CHECK-fails if the fields are non-default and inconsistent with
   // the corresponding values in `config`.
@@ -130,8 +138,6 @@ struct Environment {
   // `timeout_per_input` and `batch_size` and updates it. Otherwise, leaves it
   // unchanged.
   void UpdateTimeoutPerBatchIfEqualTo(size_t val);
-  // If `binary_hash` is empty, updates it using the file in `coverage_binary`.
-  void UpdateBinaryHashIfEmpty();
 
   std::vector<std::string> CreateFlags() const;
 };
