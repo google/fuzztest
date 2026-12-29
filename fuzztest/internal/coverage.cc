@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// TODO(b/376038338): Remove this file once legacy coverage is retired.
+
 #include "./fuzztest/internal/coverage.h"
 
 #include <algorithm>
@@ -466,28 +468,39 @@ void __sanitizer_cov_trace_cmp8(uint64_t Arg1, uint64_t Arg2) {
   TraceCmp<8>(Arg1, Arg2, sizeof(Arg1) * 8);
 }
 
+// `Val` is the switch operand.
+// `Cases[0]` is the number of case constants.
+// `Cases[1]` is the size of `Val` in bits.
+// `Cases[2:]` are the case constants.
+// Source: https://clang.llvm.org/docs/SanitizerCoverage.html
 FUZZTEST_INTERNAL_NOSANITIZE
 void __sanitizer_cov_trace_switch(uint64_t Val, uint64_t *Cases) {
+  if (fuzztest::internal::execution_coverage_instance == nullptr ||
+      !fuzztest::internal::execution_coverage_instance->IsTracing()) {
+    return;
+  }
   uintptr_t PC = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
-  switch (Cases[0]) {
+  const uint64_t num_cases = Cases[0];
+  const uint64_t bit_width = Cases[1];
+  switch (bit_width) {
     case 8:
-      for (uint64_t i = 0; i < Cases[0]; i++) {
-        TraceCmp<1>(Val, Cases[2 + i], Cases[1], PC + i);
+      for (uint64_t i = 0; i < num_cases; i++) {
+        TraceCmp<1>(Val, Cases[2 + i], 8, PC + i);
       }
       break;
     case 16:
-      for (uint64_t i = 0; i < Cases[0]; i++) {
-        TraceCmp<2>(Val, Cases[2 + i], Cases[1], PC + i);
+      for (uint64_t i = 0; i < num_cases; i++) {
+        TraceCmp<2>(Val, Cases[2 + i], 16, PC + i);
       }
       break;
     case 32:
-      for (uint64_t i = 0; i < Cases[0]; i++) {
-        TraceCmp<4>(Val, Cases[2 + i], Cases[1], PC + i);
+      for (uint64_t i = 0; i < num_cases; i++) {
+        TraceCmp<4>(Val, Cases[2 + i], 32, PC + i);
       }
       break;
     case 64:
-      for (uint64_t i = 0; i < Cases[0]; i++) {
-        TraceCmp<8>(Val, Cases[2 + i], Cases[1], PC + i);
+      for (uint64_t i = 0; i < num_cases; i++) {
+        TraceCmp<8>(Val, Cases[2 + i], 64, PC + i);
       }
       break;
     default:
