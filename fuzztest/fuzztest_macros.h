@@ -53,7 +53,8 @@ namespace fuzztest {
 // `CallingMyApiNeverCrashes` is the name of the test and also the name of the
 // "property function". The property function can have any number of parameters.
 // The input domain of each parameter can be assigned using `.WithDomains()`,
-// and the initial seed values can be provided using `.WithSeeds()`.
+// and initial seed values can be provided using `.WithSeeds()` or
+// `.WithSeedCorpus()`.
 //
 // When each parameter's input domain is `Arbitrary<T>()`, which allows any
 // value of a given type T, i.e.:

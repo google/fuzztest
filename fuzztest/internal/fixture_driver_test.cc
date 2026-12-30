@@ -14,6 +14,11 @@
 
 #include "./fuzztest/internal/fixture_driver.h"
 
+#include <cstdint>
+#include <filesystem>  // NOLINT
+#include <memory>
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -21,12 +26,16 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "./common/logging.h"
+#include "./common/temp_dir.h"
 #include "./fuzztest/domain_core.h"
 #include "./fuzztest/internal/any.h"
+#include "./fuzztest/internal/io.h"
 #include "./fuzztest/internal/logging.h"
 #include "./fuzztest/internal/registration.h"
+#include "./fuzztest/internal/serialization.h"
 
 namespace fuzztest::internal {
 namespace {
@@ -340,6 +349,93 @@ TEST(FixtureDriverTest, InvalidSeedsFromSeedProviderAreSkipped) {
             UnpackGenericValues<CopyableAny>(fixture_driver.GetSeeds())),
         UnorderedElementsAre(std::tuple{42}));
   });
+}
+
+void TakesString(std::string) {}
+void TakesStringView(std::string_view) {}
+void TakesByteVector(std::vector<uint8_t>) {}
+void TakesIntAndString(int, std::string) {}
+
+TEST(FixtureDriverTest, RawCorpusFormatSupportMatchesParameterTypes) {
+  auto expect_round_trip = [](const auto& driver, std::string_view input) {
+    EXPECT_TRUE(driver.SupportsRawCorpusFormat());
+    absl::StatusOr<GenericDomainCorpusType> parsed =
+        driver.ParseRawBytes(input);
+    ASSERT_TRUE(parsed.ok()) << parsed.status();
+    absl::StatusOr<std::string> raw = driver.ToRawBytes(*parsed);
+    ASSERT_TRUE(raw.ok()) << raw.status();
+    EXPECT_EQ(*raw, input);
+  };
+
+  expect_round_trip(
+      FixtureDriverImpl<Domain<std::tuple<std::string>>, NoFixture,
+                        decltype(&TakesString), void*>(
+          &TakesString, Arbitrary<std::tuple<std::string>>(), {}, nullptr),
+      std::string_view("hello\0world", 11));
+  expect_round_trip(
+      FixtureDriverImpl<Domain<std::tuple<std::string_view>>, NoFixture,
+                        decltype(&TakesStringView), void*>(
+          &TakesStringView, Arbitrary<std::tuple<std::string_view>>(), {},
+          nullptr),
+      "carbon");
+  FixtureDriverImpl<Domain<std::tuple<std::vector<uint8_t>>>, NoFixture,
+                    decltype(&TakesByteVector), void*>
+      bytes_driver(&TakesByteVector,
+                   Arbitrary<std::tuple<std::vector<uint8_t>>>(), {}, nullptr);
+  expect_round_trip(bytes_driver, "\x01\x02\xff");
+  expect_round_trip(bytes_driver, "");
+
+  FixtureDriverImpl<Domain<std::tuple<int>>, NoFixture, decltype(&TakesInt),
+                    void*>
+      int_driver(&TakesInt, Arbitrary<std::tuple<int>>(), {}, nullptr);
+  EXPECT_FALSE(int_driver.SupportsRawCorpusFormat());
+  EXPECT_FALSE(int_driver.ParseRawBytes("abc").ok());
+
+  FixtureDriverImpl<Domain<std::tuple<int, std::string>>, NoFixture,
+                    decltype(&TakesIntAndString), void*>
+      multi_driver(&TakesIntAndString,
+                   Arbitrary<std::tuple<int, std::string>>(), {}, nullptr);
+  EXPECT_FALSE(multi_driver.SupportsRawCorpusFormat());
+  EXPECT_FALSE(multi_driver.ParseRawBytes("abc").ok());
+}
+
+TEST(FixtureDriverTest, LoadsSeedsFromSeedCorpusDirProviders) {
+  TempDir temp_dir;
+  Domain<std::tuple<int, std::string>> domain =
+      TupleOf(InRange(0, 100), Arbitrary<std::string>());
+  auto valid_text_corpus = domain.FromValue(std::tuple{7, std::string("foo")});
+  ASSERT_TRUE(valid_text_corpus.has_value());
+  ASSERT_TRUE(WriteFile(
+      (temp_dir.path() / "valid_text").string(),
+      SerializeIRObject(domain.SerializeCorpus(*valid_text_corpus), false)));
+
+  auto valid_bin_corpus = domain.FromValue(std::tuple{42, std::string("bar")});
+  ASSERT_TRUE(valid_bin_corpus.has_value());
+  ASSERT_TRUE(WriteFile(
+      (temp_dir.path() / "valid_bin").string(),
+      SerializeIRObject(domain.SerializeCorpus(*valid_bin_corpus), true)));
+
+  // Out-of-range value and corrupt file should be skipped without failing.
+  ASSERT_TRUE(WriteFile(
+      (temp_dir.path() / "out_of_range").string(),
+      SerializeIRObject(IRObject::FromCorpus(std::tuple{999, std::string("x")}),
+                        false)));
+  ASSERT_TRUE(WriteFile((temp_dir.path() / "corrupt").string(), "not valid"));
+
+  auto providers = std::make_shared<std::vector<SeedCorpusDirProvider>>();
+  providers->push_back([path = temp_dir.path().string()]() { return path; });
+
+  FixtureDriverImpl<decltype(domain), NoFixture, decltype(&TakesIntAndString),
+                    void*>
+      fixture_driver(&TakesIntAndString, domain, {}, nullptr, providers);
+
+  std::vector<std::tuple<int, std::string>> loaded_values;
+  for (const auto& seed : fixture_driver.GetSeeds()) {
+    loaded_values.push_back(domain.GetValue(seed));
+  }
+  EXPECT_THAT(loaded_values,
+              UnorderedElementsAre(std::tuple{7, std::string("foo")},
+                                   std::tuple{42, std::string("bar")}));
 }
 
 }  // namespace

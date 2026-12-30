@@ -41,6 +41,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <system_error>  // NOLINT
 #include <thread>        // NOLINT: For thread::get_id() only.
@@ -53,6 +54,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/memory/memory.h"
 #include "absl/random/distributions.h"
 #include "absl/random/random.h"
@@ -71,8 +73,11 @@
 #include "./centipede/centipede_callbacks.h"
 #include "./centipede/centipede_default_callbacks.h"
 #include "./centipede/centipede_interface.h"
+#include "./centipede/corpus_io.h"
 #include "./centipede/engine_abi.h"
 #include "./centipede/environment.h"
+#include "./centipede/feature.h"
+#include "./centipede/feature_set.h"
 #include "./centipede/fuzztest_mutator.h"
 #include "./centipede/in_process_centipede_callbacks.h"
 #include "./centipede/mutation_data.h"
@@ -80,8 +85,10 @@
 #include "./centipede/runner_result.h"
 #include "./centipede/stop.h"
 #include "./centipede/workdir.h"
+#include "./common/blob_file.h"
 #include "./common/defs.h"
 #include "./common/escaping.h"
+#include "./common/hash.h"
 #include "./common/logging.h"
 #include "./common/remote_file.h"
 #include "./common/temp_dir.h"
@@ -316,22 +323,36 @@ fuzztest::internal::Environment CreateCentipedeEnvironmentFromConfiguration(
   env.print_runner_log = configuration.print_subprocess_log;
   env.runner_cleanup_timeout = configuration.subprocess_cleanup_timeout;
   env.workdir = workdir;
+  auto warn_ignored_testsuite_env_vars = [](absl::string_view reason) {
+    for (const char* var :
+         {"FUZZTEST_TESTSUITE_OUT_DIR", "FUZZTEST_TESTSUITE_IN_DIR",
+          "FUZZTEST_MINIMIZE_TESTSUITE_DIR"}) {
+      if (std::getenv(var) != nullptr) {
+        absl::FPrintF(GetStderr(), "[!] Ignoring %s when %s.\n", var, reason);
+      }
+    }
+  };
   if (configuration.corpus_database.empty()) {
     if (total_time_limit != absl::InfiniteDuration()) {
       absl::FPrintF(GetStderr(), "[.] Fuzzing timeout set to: %s\n",
                     absl::FormatDuration(total_time_limit));
       env.stop_at = absl::Now() + total_time_limit;
     }
-    env.first_corpus_dir_output_only = true;
-    if (const char* corpus_out_dir_chars =
-            std::getenv("FUZZTEST_TESTSUITE_OUT_DIR")) {
-      env.corpus_dir.push_back(corpus_out_dir_chars);
+    if (configuration.corpus_dir.empty()) {
+      env.first_corpus_dir_output_only = true;
+      if (const char* corpus_out_dir_chars =
+              std::getenv("FUZZTEST_TESTSUITE_OUT_DIR")) {
+        env.corpus_dir.push_back(corpus_out_dir_chars);
+      } else {
+        env.corpus_dir.push_back("");
+      }
+      if (const char* corpus_in_dir_chars =
+              std::getenv("FUZZTEST_TESTSUITE_IN_DIR")) {
+        env.corpus_dir.push_back(corpus_in_dir_chars);
+      }
     } else {
-      env.corpus_dir.push_back("");
-    }
-    if (const char* corpus_in_dir_chars =
-            std::getenv("FUZZTEST_TESTSUITE_IN_DIR")) {
-      env.corpus_dir.push_back(corpus_in_dir_chars);
+      warn_ignored_testsuite_env_vars("--" FUZZTEST_FLAG_PREFIX
+                                      "corpus_dir is set");
     }
     if (const char* max_fuzzing_runs =
             std::getenv("FUZZTEST_MAX_FUZZING_RUNS")) {
@@ -347,21 +368,7 @@ fuzztest::internal::Environment CreateCentipedeEnvironmentFromConfiguration(
   } else {
     // Not setting env.stop_at since current update_corpus logic in Centipede
     // would propagate that.
-    if (std::getenv("FUZZTEST_TESTSUITE_OUT_DIR")) {
-      absl::FPrintF(GetStderr(),
-                    "[!] Ignoring FUZZTEST_TESTSUITE_OUT_DIR when the corpus "
-                    "database is set.\n");
-    }
-    if (std::getenv("FUZZTEST_TESTSUITE_IN_DIR")) {
-      absl::FPrintF(GetStderr(),
-                    "[!] Ignoring FUZZTEST_TESTSUITE_IN_DIR when the corpus "
-                    "database is set.\n");
-    }
-    if (std::getenv("FUZZTEST_MINIMIZE_TESTSUITE_DIR")) {
-      absl::FPrintF(GetStderr(),
-                    "[!] Ignoring FUZZTEST_MINIMIZE_TESTSUITE_DIR when the "
-                    "corpus database is set.\n");
-    }
+    warn_ignored_testsuite_env_vars("the corpus database is set");
     if (const char* max_fuzzing_runs =
             std::getenv("FUZZTEST_MAX_FUZZING_RUNS")) {
       absl::FPrintF(GetStderr(),
@@ -869,6 +876,12 @@ class CentipedeFixtureDriver : public UntypedFixtureDriver {
 
   void RunFuzzTestIteration(
       absl::AnyInvocable<void() &&> run_iteration_once) override {
+    if (configuration_ != nullptr && configuration_->minimize_corpus) {
+      // Clear any inline 8-bit counters dirtied by deserialization or domain
+      // value construction before executing the property function, so
+      // minimization sees deterministic coverage of the test body itself.
+      SanCovRuntimeClearCoverage(/*full_clear=*/true);
+    }
     // Enable tracing for the property function.
     const bool old_traced =
         SanCovRuntimeSetCurrentThreadTraced(/*traced=*/true);
@@ -908,6 +921,20 @@ class CentipedeFixtureDriver : public UntypedFixtureDriver {
 
   UntypedDomain GetDomains() const override {
     return orig_fixture_driver_->GetDomains();
+  }
+
+  bool SupportsRawCorpusFormat() const override {
+    return orig_fixture_driver_->SupportsRawCorpusFormat();
+  }
+
+  absl::StatusOr<GenericDomainCorpusType> ParseRawBytes(
+      absl::string_view data) const override {
+    return orig_fixture_driver_->ParseRawBytes(data);
+  }
+
+  absl::StatusOr<std::string> ToRawBytes(
+      const GenericDomainCorpusType& corpus_value) const override {
+    return orig_fixture_driver_->ToRawBytes(corpus_value);
   }
 
   void set_configuration(const Configuration* configuration) {
@@ -1116,6 +1143,135 @@ absl::Status ExportReproducersFromCentipede(
   return absl::OkStatus();
 }
 
+void WriteCanonicalInputsToWorkdirShards(
+    const Environment& env, absl::Span<const std::string> canonical_inputs) {
+  if (canonical_inputs.empty()) return;
+  const WorkDir wd{env};
+  FUZZTEST_CHECK_OK(RemoteMkdir(wd.CoverageDirPath()));
+  const size_t num_shards = std::max<size_t>(1, env.total_shards);
+  std::vector<std::unique_ptr<BlobFileWriter>> writers;
+  writers.reserve(num_shards);
+  for (size_t shard = 0; shard < num_shards; ++shard) {
+    auto writer = DefaultBlobFileWriterFactory(env.riegeli);
+    FUZZTEST_CHECK_OK(writer->Open(wd.CorpusFilePaths().Shard(shard), "w"));
+    writers.push_back(std::move(writer));
+  }
+  for (size_t i = 0; i < canonical_inputs.size(); ++i) {
+    const std::string& input = canonical_inputs[i];
+    FUZZTEST_CHECK_OK(writers[i % num_shards]->Write(ByteSpan(
+        reinterpret_cast<const uint8_t*>(input.data()), input.size())));
+  }
+}
+
+bool ExportCoveredInputsToCorpusDir(
+    const Environment& env, const Configuration& configuration,
+    absl::FunctionRef<absl::StatusOr<std::string>(absl::string_view)>
+        format_canonical_input,
+    const absl::flat_hash_set<std::string>& existing_canonical_hashes) {
+  FUZZTEST_CHECK(CreateDirectory(configuration.corpus_dir))
+      << "Failed to create corpus directory: " << configuration.corpus_dir;
+  struct CoveredItem {
+    std::string output_bytes;
+    std::string output_hash;
+    FeatureVec features;
+  };
+  std::vector<CoveredItem> existing_items;
+  std::vector<CoveredItem> candidate_items;
+  const WorkDir wd{env};
+  const size_t num_shards = std::max<size_t>(1, env.total_shards);
+  for (size_t shard = 0; shard < num_shards; ++shard) {
+    const std::string corpus_path = wd.CorpusFilePaths().Shard(shard);
+    const std::string features_path = wd.FeaturesFilePaths().Shard(shard);
+    if (!RemotePathExists(corpus_path)) continue;
+    ReadShard(corpus_path, features_path,
+              [&](ByteArray input, FeatureVec features) {
+                if (features.empty() ||
+                    (features.size() == 1 &&
+                     features[0] == feature_domains::kNoFeature)) {
+                  return;
+                }
+                absl::string_view input_sv(
+                    reinterpret_cast<const char*>(input.data()), input.size());
+                absl::StatusOr<std::string> formatted =
+                    format_canonical_input(input_sv);
+                if (!formatted.ok()) {
+                  absl::FPrintF(
+                      GetStderr(),
+                      "[!] Skipping unformattable input during export: %s\n",
+                      formatted.status().message());
+                  return;
+                }
+                const bool is_existing =
+                    existing_canonical_hashes.contains(Hash(input));
+                std::string output_hash = Hash(*formatted);
+                CoveredItem item{*std::move(formatted), std::move(output_hash),
+                                 std::move(features)};
+                if (is_existing) {
+                  existing_items.push_back(std::move(item));
+                } else {
+                  candidate_items.push_back(std::move(item));
+                }
+              });
+  }
+
+  auto sort_by_size_then_hash = [](const CoveredItem& a, const CoveredItem& b) {
+    if (a.output_bytes.size() != b.output_bytes.size()) {
+      return a.output_bytes.size() < b.output_bytes.size();
+    }
+    return a.output_hash < b.output_hash;
+  };
+  std::sort(existing_items.begin(), existing_items.end(),
+            sort_by_size_then_hash);
+  std::sort(candidate_items.begin(), candidate_items.end(),
+            sort_by_size_then_hash);
+
+  auto discard_mask = env.MakeDomainDiscardMask();
+  discard_mask.set(feature_domains::kUnknown.domain_id());
+  FeatureSet seen_features(/*frequency_threshold=*/1, discard_mask);
+  absl::flat_hash_set<std::string> seen_output_hashes;
+  size_t num_existing_evaluated = 0;
+  for (CoveredItem& item : existing_items) {
+    if (!seen_output_hashes.insert(item.output_hash).second) continue;
+    ++num_existing_evaluated;
+    seen_features.PruneDiscardedDomains(item.features);
+    seen_features.MergeFeatures(item.features);
+  }
+
+  size_t num_candidates_evaluated = 0;
+  size_t num_written = 0;
+  size_t bytes_written = 0;
+  bool write_failed = false;
+  for (CoveredItem& item : candidate_items) {
+    if (!seen_output_hashes.insert(item.output_hash).second) continue;
+    ++num_candidates_evaluated;
+    seen_features.PruneDiscardedDomains(item.features);
+    if (!seen_features.HasUnseenFeatures(item.features)) continue;
+    seen_features.MergeFeatures(item.features);
+    std::string out_path =
+        (std::filesystem::path(configuration.corpus_dir) / item.output_hash)
+            .string();
+    if (!WriteFile(out_path, item.output_bytes)) {
+      absl::FPrintF(GetStderr(), "[!] Failed to write corpus file %s\n",
+                    out_path);
+      write_failed = true;
+    } else {
+      ++num_written;
+      bytes_written += item.output_bytes.size();
+    }
+  }
+
+  std::stringstream features_ss;
+  features_ss << seen_features;
+  absl::FPrintF(
+      GetStderr(),
+      "[*] Corpus %s complete: evaluated %zu existing and %zu candidate "
+      "inputs, wrote %zu new inputs (%zu bytes) to %s (%s).\n",
+      configuration.minimize_corpus ? "minimization" : "export",
+      num_existing_evaluated, num_candidates_evaluated, num_written,
+      bytes_written, configuration.corpus_dir, features_ss.str());
+  return !write_failed;
+}
+
 // TODO(xinhaoyuan): Consider merging `mode` into `configuration`.
 bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
                                  const Configuration& configuration) {
@@ -1306,8 +1462,150 @@ bool CentipedeFuzzerAdaptor::Run(int* argc, char*** argv, RunMode mode,
       }
     };
 
-    if (const char* minimize_dir_chars =
-            std::getenv("FUZZTEST_MINIMIZE_TESTSUITE_DIR")) {
+    if (!configuration.corpus_dir.empty()) {
+      fuzzer_impl_.ValidateCorpusFormatAndSeedDirs(configuration);
+#ifdef FUZZTEST_REPLAY
+      if (configuration.minimize_corpus) {
+        absl::FPrintF(
+            GetStderr(),
+            "\n\n[!] --" FUZZTEST_FLAG_PREFIX
+            "minimize_corpus requires coverage instrumentation; please build "
+            "with --config=fuzztest instead of a replay-only config.\n\n\n");
+        result = EXIT_FAILURE;
+        return;
+      }
+#endif
+      if (configuration.only_replay) {
+        FUZZTEST_CHECK(IsDirectory(configuration.corpus_dir))
+            << "Corpus directory does not exist or is not a directory: "
+            << configuration.corpus_dir;
+      } else {
+        FUZZTEST_CHECK(CreateDirectory(configuration.corpus_dir))
+            << "Failed to create corpus directory: "
+            << configuration.corpus_dir;
+      }
+
+      absl::flat_hash_set<std::string> seen_canonical_hashes;
+      absl::flat_hash_set<std::string> existing_canonical_hashes;
+      std::vector<std::string> canonical_inputs;
+
+      auto collect_dir = [&](absl::string_view dir, bool is_existing) {
+        fuzzer_impl_.ForEachInputInDir(
+            dir, configuration.corpus_format,
+            [&](absl::string_view, std::optional<int>,
+                FuzzTestFuzzerImpl::Input input) {
+              absl::StatusOr<std::string> canonical =
+                  fuzzer_impl_.FormatCorpusInput(input.args,
+                                                 CorpusFormat::kBinary);
+              FUZZTEST_CHECK_OK(canonical.status());
+              std::string hash = Hash(*canonical);
+              if (is_existing) {
+                existing_canonical_hashes.insert(hash);
+              }
+              if (seen_canonical_hashes.insert(std::move(hash)).second) {
+                canonical_inputs.push_back(*std::move(canonical));
+              }
+            });
+      };
+
+      collect_dir(configuration.corpus_dir, /*is_existing=*/true);
+      const size_t num_existing_inputs = canonical_inputs.size();
+      for (const std::string& seed_dir : configuration.seed_corpus_dirs) {
+        if (seed_dir.empty()) continue;
+        collect_dir(seed_dir, /*is_existing=*/false);
+      }
+
+      auto run_env = env;
+      if (configuration.minimize_corpus) {
+        // Evaluate existing baseline inputs first and smaller inputs before
+        // larger ones so any one-time target initialization coverage is
+        // attributed to the baseline or smallest input rather than pinning a
+        // larger redundant candidate.
+        auto by_size_then_bytes = [](const std::string& a,
+                                     const std::string& b) {
+          if (a.size() != b.size()) return a.size() < b.size();
+          return a < b;
+        };
+        std::sort(canonical_inputs.begin(),
+                  canonical_inputs.begin() + num_existing_inputs,
+                  by_size_then_bytes);
+        std::sort(canonical_inputs.begin() + num_existing_inputs,
+                  canonical_inputs.end(), by_size_then_bytes);
+        run_env.load_shards_only = true;
+        run_env.fuzztest_only_minimize = true;
+        run_env.min_seed_inputs = 0;
+        run_env.max_seed_inputs = std::numeric_limits<size_t>::max();
+        run_env.use_cmp_features = false;
+        run_env.use_dataflow_features = false;
+        run_env.use_auto_dictionary = false;
+        run_env.report_crash_summary = false;
+      } else if (configuration.only_replay) {
+        run_env.load_shards_only = true;
+      } else {
+        run_env.fuzztest_save_unpruned_features = true;
+        run_env.max_seed_inputs = std::numeric_limits<size_t>::max();
+      }
+      WriteCanonicalInputsToWorkdirShards(run_env, canonical_inputs);
+
+      if (is_running_property_function_in_this_process) {
+        run_centipede_in_process(run_env);
+        if (runtime_.skipping_requested()) return;
+      } else {
+        result = RunCentipede(run_env, configuration.centipede_command);
+      }
+      if (std::filesystem::exists(skipped_test_indicator_file, ec)) {
+        return;
+      }
+
+      if (configuration.minimize_corpus && result == EXIT_SUCCESS &&
+          runtime_.termination_requested()) {
+        absl::FPrintF(
+            GetStderr(),
+            "[!] Corpus minimization stopped early before evaluating all "
+            "inputs; leaving %s unchanged.\n",
+            configuration.corpus_dir);
+        result = EXIT_FAILURE;
+        return;
+      }
+
+      if (!configuration.only_replay &&
+          (!configuration.minimize_corpus || result == EXIT_SUCCESS)) {
+        if (!ExportCoveredInputsToCorpusDir(
+                run_env, configuration,
+                [&](absl::string_view canonical_bytes)
+                    -> absl::StatusOr<std::string> {
+                  auto parsed = fuzzer_impl_.TryParse(canonical_bytes);
+                  if (!parsed.ok()) return parsed.status();
+                  if (configuration.corpus_format == CorpusFormat::kBinary) {
+                    return std::string(canonical_bytes);
+                  }
+                  return fuzzer_impl_.FormatCorpusInput(
+                      *parsed, configuration.corpus_format);
+                },
+                existing_canonical_hashes)) {
+          result = EXIT_FAILURE;
+        }
+      }
+
+      if (!run_env.workdir.empty() && !configuration.minimize_corpus &&
+          !runtime_.termination_requested()) {
+        const auto status =
+            ExportReproducersFromCentipede(run_env, test_, configuration);
+        if (!status.ok()) {
+          absl::FPrintF(GetStderr(),
+                        "[!] Failed to export reproducers from Centipede: %s\n",
+                        absl::StrCat(status));
+          result = EXIT_FAILURE;
+        }
+      }
+      return;
+    }
+
+    if (configuration.corpus_database.empty() &&
+        configuration.corpus_dir.empty() && !configuration.minimize_corpus &&
+        std::getenv("FUZZTEST_MINIMIZE_TESTSUITE_DIR") != nullptr) {
+      const char* minimize_dir_chars =
+          std::getenv("FUZZTEST_MINIMIZE_TESTSUITE_DIR");
       const std::string minimize_dir = minimize_dir_chars;
       const char* corpus_out_dir_chars =
           std::getenv("FUZZTEST_TESTSUITE_OUT_DIR");

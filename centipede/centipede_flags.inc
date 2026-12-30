@@ -540,6 +540,15 @@ CENTIPEDE_FLAG(
     "A comma-separated list of read-only corpus databases. When fuzzing with "
     "the corpus database, the coverage inputs of the test in these databases "
     "are used as additional seeds.")
+CENTIPEDE_FLAG(
+    bool, fuzztest_only_minimize, false,
+    "If set, evaluate coverage of existing inputs and preset seeds without "
+    "fuzzing new mutations, and record unpruned features for corpus "
+    "minimization.")
+CENTIPEDE_FLAG(
+    bool, fuzztest_save_unpruned_features, false,
+    "If set, record unpruned feature vectors in shard feature files so "
+    "downstream corpus export can evaluate each input's full coverage.")
 CENTIPEDE_FLAG(bool, fuzztest_only_replay, false,
                "If set, further steps are skipped after replaying with the "
                "corpus database.")

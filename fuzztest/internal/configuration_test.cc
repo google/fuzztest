@@ -1,6 +1,7 @@
 #include "./fuzztest/internal/configuration.h"
 
 #include <optional>
+#include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -116,6 +117,25 @@ TEST(ConfigurationTest,
               IsOkAndEquals(configuration));
 }
 
+TEST(ConfigurationTest, CorpusFormatFlagParsingAndUnparsing) {
+  CorpusFormat format;
+  std::string error;
+  EXPECT_TRUE(AbslParseFlag("text", &format, &error));
+  EXPECT_EQ(format, CorpusFormat::kText);
+  EXPECT_EQ(AbslUnparseFlag(format), "text");
+
+  EXPECT_TRUE(AbslParseFlag("binary", &format, &error));
+  EXPECT_EQ(format, CorpusFormat::kBinary);
+  EXPECT_EQ(AbslUnparseFlag(format), "binary");
+
+  EXPECT_TRUE(AbslParseFlag("raw", &format, &error));
+  EXPECT_EQ(format, CorpusFormat::kRaw);
+  EXPECT_EQ(AbslUnparseFlag(format), "raw");
+
+  EXPECT_FALSE(AbslParseFlag("invalid", &format, &error));
+  EXPECT_FALSE(error.empty());
+}
+
 TEST(ConfigurationTest, DeserializeFailsOnNonsenseInput) {
   EXPECT_FALSE(
       Configuration::Deserialize("Not a serialized configuration").ok());
@@ -128,6 +148,21 @@ TEST(ConfigurationTest, DiffModeIsNotSerialized) {
       Configuration::Deserialize(configuration.Serialize());
   ASSERT_TRUE(deserialized.ok());
   EXPECT_EQ(deserialized->diff_mode, DiffMode::kNone);
+}
+
+TEST(ConfigurationTest, CorpusCurationFieldsAreNotSerialized) {
+  Configuration configuration;
+  configuration.corpus_dir = "/tmp/corpus";
+  configuration.seed_corpus_dirs = {"/tmp/seeds"};
+  configuration.corpus_format = CorpusFormat::kRaw;
+  configuration.minimize_corpus = true;
+  const absl::StatusOr<Configuration> deserialized =
+      Configuration::Deserialize(configuration.Serialize());
+  ASSERT_TRUE(deserialized.ok());
+  EXPECT_TRUE(deserialized->corpus_dir.empty());
+  EXPECT_TRUE(deserialized->seed_corpus_dirs.empty());
+  EXPECT_EQ(deserialized->corpus_format, CorpusFormat::kText);
+  EXPECT_FALSE(deserialized->minimize_corpus);
 }
 
 }  // namespace

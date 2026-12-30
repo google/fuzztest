@@ -192,5 +192,44 @@ TEST(TraceSwitchTest, LegacySanCovTraceSwitchDisabled) {
 
 #endif
 
+TEST(CorpusCoverageTest, EdgesOnlyIgnoresHitCountBucketsAndCmpCoverage) {
+#ifndef FUZZTEST_COVERAGE_IS_AVAILABLE
+  GTEST_SKIP()
+      << "Legacy CorpusCoverage is disabled on this compiler/platform.";
+#endif
+  std::array<uint8_t, 128> counter_map = {};
+  ExecutionCoverage execution_coverage(absl::MakeSpan(counter_map));
+  CorpusCoverage corpus_coverage(counter_map.size());
+
+  execution_coverage.ResetState();
+  counter_map[5] = 1;
+  counter_map[70] = 1;
+  EXPECT_TRUE(corpus_coverage.Update(&execution_coverage, /*edges_only=*/true));
+  EXPECT_EQ(corpus_coverage.GetNumberOfCoveredEdges(), 2);
+
+  // Higher hit count and CMP coverage on already-covered edges are ignored.
+  execution_coverage.ResetState();
+  counter_map[5] = 16;
+  counter_map[70] = 64;
+  execution_coverage.SetNewCoverage(true);
+  EXPECT_FALSE(
+      corpus_coverage.Update(&execution_coverage, /*edges_only=*/true));
+  EXPECT_EQ(corpus_coverage.GetNumberOfCoveredEdges(), 2);
+
+  // A new edge is still detected and aligns with vectorized updates.
+  execution_coverage.ResetState();
+  counter_map[5] = 1;
+  counter_map[99] = 1;
+  EXPECT_TRUE(corpus_coverage.Update(&execution_coverage, /*edges_only=*/true));
+  EXPECT_EQ(corpus_coverage.GetNumberOfCoveredEdges(), 3);
+
+  // Vectorized (non-edges-only) update sees the already-covered edge at the
+  // same aligned index, so a counter of 1 on edge 99 adds no new coverage.
+  execution_coverage.ResetState();
+  counter_map[99] = 1;
+  EXPECT_FALSE(
+      corpus_coverage.Update(&execution_coverage, /*edges_only=*/false));
+}
+
 }  // namespace
 }  // namespace fuzztest::internal

@@ -179,18 +179,6 @@ void ExecutionCoverage::UpdateMaxStack(uintptr_t PC) {
   }
 }
 
-// Coverage only available in Clang for Linux, macOS, newer versions of
-// Android, and Windows (clang-cl).
-#if /* Supported compilers */                         \
-    defined(__clang__) &&                             \
-    (/* Supported platforms */                        \
-     (defined(__linux__) && !defined(__ANDROID__)) || \
-     (defined(__ANDROID_MIN_SDK_VERSION__) &&         \
-      __ANDROID_MIN_SDK_VERSION__ >= 28) ||           \
-     defined(__APPLE__) || defined(_WIN32))
-#define FUZZTEST_COVERAGE_IS_AVAILABLE
-#endif
-
 #ifdef FUZZTEST_COVERAGE_IS_AVAILABLE
 namespace {
 // Use clang's vector extensions. This way it will implement with whatever the
@@ -308,7 +296,8 @@ CorpusCoverage::~CorpusCoverage() {
 #endif
 }
 
-bool CorpusCoverage::Update(ExecutionCoverage* execution_coverage) {
+bool CorpusCoverage::Update(ExecutionCoverage* execution_coverage,
+                            bool edges_only) {
   absl::Span<uint8_t> execution_map = execution_coverage->GetCounterMap();
   // Note: corpus_map_size_ will be larger than execution_map.size().
   // See the constructor for more details.
@@ -318,17 +307,28 @@ bool CorpusCoverage::Update(ExecutionCoverage* execution_coverage) {
   // Calculate the offset required to align `p` to alignof(Vector).
   void* p = execution_map.data();
   size_t space = execution_map.size();
+  const bool can_align = std::align(alignof(Vector), sizeof(Vector), p, space);
+  const size_t offset_to_align = can_align ? execution_map.size() - space : 0;
+  // Align the corpus to the same alignment as execution_data (relative to
+  // alignof(Vector)) so vectorized and scalar updates share identical indices.
+  uint8_t* corpus_data = can_align
+                             ? corpus_map_ + (alignof(Vector) - offset_to_align)
+                             : corpus_map_;
+
+  if (edges_only) {
+    bool new_coverage = false;
+    for (size_t i = 0; i < execution_map.size(); ++i) {
+      if (execution_map[i] != 0 && corpus_data[i] == 0) {
+        corpus_data[i] = 1;
+        new_coverage = true;
+      }
+    }
+    return new_coverage;
+  }
+
   // If we can't align, then the buffer is too small and we don't need to use
   // vectorization.
-  if (std::align(alignof(Vector), sizeof(Vector), p, space)) {
-    size_t offset_to_align = execution_map.size() - space;
-
-    // Align the corpus to the same alignemnt as execution_data (relative to
-    // alignof(Vector)). This makes it simpler to apply the same kinds of
-    // reads on both. We skip some bytes in corpus_data, which is fine, since
-    // we overallocated for this purpose.
-    uint8_t* corpus_data = corpus_map_ + (alignof(Vector) - offset_to_align);
-
+  if (can_align) {
     return UpdateVectorized(execution_map.data(), corpus_data,
                             execution_map.size(), offset_to_align) ||
            execution_coverage->NewCoverageFound();
@@ -338,8 +338,8 @@ bool CorpusCoverage::Update(ExecutionCoverage* execution_coverage) {
   for (size_t i = 0; i < execution_map.size(); i++) {
     uint8_t bucketized_counter = BitWidth(execution_map[i]);
     if (bucketized_counter != 0) {
-      if (corpus_map_[i] < bucketized_counter) {
-        corpus_map_[i] = bucketized_counter;
+      if (corpus_data[i] < bucketized_counter) {
+        corpus_data[i] = bucketized_counter;
         new_coverage = true;
       }
     }
@@ -354,7 +354,8 @@ bool CorpusCoverage::Update(ExecutionCoverage* execution_coverage) {
 CorpusCoverage::CorpusCoverage(size_t map_size)
     : corpus_map_size_(0), corpus_map_(nullptr) {}
 CorpusCoverage::~CorpusCoverage() {}
-bool CorpusCoverage::Update(ExecutionCoverage* execution_coverage) {
+bool CorpusCoverage::Update(ExecutionCoverage* execution_coverage,
+                            bool edges_only) {
   return false;
 }
 

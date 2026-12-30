@@ -41,6 +41,25 @@ std::string AbslUnparseFlag(TimeBudgetType mode);
 // string is not representing a valid TimeBudgetType.
 absl::StatusOr<TimeBudgetType> ParseTimeBudgetType(absl::string_view text);
 
+// Serialization format for individual files stored in `--corpus_dir` and read
+// from `--seed_corpus_dirs`.
+enum class CorpusFormat : uint8_t {
+  // Human-readable `FUZZTESTv1` text format (works for all domains).
+  kText = 0,
+  // Compact `FUZZTESTv1b` binary format (works for all domains).
+  kBinary = 1,
+  // Raw file bytes (only supported for FUZZ_TESTs with a single string,
+  // string_view, or byte-vector parameter).
+  kRaw = 2,
+};
+
+// To be used by ABSL_FLAG for parsing CorpusFormat.
+bool AbslParseFlag(absl::string_view text, CorpusFormat* format,
+                   std::string* error);
+
+// To be used by ABSL_FLAG for stringifying CorpusFormat.
+std::string AbslUnparseFlag(CorpusFormat format);
+
 // Incremental differential fuzzing mode (see `fuzztest::RecordOrDiff`).
 enum class DiffMode : uint8_t {
   // `RecordOrDiff` is a no-op.
@@ -149,6 +168,26 @@ struct Configuration {
   // aware of it. Only takes effect together with `only_replay`.
   // Note: This field is not serialized and deserialized.
   DiffMode diff_mode = DiffMode::kNone;
+
+  // Flat directory of individual SHA1-named corpus files for a single
+  // FUZZ_TEST (libFuzzer-style working corpus directory). When non-empty,
+  // takes precedence over the default `corpus_database`.
+  // Note: This field is not serialized and deserialized.
+  std::string corpus_dir;
+
+  // Read-only directories of additional seed inputs (scanned recursively).
+  // Never written to.
+  // Note: This field is not serialized and deserialized.
+  std::vector<std::string> seed_corpus_dirs;
+
+  // File format for individual files in `corpus_dir` and `seed_corpus_dirs`.
+  // Note: This field is not serialized and deserialized.
+  CorpusFormat corpus_format = CorpusFormat::kText;
+
+  // If set, run corpus minimization (set-cover distillation preferring smaller
+  // inputs) without fuzzing new mutations.
+  // Note: This field is not serialized and deserialized.
+  bool minimize_corpus = false;
 
   // Preprocessing step for reproducing crashing input.
   // Note: This field is not serialized and deserialized.

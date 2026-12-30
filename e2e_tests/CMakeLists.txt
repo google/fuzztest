@@ -26,6 +26,7 @@ target_link_libraries(
   functional_test
   PUBLIC
   fuzztest_escaping
+  fuzztest_hash
   fuzztest_io
   fuzztest_common_logging
   fuzztest_printer

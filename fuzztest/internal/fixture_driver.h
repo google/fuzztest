@@ -15,6 +15,8 @@
 #ifndef FUZZTEST_FUZZTEST_INTERNAL_FIXTURE_DRIVER_H_
 #define FUZZTEST_FUZZTEST_INTERNAL_FIXTURE_DRIVER_H_
 
+#include <cstddef>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -28,7 +30,9 @@
 
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "./fuzztest/internal/any.h"
 #include "./fuzztest/internal/domains/domain.h"
@@ -121,7 +125,56 @@ class UntypedFixtureDriver {
 
   virtual std::vector<GenericDomainCorpusType> GetSeeds() const = 0;
   virtual UntypedDomain GetDomains() const = 0;
+
+  // Returns true iff the fuzz test takes a single string, string_view, or
+  // byte-vector parameter and thus supports `--corpus_format=raw`.
+  virtual bool SupportsRawCorpusFormat() const { return false; }
+
+  // Parses raw bytes into a validated corpus value. Only valid when
+  // `SupportsRawCorpusFormat()` is true.
+  virtual absl::StatusOr<GenericDomainCorpusType> ParseRawBytes(
+      absl::string_view data) const;
+
+  // Extracts raw bytes from a corpus value. Only valid when
+  // `SupportsRawCorpusFormat()` is true.
+  virtual absl::StatusOr<std::string> ToRawBytes(
+      const GenericDomainCorpusType& corpus_value) const;
 };
+
+using SeedCorpusDirProvider = absl::AnyInvocable<std::string() const>;
+using SeedCorpusDirProviderList =
+    std::shared_ptr<const std::vector<SeedCorpusDirProvider>>;
+
+// Reads serialized FuzzTest corpus files from the directories produced by
+// `dir_providers` and parses/validates them against `domain`.
+std::vector<GenericDomainCorpusType> LoadSeedCorpusFromDirProviders(
+    const SeedCorpusDirProviderList& dir_providers,
+    const UntypedDomain& domain);
+
+template <typename T>
+struct IsRawBytesParam : std::false_type {};
+template <>
+struct IsRawBytesParam<std::string> : std::true_type {};
+template <>
+struct IsRawBytesParam<std::string_view> : std::true_type {};
+#ifndef ABSL_USES_STD_STRING_VIEW
+template <>
+struct IsRawBytesParam<absl::string_view> : std::true_type {};
+#endif
+template <>
+struct IsRawBytesParam<std::vector<char>> : std::true_type {};
+template <>
+struct IsRawBytesParam<std::vector<signed char>> : std::true_type {};
+template <>
+struct IsRawBytesParam<std::vector<unsigned char>> : std::true_type {};
+template <>
+struct IsRawBytesParam<std::vector<std::byte>> : std::true_type {};
+
+template <typename T>
+struct IsRawCorpusValueTuple : std::false_type {};
+template <typename Elem>
+struct IsRawCorpusValueTuple<std::tuple<Elem>>
+    : IsRawBytesParam<std::decay_t<Elem>> {};
 
 // Typed subinterface with functionality that depends on knowing `ValueType`.
 // `SeedProvider` is the type of the function returning dynamically initialized
@@ -129,12 +182,14 @@ class UntypedFixtureDriver {
 template <typename ValueType, typename SeedProvider>
 class TypedFixtureDriver : public UntypedFixtureDriver {
  public:
-  TypedFixtureDriver(Domain<ValueType> domain,
-                     std::vector<GenericDomainCorpusType> seeds,
-                     const SeedProvider& seed_provider)
+  TypedFixtureDriver(
+      Domain<ValueType> domain, std::vector<GenericDomainCorpusType> seeds,
+      const SeedProvider& seed_provider,
+      SeedCorpusDirProviderList seed_corpus_dir_providers = nullptr)
       : domain_(std::move(domain)),
         seeds_(std::move(seeds)),
-        seed_provider_(seed_provider) {}
+        seed_provider_(seed_provider),
+        seed_corpus_dir_providers_(std::move(seed_corpus_dir_providers)) {}
 
   TypedFixtureDriver(const TypedFixtureDriver&) = delete;
   TypedFixtureDriver& operator=(const TypedFixtureDriver&) = delete;
@@ -145,10 +200,74 @@ class TypedFixtureDriver : public UntypedFixtureDriver {
     std::vector<GenericDomainCorpusType> seeds = GetSeedsFromSeedProvider();
     seeds.reserve(seeds.size() + seeds_.size());
     seeds.insert(seeds.end(), seeds_.begin(), seeds_.end());
+    if (seed_corpus_dir_providers_ != nullptr &&
+        !seed_corpus_dir_providers_->empty()) {
+      std::vector<GenericDomainCorpusType> corpus_seeds =
+          LoadSeedCorpusFromDirProviders(seed_corpus_dir_providers_, domain_);
+      seeds.reserve(seeds.size() + corpus_seeds.size());
+      for (auto& seed : corpus_seeds) {
+        seeds.push_back(std::move(seed));
+      }
+    }
     return seeds;
   }
 
   UntypedDomain GetDomains() const final { return domain_; }
+
+  bool SupportsRawCorpusFormat() const final {
+    return IsRawCorpusValueTuple<ValueType>::value;
+  }
+
+  absl::StatusOr<GenericDomainCorpusType> ParseRawBytes(
+      absl::string_view data) const final {
+    if constexpr (IsRawCorpusValueTuple<ValueType>::value) {
+      using Elem = std::decay_t<std::tuple_element_t<0, ValueType>>;
+      std::optional<GenericDomainCorpusType> corpus_value;
+      if constexpr (std::is_same_v<Elem, std::string>) {
+        corpus_value = domain_.FromValue(ValueType(std::string(data)));
+      } else if constexpr (std::is_same_v<Elem, std::string_view>) {
+        corpus_value = domain_.FromValue(
+            ValueType(std::string_view(data.data(), data.size())));
+      } else if constexpr (std::is_same_v<Elem, absl::string_view>) {
+        corpus_value = domain_.FromValue(ValueType(data));
+      } else {
+        Elem vec(data.size());
+        if (!data.empty()) {
+          std::memcpy(vec.data(), data.data(), data.size());
+        }
+        corpus_value = domain_.FromValue(ValueType(std::move(vec)));
+      }
+      if (!corpus_value.has_value()) {
+        return absl::InvalidArgumentError(
+            "Could not turn raw input into corpus value for domain");
+      }
+      const absl::Status status = domain_.ValidateCorpusValue(*corpus_value);
+      if (!status.ok()) {
+        return status;
+      }
+      return *std::move(corpus_value);
+    } else {
+      return UntypedFixtureDriver::ParseRawBytes(data);
+    }
+  }
+
+  absl::StatusOr<std::string> ToRawBytes(
+      const GenericDomainCorpusType& corpus_value) const final {
+    if constexpr (IsRawCorpusValueTuple<ValueType>::value) {
+      using Elem = std::decay_t<std::tuple_element_t<0, ValueType>>;
+      ValueType val = domain_.GetValue(corpus_value);
+      if constexpr (std::is_same_v<Elem, std::string>) {
+        return std::move(std::get<0>(val));
+      } else {
+        const auto& elem = std::get<0>(val);
+        if (elem.empty()) return std::string();
+        return std::string(reinterpret_cast<const char*>(elem.data()),
+                           elem.size());
+      }
+    } else {
+      return UntypedFixtureDriver::ToRawBytes(corpus_value);
+    }
+  }
 
  protected:
   const SeedProvider& seed_provider() const { return seed_provider_; }
@@ -193,6 +312,7 @@ class TypedFixtureDriver : public UntypedFixtureDriver {
   Domain<ValueType> domain_;
   std::vector<GenericDomainCorpusType> seeds_;
   const SeedProvider& seed_provider_;
+  SeedCorpusDirProviderList seed_corpus_dir_providers_;
 };
 
 // ForceVectorForStringView is a temporary hack for reliably
@@ -252,11 +372,14 @@ class FixtureDriver<DomainT, Fixture, void (BaseFixture::*)(Args...),
 
   using TargetFunction = void (BaseFixture::*)(Args...);
 
-  explicit FixtureDriver(TargetFunction target_function, DomainT domain,
-                         std::vector<GenericDomainCorpusType> seeds,
-                         const SeedProvider& seed_provider)
+  explicit FixtureDriver(
+      TargetFunction target_function, DomainT domain,
+      std::vector<GenericDomainCorpusType> seeds,
+      const SeedProvider& seed_provider,
+      SeedCorpusDirProviderList seed_corpus_dir_providers = nullptr)
       : FixtureDriver::TypedFixtureDriver(std::move(domain), std::move(seeds),
-                                          seed_provider),
+                                          seed_provider,
+                                          std::move(seed_corpus_dir_providers)),
         target_function_(target_function) {}
 
   void Test(MoveOnlyAny&& args_untyped) const override {
@@ -311,11 +434,14 @@ class FixtureDriver<DomainT, NoFixture, void (*)(Args...), SeedProvider>
  public:
   using TargetFunction = void (*)(Args...);
 
-  explicit FixtureDriver(TargetFunction target_function, DomainT domain,
-                         std::vector<GenericDomainCorpusType> seeds,
-                         const SeedProvider& seed_provider)
+  explicit FixtureDriver(
+      TargetFunction target_function, DomainT domain,
+      std::vector<GenericDomainCorpusType> seeds,
+      const SeedProvider& seed_provider,
+      SeedCorpusDirProviderList seed_corpus_dir_providers = nullptr)
       : FixtureDriver::TypedFixtureDriver(std::move(domain), std::move(seeds),
-                                          seed_provider),
+                                          seed_provider,
+                                          std::move(seed_corpus_dir_providers)),
         target_function_(target_function) {}
 
   void Test(MoveOnlyAny&& args_untyped) const override {

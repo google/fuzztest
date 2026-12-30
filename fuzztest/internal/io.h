@@ -39,8 +39,17 @@ std::optional<std::string> ReadFile(absl::string_view path);
 bool IsDirectory(absl::string_view path);
 
 // Creates directory at `path`, *recursively* creating parent directories if
-// necessary. Returns true on success, false otherwise.
+// necessary. Returns true if `path` exists as a directory on return, false
+// otherwise (e.g., if `path` is a regular file or creation failed).
+#ifdef CreateDirectory
+#undef CreateDirectory
+#endif
 bool CreateDirectory(absl::string_view path);
+
+// Expands a leading `~/` to `$HOME` and, if `path` is relative and does not
+// exist as a directory in the current working directory, resolves it against
+// `$TEST_SRCDIR/$TEST_WORKSPACE` or `$TEST_SRCDIR` when available.
+std::string ResolveDirectoryPath(absl::string_view path);
 
 // Returns a list of top-level paths under `path`. If `path` is not a directory,
 // returns an empty list.
@@ -49,6 +58,10 @@ std::vector<std::string> ListDirectory(absl::string_view path);
 // Returns all paths under `path` *recursively*. If `path` is not a directory,
 // returns an empty list.
 std::vector<std::string> ListDirectoryRecursively(absl::string_view path);
+
+// Returns all non-directory file paths under `path` recursively, sorted
+// lexicographically.
+std::vector<std::string> ListFilesRecursivelySorted(absl::string_view path);
 
 // Write `data` to its hash-based filename in `dir`. Returns the `dir`-appended
 // path to the file.

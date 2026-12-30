@@ -20,6 +20,7 @@
 #include <memory>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #ifdef FUZZTEST_USE_CENTIPEDE
 #include "./fuzztest/internal/centipede_adaptor.h"
@@ -65,14 +66,22 @@ struct RegistrationToken {
     using FuzzerImpl = FuzzTestFuzzerImpl;
 #endif
 
+    SeedCorpusDirProviderList seed_corpus_dir_providers;
+    if (auto providers = reg.seed_corpus_dir_providers(); !providers.empty()) {
+      seed_corpus_dir_providers =
+          std::make_shared<std::vector<SeedCorpusDirProvider>>(
+              std::move(providers));
+    }
     return [target_function = reg.target_function_, domain = reg.GetDomains(),
-            seeds = reg.seeds(), seed_provider = reg.seed_provider()](
+            seeds = reg.seeds(), seed_provider = reg.seed_provider(),
+            seed_corpus_dir_providers = std::move(seed_corpus_dir_providers)](
                const FuzzTest& test) -> std::unique_ptr<FuzzTestFuzzer> {
       return std::make_unique<FuzzerImpl>(
           test,
           std::make_unique<FixtureDriverImpl<decltype(domain), Fixture,
                                              TargetFunction, SeedProvider>>(
-              target_function, domain, seeds, seed_provider));
+              target_function, domain, seeds, seed_provider,
+              seed_corpus_dir_providers));
     };
   }
 };

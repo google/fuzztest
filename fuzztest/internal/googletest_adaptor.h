@@ -23,7 +23,9 @@
 
 #include "gtest/gtest.h"
 #include "absl/strings/string_view.h"
+#include "./common/logging.h"
 #include "./fuzztest/internal/configuration.h"
+#include "./fuzztest/internal/flag_name.h"
 #include "./fuzztest/internal/registry.h"
 #include "./fuzztest/internal/runtime.h"
 
@@ -52,6 +54,14 @@ class GTest_TestAdaptor : public ::testing::Test {
                                    : Runtime::instance().init_configuration();
     configuration.fuzz_tests_in_current_shard =
         GetFuzzTestsInCurrentShard(configuration);
+    FUZZTEST_CHECK(configuration.corpus_dir.empty() ||
+                   configuration.fuzz_tests_in_current_shard.size() <= 1)
+        << "--" FUZZTEST_FLAG_PREFIX
+        << "corpus_dir can only be used when running a single FUZZ_TEST "
+           "(found "
+        << configuration.fuzz_tests_in_current_shard.size()
+        << " matching FUZZ_TESTs). Select a single test or use --"
+        << FUZZTEST_FLAG_PREFIX "corpus_database instead.";
     // We replay a reproducer in the same process to help debugging when
     // (1) we're replaying a single reproducer and (2) we're running locally.
     const bool running_locally =

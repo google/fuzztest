@@ -23,6 +23,9 @@
 #include "absl/strings/string_view.h"
 #include "./fuzztest/internal/domains/domain.h"
 #include "./fuzztest/internal/logging.h"
+#ifdef FUZZTEST_COMPATIBILITY_MODE
+#include "./fuzztest/internal/flag_name.h"
+#endif
 
 namespace fuzztest::internal {
 
@@ -72,6 +75,12 @@ bool FuzzTestExternalEngineAdaptor::RunInUnitTestMode(
 
 bool FuzzTestExternalEngineAdaptor::RunInFuzzingMode(
     int* argc, char*** argv, const Configuration& configuration) {
+  FUZZTEST_CHECK(!configuration.minimize_corpus &&
+                 configuration.corpus_dir.empty() &&
+                 configuration.seed_corpus_dirs.empty())
+      << "Corpus curation flags (--" FUZZTEST_FLAG_PREFIX "corpus_dir, --"
+      << FUZZTEST_FLAG_PREFIX "seed_corpus_dirs, --" FUZZTEST_FLAG_PREFIX
+      << "minimize_corpus) are not supported in libFuzzer compatibility mode.";
   FUZZTEST_CHECK(&LLVMFuzzerRunDriver) << "LibFuzzer Driver API not defined.";
   FUZZTEST_CHECK(GetExternalEngineCallback() == nullptr)
       << "External engine callback is already set while running a fuzz test.";

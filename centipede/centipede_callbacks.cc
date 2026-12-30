@@ -649,7 +649,7 @@ CentipedeCallbacks::CommandContext::~CommandContext() = default;
 
 // See also: `DumpSeedsToDir()`.
 bool CentipedeCallbacks::GetSeedsViaExternalBinary(
-    std::string_view binary, size_t& num_avail_seeds,
+    std::string_view binary, size_t max_seeds, size_t& num_avail_seeds,
     std::vector<ByteArray>& seeds) {
   const auto output_dir = std::filesystem::path{temp_dir_} / "seed_inputs";
   std::error_code error;
@@ -703,16 +703,12 @@ bool CentipedeCallbacks::GetSeedsViaExternalBinary(
   }
   std::sort(seed_input_filenames.begin(), seed_input_filenames.end());
   num_avail_seeds = seed_input_filenames.size();
-
-  size_t num_seeds_read;
-  for (num_seeds_read = 0; num_seeds_read < seeds.size() &&
-                           num_seeds_read < seed_input_filenames.size();
-       ++num_seeds_read) {
-    ReadFromLocalFile(
-        (output_dir / seed_input_filenames[num_seeds_read]).string(),
-        seeds[num_seeds_read]);
+  const size_t num_seeds_to_read = std::min(max_seeds, num_avail_seeds);
+  seeds.resize(num_seeds_to_read);
+  for (size_t i = 0; i < num_seeds_to_read; ++i) {
+    ReadFromLocalFile((output_dir / seed_input_filenames[i]).string(),
+                      seeds[i]);
   }
-  seeds.resize(num_seeds_read);
   std::filesystem::remove_all(output_dir, error);
   FUZZTEST_LOG_IF(ERROR, error)
       << "Failed to remove seed inputs directory: " << error.message();

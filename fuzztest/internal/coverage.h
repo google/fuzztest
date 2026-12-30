@@ -47,6 +47,18 @@
 #endif
 #endif
 
+// Coverage only available in Clang for Linux, macOS, newer versions of
+// Android, and Windows (clang-cl).
+#if /* Supported compilers */                         \
+    defined(__clang__) &&                             \
+    (/* Supported platforms */                        \
+     (defined(__linux__) && !defined(__ANDROID__)) || \
+     (defined(__ANDROID_MIN_SDK_VERSION__) &&         \
+      __ANDROID_MIN_SDK_VERSION__ >= 28) ||           \
+     defined(__APPLE__) || defined(_WIN32))
+#define FUZZTEST_COVERAGE_IS_AVAILABLE
+#endif
+
 namespace fuzztest::internal {
 
 // Stack information for a thread under test.
@@ -217,8 +229,9 @@ class CorpusCoverage {
   CorpusCoverage& operator=(const CorpusCoverage&) = delete;
 
   // Merges `execution_coverage` into corpus coverage. Returns true if new
-  // coverage was triggered.
-  bool Update(ExecutionCoverage* execution_coverage);
+  // coverage was triggered. When `edges_only` is true, considers only newly
+  // reached edges (ignoring hit-count buckets, CMP scores, and stack depth).
+  bool Update(ExecutionCoverage* execution_coverage, bool edges_only = false);
 
   // Returns the number of unique edges covered by the corpus.
   size_t GetNumberOfCoveredEdges() const {

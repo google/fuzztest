@@ -52,6 +52,7 @@
 
 #include "absl/base/log_severity.h"
 #include "absl/base/no_destructor.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/bind_front.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/log_entry.h"
@@ -76,6 +77,7 @@
 #include "absl/types/span.h"
 #include "./common/bazel.h"
 #include "./common/crashing_input_filename.h"
+#include "./common/hash.h"
 #include "./common/logging.h"
 #include "./framework_shared/crash_reporting.h"
 #include "./fuzztest/internal/configuration.h"
@@ -1467,6 +1469,255 @@ absl::StatusOr<corpus_type> FuzzTestFuzzerImpl::TryParse(
   return *corpus_value;
 }
 
+absl::StatusOr<std::string> FuzzTestFuzzerImpl::FormatCorpusInput(
+    const corpus_type& args, CorpusFormat format) const {
+  switch (format) {
+    case CorpusFormat::kText:
+      return SerializeIRObject(params_domain_.SerializeCorpus(args),
+                               /*binary_format=*/false);
+    case CorpusFormat::kBinary:
+      return SerializeIRObject(params_domain_.SerializeCorpus(args),
+                               /*binary_format=*/true);
+    case CorpusFormat::kRaw:
+      return fixture_driver_->ToRawBytes(args);
+  }
+  return absl::InvalidArgumentError("Unknown corpus format");
+}
+
+void FuzzTestFuzzerImpl::ValidateCorpusFormatAndSeedDirs(
+    const Configuration& configuration) const {
+  if (configuration.corpus_format == CorpusFormat::kRaw) {
+    FUZZTEST_CHECK(SupportsRawCorpusFormat())
+        << "--" FUZZTEST_FLAG_PREFIX
+        << "corpus_format=raw is only supported for FUZZ_TESTs with a single "
+           "string, string_view, or byte-vector parameter.";
+  }
+  for (const std::string& seed_dir : configuration.seed_corpus_dirs) {
+    if (seed_dir.empty()) continue;
+    FUZZTEST_CHECK(IsDirectory(seed_dir))
+        << "Seed corpus directory does not exist or is not a directory: "
+        << seed_dir;
+  }
+}
+
+void FuzzTestFuzzerImpl::ForEachInputInDir(
+    absl::string_view dir, CorpusFormat format,
+    absl::FunctionRef<void(absl::string_view file_path,
+                           std::optional<int> blob_idx, Input input)>
+        consume,
+    absl::Duration timeout) {
+  if (dir.empty() || !IsDirectory(dir)) return;
+  std::vector<std::string> files = ListFilesRecursivelySorted(dir);
+  if (format != CorpusFormat::kRaw) {
+    ForEachInput(files, consume, timeout);
+    return;
+  }
+  const absl::Time start_time = absl::Now();
+  int loaded = 0;
+  int invalid = 0;
+  for (const std::string& path : files) {
+    if (absl::Now() - start_time > timeout) {
+      absl::FPrintF(GetStderr(),
+                    "[!] Timeout reached while processing input %s.\n", path);
+      break;
+    }
+    std::optional<std::string> contents = ReadFile(path);
+    if (!contents.has_value()) {
+      ++invalid;
+      continue;
+    }
+    absl::StatusOr<corpus_type> parsed =
+        fixture_driver_->ParseRawBytes(*contents);
+    if (!parsed.ok()) {
+      ++invalid;
+      absl::FPrintF(GetStderr(), "[!] Invalid raw input file %s: %s\n", path,
+                    parsed.status().message());
+      continue;
+    }
+    ++loaded;
+    consume(path, std::nullopt, Input{*std::move(parsed)});
+  }
+  if (loaded != 0 || invalid != 0) {
+    absl::FPrintF(
+        GetStderr(),
+        "[*] Loaded %d raw inputs and ignored %d invalid inputs from %s.\n",
+        loaded, invalid, dir);
+  }
+}
+
+bool FuzzTestFuzzerImpl::MinimizeCorpusForConfig(
+    const Configuration& configuration) {
+  ValidateCorpusFormatAndSeedDirs(configuration);
+  FUZZTEST_CHECK(!configuration.corpus_dir.empty())
+      << "MinimizeCorpusForConfig requires --" FUZZTEST_FLAG_PREFIX
+      << "corpus_dir.";
+  FUZZTEST_CHECK(CreateDirectory(configuration.corpus_dir))
+      << "Failed to create corpus output directory: "
+      << configuration.corpus_dir;
+
+  struct MinimizationItem {
+    Input input;
+    std::string output_bytes;
+    std::string hash;
+  };
+  std::vector<MinimizationItem> existing_items;
+  std::vector<MinimizationItem> candidate_items;
+  absl::flat_hash_set<std::string> seen_existing_hashes;
+  absl::flat_hash_set<std::string> seen_candidate_hashes;
+
+  auto add_item = [&](Input input, bool is_existing) {
+    absl::StatusOr<std::string> formatted =
+        FormatCorpusInput(input.args, configuration.corpus_format);
+    if (!formatted.ok()) {
+      absl::FPrintF(GetStderr(),
+                    "[!] Skipping input that cannot be formatted: %s\n",
+                    formatted.status().message());
+      return;
+    }
+    std::string hash = Hash(*formatted);
+    if (is_existing) {
+      if (seen_existing_hashes.insert(hash).second) {
+        existing_items.push_back(MinimizationItem{
+            std::move(input), *std::move(formatted), std::move(hash)});
+      }
+    } else if (!seen_existing_hashes.contains(hash) &&
+               seen_candidate_hashes.insert(hash).second) {
+      candidate_items.push_back(MinimizationItem{
+          std::move(input), *std::move(formatted), std::move(hash)});
+    }
+  };
+
+  ForEachInputInDir(configuration.corpus_dir, configuration.corpus_format,
+                    [&](absl::string_view, std::optional<int>, Input input) {
+                      add_item(std::move(input), /*is_existing=*/true);
+                    });
+  for (const std::string& seed_dir : configuration.seed_corpus_dirs) {
+    if (seed_dir.empty()) continue;
+    ForEachInputInDir(seed_dir, configuration.corpus_format,
+                      [&](absl::string_view, std::optional<int>, Input input) {
+                        add_item(std::move(input), /*is_existing=*/false);
+                      });
+  }
+  for (corpus_type& seed : fixture_driver_->GetSeeds()) {
+    add_item(Input{std::move(seed)}, /*is_existing=*/false);
+  }
+
+  auto sort_by_size_then_hash = [](const MinimizationItem& a,
+                                   const MinimizationItem& b) {
+    if (a.output_bytes.size() != b.output_bytes.size()) {
+      return a.output_bytes.size() < b.output_bytes.size();
+    }
+    return a.hash < b.hash;
+  };
+  std::sort(existing_items.begin(), existing_items.end(),
+            sort_by_size_then_hash);
+  std::sort(candidate_items.begin(), candidate_items.end(),
+            sort_by_size_then_hash);
+
+  const absl::Duration time_limit_per_test =
+      configuration.GetTimeLimitPerTest();
+  if (time_limit_per_test != absl::InfiniteDuration()) {
+    time_limit_ = absl::Now() + time_limit_per_test;
+  }
+
+  // Minimize for code coverage rather than CMP/stack hill-climbing stepping
+  // stones, matching libFuzzer `-merge=1` and Centipede minimization.
+  struct ScopedMinimizationState {
+    bool& ignore_cmp;
+    bool prev_ignore_cmp;
+    Runtime& runtime;
+    bool prev_terminate_on_non_fatal;
+    ~ScopedMinimizationState() {
+      ignore_cmp = prev_ignore_cmp;
+      runtime.SetShouldTerminateOnNonFatalFailure(prev_terminate_on_non_fatal);
+      // Skipping could be requested inside an input iteration, but it should
+      // not leak out of minimization and skip the GTest.
+      runtime.SetSkippingRequested(false);
+    }
+  } scoped_state{ignore_cmp_and_stack_coverage_, ignore_cmp_and_stack_coverage_,
+                 runtime_, runtime_.should_terminate_on_non_fatal_failure()};
+  ignore_cmp_and_stack_coverage_ = true;
+  runtime_.SetShouldTerminateOnNonFatalFailure(
+      !configuration.continue_after_crash);
+
+  // Pass 1: Establish baseline coverage from existing files in `corpus_dir`
+  // without rewriting or deleting them.
+  size_t num_existing_evaluated = 0;
+  for (const MinimizationItem& item : existing_items) {
+    if (ShouldStop()) {
+      absl::FPrintF(
+          GetStderr(),
+          "[!] Corpus minimization stopped early before evaluating all "
+          "baseline inputs; leaving %s unchanged.\n",
+          configuration.corpus_dir);
+      return false;
+    }
+    RunOneInput(item.input);
+    ++num_existing_evaluated;
+    if (runtime_.external_failure_detected() &&
+        !configuration.continue_after_crash) {
+      return false;
+    }
+  }
+
+  // Pass 2: Evaluate candidates in ascending `(size, hash)` order and write
+  // only those that add new coverage.
+  std::vector<const MinimizationItem*> selected_candidates;
+  size_t num_candidates_evaluated = 0;
+  size_t bytes_written = 0;
+  for (const MinimizationItem& item : candidate_items) {
+    if (ShouldStop()) {
+      absl::FPrintF(
+          GetStderr(),
+          "[!] Corpus minimization stopped early before evaluating all "
+          "candidate inputs; leaving %s unchanged.\n",
+          configuration.corpus_dir);
+      return false;
+    }
+    RunResult run_result = RunOneInput(item.input);
+    ++num_candidates_evaluated;
+    if (runtime_.external_failure_detected()) {
+      if (!configuration.continue_after_crash) return false;
+      continue;
+    }
+    if (run_result.new_coverage) {
+      selected_candidates.push_back(&item);
+    }
+  }
+  if (ShouldStop()) {
+    absl::FPrintF(
+        GetStderr(),
+        "[!] Corpus minimization stopped early before writing minimized "
+        "inputs; leaving %s unchanged.\n",
+        configuration.corpus_dir);
+    return false;
+  }
+
+  size_t num_written = 0;
+  bool write_failed = false;
+  for (const MinimizationItem* item : selected_candidates) {
+    std::string out_path =
+        (std::filesystem::path(configuration.corpus_dir) / item->hash).string();
+    if (!WriteFile(out_path, item->output_bytes)) {
+      absl::FPrintF(GetStderr(),
+                    "[!] Failed to write minimized corpus file %s\n", out_path);
+      write_failed = true;
+    } else {
+      ++num_written;
+      bytes_written += item->output_bytes.size();
+    }
+  }
+  absl::FPrintF(
+      GetStderr(),
+      "[*] Corpus minimization complete: evaluated %zu existing and %zu "
+      "candidate inputs, wrote %zu new inputs (%zu bytes) to %s (edges "
+      "covered: %zu).\n",
+      num_existing_evaluated, num_candidates_evaluated, num_written,
+      bytes_written, configuration.corpus_dir,
+      corpus_coverage_.GetNumberOfCoveredEdges());
+  return !write_failed;
+}
+
 void FuzzTestFuzzerImpl::ReplayInput(absl::string_view file_path,
                                      std::optional<int> blob_idx,
                                      const Input& input) {
@@ -1719,6 +1970,22 @@ FuzzTestFuzzerImpl::TryReadCorpusFromFiles() {
 
 void FuzzTestFuzzerImpl::TryWriteCorpusFile(const Input& input) {
   if (corpus_out_dir_.empty()) return;
+  if (use_sha1_corpus_filenames_) {
+    absl::StatusOr<std::string> formatted =
+        FormatCorpusInput(input.args, corpus_out_format_);
+    if (!formatted.ok()) {
+      absl::FPrintF(GetStderr(), "[!] Failed to format corpus input: %s\n",
+                    formatted.status().message());
+      return;
+    }
+    std::string filename =
+        (std::filesystem::path(corpus_out_dir_) / Hash(*formatted)).string();
+    if (!WriteFile(filename, *formatted)) {
+      absl::FPrintF(GetStderr(), "[!] Failed to write corpus file %s.\n",
+                    filename);
+    }
+    return;
+  }
   if (WriteDataToDir(
           SerializeIRObject(params_domain_.SerializeCorpus(input.args)),
           corpus_out_dir_)
@@ -1802,9 +2069,34 @@ bool FuzzTestFuzzerImpl::RunInUnitTestMode(const Configuration& configuration) {
       return;
     }
 
-    CorpusDatabase corpus_database(configuration);
     auto replay_input =
         absl::bind_front(&FuzzTestFuzzerImpl::ReplayInput, this);
+    if (configuration.only_replay && !configuration.corpus_dir.empty()) {
+      ValidateCorpusFormatAndSeedDirs(configuration);
+      FUZZTEST_CHECK(IsDirectory(configuration.corpus_dir))
+          << "Corpus directory does not exist or is not a directory: "
+          << configuration.corpus_dir;
+      const absl::Duration replay_timeout = configuration.GetTimeLimitPerTest();
+      const absl::Time start = absl::Now();
+      ForEachInputInDir(configuration.corpus_dir, configuration.corpus_format,
+                        replay_input, replay_timeout);
+      for (const std::string& seed_dir : configuration.seed_corpus_dirs) {
+        if (seed_dir.empty()) continue;
+        const absl::Duration elapsed = absl::Now() - start;
+        const absl::Duration remaining =
+            replay_timeout == absl::InfiniteDuration()
+                ? absl::InfiniteDuration()
+                : std::max(absl::ZeroDuration(), replay_timeout - elapsed);
+        if (remaining == absl::ZeroDuration()) break;
+        ForEachInputInDir(seed_dir, configuration.corpus_format, replay_input,
+                          remaining);
+      }
+      runtime_.SetSkippingRequested(false);
+      runtime_.SetRunMode(RunMode::kUnitTest);
+      return;
+    }
+
+    CorpusDatabase corpus_database(configuration);
     ForEachInput(corpus_database.GetRegressionInputs(test_.full_name()),
                  replay_input);
     std::vector<std::string> coverage_inputs =
@@ -1892,17 +2184,15 @@ FuzzTestFuzzerImpl::RunResult FuzzTestFuzzerImpl::RunOneInput(
 
   // Reset and observe the coverage map and start tracing in
   // the tightest scope possible. In particular, we can't include the call
-  // to GetValue in the scope as it will run user code.
-  if (execution_coverage_ != nullptr) {
-    execution_coverage_->ResetState();
-  }
+  // to GetValue or absl::Now() in the scope as they can dirty inline 8-bit
+  // counters or cmp coverage (which makes minimization flaky).
   absl::Time start = absl::Now();
   runtime_.OnTestIterationStart(start);
-  // Set tracing after absl::Now(), otherwise it will make
-  // FuzzingModeTest.MinimizesDuplicatedCorpustest flaky because
-  // randomness in absl::Now() being traced by cmp coverage.
   if (execution_coverage_ != nullptr) {
-    execution_coverage_->SetIsTracing(true);
+    execution_coverage_->ResetState();
+    if (!ignore_cmp_and_stack_coverage_) {
+      execution_coverage_->SetIsTracing(true);
+    }
   }
 
   runtime_.SetSkippingRequested(false);
@@ -1914,11 +2204,16 @@ FuzzTestFuzzerImpl::RunResult FuzzTestFuzzerImpl::RunOneInput(
   if (execution_coverage_ != nullptr) {
     execution_coverage_->SetIsTracing(false);
   }
-  const absl::Duration run_time = absl::Now() - start;
+  absl::Duration run_time = ignore_cmp_and_stack_coverage_
+                                ? absl::ZeroDuration()
+                                : absl::Now() - start;
 
   bool new_coverage = false;
-  if (execution_coverage_ != nullptr && !runtime_.skipping_requested()) {
-    new_coverage = corpus_coverage_.Update(execution_coverage_);
+  if (execution_coverage_ != nullptr && !runtime_.skipping_requested() &&
+      !(ignore_cmp_and_stack_coverage_ &&
+        runtime_.external_failure_detected())) {
+    new_coverage = corpus_coverage_.Update(
+        execution_coverage_, /*edges_only=*/ignore_cmp_and_stack_coverage_);
     stats_.max_stack_used =
         std::max(stats_.max_stack_used, execution_coverage_->MaxStackUsed());
   }
@@ -2015,7 +2310,26 @@ bool FuzzTestFuzzerImpl::RunInFuzzingMode(int* /*argc*/, char*** /*argv*/,
 
     PRNG prng(seed_sequence_);
 
-    if (MinimizeCorpusIfInMinimizationMode(prng)) {
+    if (!configuration.corpus_dir.empty()) {
+      for (const char* var :
+           {"FUZZTEST_TESTSUITE_OUT_DIR", "FUZZTEST_TESTSUITE_IN_DIR",
+            "FUZZTEST_MINIMIZE_TESTSUITE_DIR"}) {
+        if (std::getenv(var) != nullptr) {
+          absl::FPrintF(GetStderr(),
+                        "[!] Ignoring %s when --" FUZZTEST_FLAG_PREFIX
+                        "corpus_dir is set.\n",
+                        var);
+        }
+      }
+    }
+
+    if (configuration.minimize_corpus) {
+      success = MinimizeCorpusForConfig(configuration);
+      return;
+    }
+
+    if (configuration.corpus_dir.empty() &&
+        MinimizeCorpusIfInMinimizationMode(prng)) {
       absl::FPrintF(
           GetStderr(),
           "[*] Selected %d corpus inputs in minimization mode - exiting.\n",
@@ -2024,10 +2338,38 @@ bool FuzzTestFuzzerImpl::RunInFuzzingMode(int* /*argc*/, char*** /*argv*/,
       return;
     }
 
-    CorpusDatabase corpus_database(configuration);
-    PopulateFromSeeds(
-        corpus_database.GetCoverageInputsIfAny(test_.full_name()));
-    InitializeCorpus(prng);
+    if (!configuration.corpus_dir.empty()) {
+      ValidateCorpusFormatAndSeedDirs(configuration);
+      FUZZTEST_CHECK(CreateDirectory(configuration.corpus_dir))
+          << "Failed to create corpus directory: " << configuration.corpus_dir;
+      corpus_out_dir_ = configuration.corpus_dir;
+      corpus_out_format_ = configuration.corpus_format;
+      use_sha1_corpus_filenames_ = true;
+      ForEachInputInDir(
+          configuration.corpus_dir, configuration.corpus_format,
+          [this](absl::string_view, std::optional<int>, Input input) {
+            TrySampleAndUpdateInMemoryCorpus(std::move(input),
+                                             /*write_to_file=*/false);
+          });
+      for (const std::string& seed_dir : configuration.seed_corpus_dirs) {
+        if (seed_dir.empty()) continue;
+        ForEachInputInDir(
+            seed_dir, configuration.corpus_format,
+            [this](absl::string_view, std::optional<int>, Input input) {
+              TrySampleAndUpdateInMemoryCorpus(std::move(input),
+                                               /*write_to_file=*/true);
+            });
+      }
+      PopulateFromSeeds(/*corpus_files=*/{});
+      if (corpus_.empty()) {
+        TrySampleAndUpdateInMemoryCorpus(Input{params_domain_.Init(prng)});
+      }
+    } else {
+      CorpusDatabase corpus_database(configuration);
+      PopulateFromSeeds(
+          corpus_database.GetCoverageInputsIfAny(test_.full_name()));
+      InitializeCorpus(prng);
+    }
 
     FUZZTEST_CHECK(!corpus_.empty())
         << "No seed input coverage registered. Test function "
