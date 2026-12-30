@@ -100,13 +100,6 @@ struct SanCovRuntimeRawFeatureParts SanCovRuntimeGetRawFeatures(void) {
           fuzztest::internal::sancov_state->g_features.size()};
 }
 
-struct SanCovRuntimeRawFeatureParts SanCovRuntimeGetCoverage(
-    bool reject_input) {
-  SanCovRuntimePostProcessCoverage(reject_input);
-
-  return SanCovRuntimeGetRawFeatures();
-}
-
 void SanCovRuntimeConvertToEngineFeatures(uint64_t* features,
                                           size_t num_features) {
   using ::fuzztest::internal::feature_domains::Domain;

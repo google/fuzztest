@@ -15,13 +15,6 @@
 use engine::{CoverageDomainRegistry, FeedbackSink};
 use std::sync::{Mutex, MutexGuard};
 
-#[cfg(test)]
-#[repr(C)]
-struct SanCovRuntimeRawFeatureParts {
-    ptr: *const u64,
-    size: usize,
-}
-
 /// Serializes the calls of this crate into the SanitizerCoverage runtime. The runtime keeps the
 /// coverage that it collects in process-wide state, and expects one call at a time to process it.
 ///
@@ -31,8 +24,8 @@ struct SanCovRuntimeRawFeatureParts {
 /// adds the same few features to every execution.
 // Safety invariant: this crate calls `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`,
 // `SanCovRuntimeClearCoverage`, `SanCovRuntimeEmitFeatures`, and (in tests)
-// `SanCovRuntimeGetCoverage` only while it holds this lock. Their declarations are private to this
-// module.
+// `SanCovRuntimePostProcessCoverage` only while it holds this lock. Their declarations are private
+// to this module.
 static RUNTIME: Mutex<()> = Mutex::new(());
 
 /// Waits until no other thread is inside a call of this crate into the runtime.
@@ -43,19 +36,18 @@ static RUNTIME: Mutex<()> = Mutex::new(());
 /// already initialized. While the returned guard is alive, no concurrent or reentrant call in this
 /// process runs any unsynchronized `SanCovRuntime*` function (`SanCovRuntimeBeginExecution`,
 /// `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`, `SanCovRuntimePostProcessCoverage`,
-/// `SanCovRuntimeEmitFeatures`, `SanCovRuntimeGetCoverage`, `SanCovRuntimeGetRawFeatures`, or
-/// `SanCovRuntimeGetCmpData`):
+/// `SanCovRuntimeEmitFeatures`, `SanCovRuntimeGetRawFeatures`, or `SanCovRuntimeGetCmpData`):
 ///
 /// * Per `std::sync::Mutex::lock`, neither another thread nor a reentrant call on the current
 ///   thread can acquire `RUNTIME` while the guard is held (re-locking deadlocks or panics without
 ///   acquiring the lock; panicking across an `extern "C"` boundary aborts).
 /// * By `RUNTIME`'s safety invariant and the private FFI declarations, this crate calls those
-///   functions only while holding `RUNTIME` (and never declares `SanCovRuntimePostProcessCoverage`,
-///   `SanCovRuntimeGetRawFeatures`, or `SanCovRuntimeGetCmpData`).
+///   functions only while holding `RUNTIME` (and never declares `SanCovRuntimeGetRawFeatures` or
+///   `SanCovRuntimeGetCmpData`).
 /// * Nothing else in a Rust FuzzTest binary calls them or registers a
 ///   `SanCovRuntimeStackLimitCallback` that re-enters them during `SanCovRuntimeEndExecution` or
-///   `SanCovRuntimeGetCoverage`: the engine does not know about the SanitizerCoverage runtime, and
-///   the runtime starts no thread.
+///   `SanCovRuntimePostProcessCoverage`: the engine does not know about the SanitizerCoverage
+///   runtime, and the runtime starts no thread.
 fn lock_runtime() -> MutexGuard<'static, ()> {
     // Outside the unit tests only foreign code runs while the lock is held, and it does not
     // panic, so the lock is not poisoned.
@@ -174,9 +166,8 @@ pub fn emit_coverage_features(feedback: &FeedbackSink) {
 
 // SAFETY: `:sancov_runtime` in `cc_deps` defines these functions with C linkage:
 // `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`, and
-// (in tests) `SanCovRuntimeSetCurrentThreadTraced` and `SanCovRuntimeGetCoverage` with the
-// signatures of `framework_shared/sancov_runtime.h` (where `SanCovRuntimeRawFeatureParts` has the
-// `#[repr(C)]` layout of the C struct of the same name), and `__sanitizer_cov_trace_const_cmp1`
+// (in tests) `SanCovRuntimeSetCurrentThreadTraced` and `SanCovRuntimePostProcessCoverage` with the
+// signatures of `framework_shared/sancov_runtime.h`, and `__sanitizer_cov_trace_const_cmp1`
 // with the signature of the SanitizerCoverage interface. `SanCovRuntimeSetCurrentThreadTraced`
 // only reads and writes the calling thread's zero-initialized POD thread-local boolean
 // (`tls.traced`) and accesses no shared state, so it is sound to call from safe code on any
@@ -189,7 +180,7 @@ unsafe extern "C" {
     /// The caller must ensure that `SanCovRuntimeInitialize` has completed (runs before `main` via
     /// `sancov_state_manager`) and that, until this function returns, no concurrent call runs
     /// `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
-    /// `SanCovRuntimePostProcessCoverage`, `SanCovRuntimeEmitFeatures`, `SanCovRuntimeGetCoverage`,
+    /// `SanCovRuntimePostProcessCoverage`, `SanCovRuntimeEmitFeatures`,
     /// `SanCovRuntimeGetRawFeatures`, or `SanCovRuntimeGetCmpData`: they access unsynchronized
     /// process-wide coverage state (counters, bitsets, and TLS).
     fn SanCovRuntimeBeginExecution(full_clear: bool);
@@ -200,7 +191,7 @@ unsafe extern "C" {
     /// `sancov_state_manager`) and that, until this function returns, neither a concurrent call
     /// nor a reentrant call from any registered `SanCovRuntimeStackLimitCallback` runs
     /// `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
-    /// `SanCovRuntimePostProcessCoverage`, `SanCovRuntimeEmitFeatures`, `SanCovRuntimeGetCoverage`,
+    /// `SanCovRuntimePostProcessCoverage`, `SanCovRuntimeEmitFeatures`,
     /// `SanCovRuntimeGetRawFeatures`, or `SanCovRuntimeGetCmpData`: they access unsynchronized
     /// process-wide coverage state (`g_features`, `metadata.cmp_data`, and counters).
     fn SanCovRuntimeEndExecution(reject_input: bool);
@@ -210,7 +201,7 @@ unsafe extern "C" {
     /// The caller must ensure that `SanCovRuntimeInitialize` has completed (runs before `main` via
     /// `sancov_state_manager`) and that, until this function returns, no concurrent call runs
     /// `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`, `SanCovRuntimeClearCoverage`,
-    /// `SanCovRuntimePostProcessCoverage`, `SanCovRuntimeEmitFeatures`, `SanCovRuntimeGetCoverage`,
+    /// `SanCovRuntimePostProcessCoverage`, `SanCovRuntimeEmitFeatures`,
     /// `SanCovRuntimeGetRawFeatures`, or `SanCovRuntimeGetCmpData`: they access unsynchronized
     /// process-wide coverage state (counters, bitsets, and TLS).
     fn SanCovRuntimeClearCoverage(full_clear: bool);
@@ -219,7 +210,7 @@ unsafe extern "C" {
     ///
     /// The same as for `SanCovRuntimeEndExecution`.
     #[cfg(test)]
-    fn SanCovRuntimeGetCoverage(reject_input: bool) -> SanCovRuntimeRawFeatureParts;
+    fn SanCovRuntimePostProcessCoverage(reject_input: bool);
 
     // Exposed only for testing purposes.
     #[cfg(test)]
@@ -270,7 +261,7 @@ unsafe extern "C" {
     ///   thread (from within `sink`'s `EmitCoverageFeatures` callback) runs
     ///   `SanCovRuntimeEmitFeatures`, `SanCovRuntimeBeginExecution`, `SanCovRuntimeEndExecution`,
     ///   `SanCovRuntimeClearCoverage`, `SanCovRuntimePostProcessCoverage`,
-    ///   `SanCovRuntimeGetCoverage`, `SanCovRuntimeGetRawFeatures`, or `SanCovRuntimeGetCmpData`:
+    ///   `SanCovRuntimeGetRawFeatures`, or `SanCovRuntimeGetCmpData`:
     ///   they access or rewrite the unsynchronized `sancov_state->g_features` array, which would
     ///   race with or invalidate the view passed to `EmitCoverageFeatures`.
     ///
@@ -290,8 +281,8 @@ mod test {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     // Serializes all tests in this module across `libtest` worker threads so coverage hooks on one
-    // test thread cannot pollute `SanCovRuntimeClearCoverage` / `SanCovRuntimeGetCoverage` or
-    // `begin_execution` / `ExecutionGuard::end` on another. Acquired before `lock_runtime()`.
+    // test thread cannot pollute `SanCovRuntimeClearCoverage` / `SanCovRuntimePostProcessCoverage`
+    // or `begin_execution` / `ExecutionGuard::end` on another. Acquired before `lock_runtime()`.
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
     // These tests call the runtime directly, and hold `RUNTIME` from before the coverage is
@@ -302,33 +293,35 @@ mod test {
     fn should_collect_features_from_sancov_callback() {
         let _serial =
             TEST_SERIAL.lock().expect("a previous test panicked while holding TEST_SERIAL");
-        let _runtime = lock_runtime();
-        // SAFETY: `_runtime` is alive until the end of the test, as in `prepare_coverage`.
-        unsafe { SanCovRuntimeClearCoverage(true) };
+        {
+            let _runtime = lock_runtime();
+            // SAFETY: `_runtime` is alive until the end of the block, as in `prepare_coverage`.
+            unsafe { SanCovRuntimeClearCoverage(true) };
 
-        __sanitizer_cov_trace_const_cmp1(1, 1);
+            __sanitizer_cov_trace_const_cmp1(1, 1);
 
-        // SAFETY: `_runtime` is alive until the end of the test, as in `prepare_coverage`.
-        let features = unsafe { SanCovRuntimeGetCoverage(false) };
-        expect_false!(features.ptr.is_null());
-        expect_gt!(features.size, 0);
+            // SAFETY: `_runtime` is alive until the end of the block, as in `prepare_coverage`.
+            unsafe { SanCovRuntimePostProcessCoverage(false) };
+        }
+        expect_gt!(emit_and_count_features(), 0);
     }
 
     #[gtest]
     fn should_not_collect_features_from_empty_user_code() {
         let _serial =
             TEST_SERIAL.lock().expect("a previous test panicked while holding TEST_SERIAL");
-        let _runtime = lock_runtime();
-        // SAFETY: `_runtime` is alive until the end of the test, as in `prepare_coverage`.
-        unsafe { SanCovRuntimeClearCoverage(true) };
+        {
+            let _runtime = lock_runtime();
+            // SAFETY: `_runtime` is alive until the end of the block, as in `prepare_coverage`.
+            unsafe { SanCovRuntimeClearCoverage(true) };
 
-        // An execution where sancov hooks such as
-        // `__sanitizer_cov_trace_const_cmp1` are not called.
+            // An execution where sancov hooks such as
+            // `__sanitizer_cov_trace_const_cmp1` are not called.
 
-        // SAFETY: `_runtime` is alive until the end of the test, as in `prepare_coverage`.
-        let features = unsafe { SanCovRuntimeGetCoverage(false) };
-        expect_false!(features.ptr.is_null());
-        expect_eq!(features.size, 0);
+            // SAFETY: `_runtime` is alive until the end of the block, as in `prepare_coverage`.
+            unsafe { SanCovRuntimePostProcessCoverage(false) };
+        }
+        expect_eq!(emit_and_count_features(), 0);
     }
 
     #[gtest]
@@ -337,21 +330,22 @@ mod test {
             TEST_SERIAL.lock().expect("a previous test panicked while holding TEST_SERIAL");
         let x = std::env::args().count();
 
-        let _runtime = lock_runtime();
-        // SAFETY: `_runtime` is alive until the end of the test, as in `prepare_coverage`.
-        unsafe { SanCovRuntimeClearCoverage(true) };
-
         {
-            // An LLVM trace cmp callback is expected to be instrumented here.
-            if x == 2 {
-                std::hint::black_box(2); // To prevent dead code elimination.
-            }
-        }
+            let _runtime = lock_runtime();
+            // SAFETY: `_runtime` is alive until the end of the block, as in `prepare_coverage`.
+            unsafe { SanCovRuntimeClearCoverage(true) };
 
-        // SAFETY: `_runtime` is alive until the end of the test, as in `prepare_coverage`.
-        let features = unsafe { SanCovRuntimeGetCoverage(false) };
-        expect_false!(features.ptr.is_null());
-        expect_gt!(features.size, 0);
+            {
+                // An LLVM trace cmp callback is expected to be instrumented here.
+                if x == 2 {
+                    std::hint::black_box(2); // To prevent dead code elimination.
+                }
+            }
+
+            // SAFETY: `_runtime` is alive until the end of the block, as in `prepare_coverage`.
+            unsafe { SanCovRuntimePostProcessCoverage(false) };
+        }
+        expect_gt!(emit_and_count_features(), 0);
     }
 
     struct RestoreTraced(bool);
@@ -389,12 +383,15 @@ mod test {
         probe.feature_count
     }
 
-    fn post_process_and_count_raw_features() -> usize {
-        let _runtime = lock_runtime();
-        // SAFETY: `_runtime` stays alive until the call returns, so by `lock_runtime`'s
-        // safety-usable invariant no concurrent call runs any unsynchronized `SanCovRuntime*`
-        // function.
-        unsafe { SanCovRuntimeGetCoverage(/* reject_input= */ false) }.size
+    fn post_process_and_count_features() -> usize {
+        {
+            let _runtime = lock_runtime();
+            // SAFETY: `_runtime` stays alive until the call returns, so by `lock_runtime`'s
+            // safety-usable invariant no concurrent call runs any unsynchronized `SanCovRuntime*`
+            // function.
+            unsafe { SanCovRuntimePostProcessCoverage(/* reject_input= */ false) };
+        }
+        emit_and_count_features()
     }
 
     #[gtest]
@@ -416,7 +413,7 @@ mod test {
 
         // Tracing must stay suppressed after `trace_execution` returns.
         __sanitizer_cov_trace_const_cmp1(2, 2);
-        expect_eq!(post_process_and_count_raw_features(), 0);
+        expect_eq!(post_process_and_count_features(), 0);
 
         // Unwinding out of `trace_execution` must disable tracing, discard collected coverage, and
         // clear bitsets so they do not leak into a subsequent `ThreadLocalOnly` cycle.
@@ -432,7 +429,7 @@ mod test {
         expect_eq!(emit_and_count_features(), 0);
 
         crate::prepare_coverage(ClearScope::ThreadLocalOnly);
-        expect_eq!(post_process_and_count_raw_features(), 0);
+        expect_eq!(post_process_and_count_features(), 0);
 
         // `trace_execution` with `ClearScope::ThreadLocalOnly` also manages tracing and emits
         // coverage collected during the closure.
@@ -455,14 +452,14 @@ mod test {
         __sanitizer_cov_trace_const_cmp1(10, 10);
         SanCovRuntimeSetCurrentThreadTraced(false);
         crate::prepare_coverage(ClearScope::ThreadLocalOnly);
-        expect_gt!(post_process_and_count_raw_features(), 0);
+        expect_gt!(post_process_and_count_features(), 0);
 
         // `ClearScope::Full` clears previously dirtied global comparison bitsets.
         SanCovRuntimeSetCurrentThreadTraced(true);
         __sanitizer_cov_trace_const_cmp1(11, 11);
         SanCovRuntimeSetCurrentThreadTraced(false);
         crate::prepare_coverage(ClearScope::Full);
-        expect_eq!(post_process_and_count_raw_features(), 0);
+        expect_eq!(post_process_and_count_features(), 0);
     }
 
     const MAX_TEST_COVERAGE_DOMAINS: usize = 100;
