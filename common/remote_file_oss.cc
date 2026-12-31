@@ -125,12 +125,16 @@ class LocalRemoteFile : public RemoteFile {
 
   absl::Status Read(ByteArray &ba) {
     // Compute the file size as a difference between the end and start offsets.
-    if (std::fseek(file_, 0, SEEK_END), 0 != 0) {
+    if (std::fseek(file_, 0, SEEK_END) != 0) {
       return absl::UnknownError(absl::StrCat("fseek() failed on path: ", path_,
                                              ": ", std::strerror(errno)));
     }
     const auto file_size = std::ftell(file_);
-    if (std::fseek(file_, 0, SEEK_SET), 0) {
+    if (file_size < 0) {
+      return absl::UnknownError(absl::StrCat("ftell() failed on path: ", path_,
+                                             ": ", std::strerror(errno)));
+    }
+    if (std::fseek(file_, 0, SEEK_SET) != 0) {
       return absl::UnknownError(absl::StrCat("fseek() failed on path: ", path_,
                                              ": ", std::strerror(errno)));
     }
@@ -363,15 +367,19 @@ absl::StatusOr<int64_t> RemoteFileGetSize(std::string_view path) {
                      ", errno: ", std::strerror(errno)));
   }
   if (std::fseek(f, 0, SEEK_END) != 0) {
+    const int saved_errno = errno;
+    std::fclose(f);
     return absl::UnknownError(
         absl::StrCat("fseek() failed, path: ", std::string(path),
-                     ", errno: ", std::strerror(errno)));
+                     ", errno: ", std::strerror(saved_errno)));
   }
   const auto sz = std::ftell(f);
   if (sz == -1L) {
+    const int saved_errno = errno;
+    std::fclose(f);
     return absl::UnknownError(
         absl::StrCat("ftell() failed, path: ", std::string(path),
-                     ", errno: ", std::strerror(errno)));
+                     ", errno: ", std::strerror(saved_errno)));
   }
   std::fclose(f);
   return sz;
