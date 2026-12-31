@@ -142,5 +142,18 @@ TEST(InTestGrammar, InGrammarCorpusSerializesCorpusAndParsesCorpusCorrectly) {
   }
 }
 
+TEST(InTestGrammar, ParseCorpusRejectsOutOfRangeChildrenType) {
+  auto domain = InJsonGrammar();
+  // The second sub selects the alternative of `ASTNode::children`, which has
+  // only three.
+  for (const char* corpus :
+       {"FUZZTESTv1 sub { i: 0 } sub { i: 3 } sub { }",
+        "FUZZTESTv1 sub { i: 0 } sub { i: 18446744073709551615 } sub { }"}) {
+    auto ir_object = internal::ParseIRObject(corpus);
+    ASSERT_TRUE(ir_object.has_value()) << corpus;
+    EXPECT_FALSE(domain.ParseCorpus(*ir_object).has_value()) << corpus;
+  }
+}
+
 }  // namespace
 }  // namespace fuzztest
