@@ -15,6 +15,7 @@
 // Tests of character and string domains.
 
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <optional>
@@ -178,7 +179,7 @@ TEST(Domain, Utf8StringUsesDictionary) {
   auto domain = Utf8String();
   internal::TablesOfRecentCompares cmp_tables;
   // Fill the table with the same entry.
-  for (int i = 0; i < cmp_tables.GetMutable<0>().kTableSize; ++i) {
+  for (size_t i = 0; i < cmp_tables.GetMutable<0>().kTableSize; ++i) {
     cmp_tables.GetMutable<0>().Insert(reinterpret_cast<const uint8_t*>("abcd"),
                                       reinterpret_cast<const uint8_t*>("1234"),
                                       4);
@@ -205,7 +206,7 @@ TEST(Domain, AsciiStringUsesDictionary) {
   auto domain = AsciiString();
   internal::TablesOfRecentCompares cmp_tables;
   // Fill the table with the same entry.
-  for (int i = 0; i < cmp_tables.GetMutable<0>().kTableSize; ++i) {
+  for (size_t i = 0; i < cmp_tables.GetMutable<0>().kTableSize; ++i) {
     cmp_tables.GetMutable<0>().Insert(reinterpret_cast<const uint8_t*>("abcd"),
                                       reinterpret_cast<const uint8_t*>("1234"),
                                       4);

@@ -184,7 +184,7 @@ TEST(ConstructorOf, WorksWithTemplatedConstructors) {
   auto domain = ConstructorOf<HasTemplatedConstructor>(a, a, a, a, a, a, a, a,
                                                        a, a, a, a, a, a, a, a);
   Value value(domain, bitgen);
-  const uint32_t initial_sum = value.user_value.sum();
+  const int initial_sum = value.user_value.sum();
   while (value.user_value.sum() == initial_sum) {
     value.Mutate(domain, bitgen, {}, false);
   }
@@ -331,8 +331,8 @@ TEST(VariantOf, ShrinkingPreservesActiveAlternative) {
        i < IterationsToHitAll(/*num_cases=*/1, /*hit_probability=*/0.1); ++i) {
     Value value = initial;
     value.Mutate(domain, bitgen, {}, /*only_shrink=*/true);
-    ASSERT_EQ(value.user_value.index(), 1) << "iteration " << i;
-    ASSERT_LE(std::get<1>(value.user_value).size(), 16) << "iteration " << i;
+    ASSERT_EQ(value.user_value.index(), 1u) << "iteration " << i;
+    ASSERT_LE(std::get<1>(value.user_value).size(), 16u) << "iteration " << i;
   }
 
   // Verify shrinking delegates to the active inner domain until empty while
@@ -343,7 +343,7 @@ TEST(VariantOf, ShrinkingPreservesActiveAlternative) {
        steps < kMaxSteps && !std::get<1>(value.user_value).empty(); ++steps) {
     const size_t prev_size = std::get<1>(value.user_value).size();
     value.Mutate(domain, bitgen, {}, /*only_shrink=*/true);
-    ASSERT_EQ(value.user_value.index(), 1) << "step " << steps;
+    ASSERT_EQ(value.user_value.index(), 1u) << "step " << steps;
     ASSERT_LE(std::get<1>(value.user_value).size(), prev_size)
         << "step " << steps;
   }

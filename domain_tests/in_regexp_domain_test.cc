@@ -39,7 +39,7 @@ TEST(InRegexp, InitGenerateDifferentValidAndShortValues) {
   absl::BitGen bitgen;
   static constexpr struct {
     const char* regexp_to_test;
-    int n_unique_value;
+    size_t n_unique_value;
     int expected_average_size;
   } kTestCases[] = {
       {"a\\w*b", 300, 6},
@@ -78,7 +78,7 @@ TEST(InRegexp, MutationGeneratesDifferentValidValues) {
   absl::BitGen bitgen;
   static constexpr struct {
     const char* regexp_to_test;
-    int n_unique_value;
+    size_t n_unique_value;
   } kTestCases[] = {
       {"", 1},
       {"aa[ab]b", 2},
@@ -118,7 +118,7 @@ TEST(InRegexp, MutatingRepetitionCanIncreaseAndDecreaseLength) {
     val.corpus_value = domain.FromValue("aaaaa").value();
     val.Mutate(domain, bitgen, {}, false);
     size_t size_after_mutation = val.user_value.size();
-    ASSERT_LT(size_after_mutation, 7) << val.user_value;
+    ASSERT_LT(size_after_mutation, 7u) << val.user_value;
     ++size_histogram[size_after_mutation];
   }
 
@@ -139,8 +139,8 @@ TEST(InRegexp, OnlyShrinkFindsDifferentValueWithMinimalLength) {
   absl::BitGen bitgen;
   static constexpr struct {
     const char* regexp_to_test;
-    int expected_length;
-    int unique_num;
+    size_t expected_length;
+    size_t unique_num;
     bool min_path_length_equal_min_string_length;
   } kTestCases[] = {
       {"a(c|d)+(e|f)+b", 4, 4, true},

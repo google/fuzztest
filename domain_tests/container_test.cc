@@ -267,7 +267,7 @@ TEST(ContainerTest, WithSoftMaxSizeMutationDoesNotGrowIfSizeExceedsLimit) {
 
   for (int i = 0; i < 100; ++i) {
     val.Mutate(domain_soft, bitgen, /*metadata=*/{}, /*only_shrink=*/false);
-    EXPECT_LE(val.user_value.size(), 3);
+    EXPECT_LE(val.user_value.size(), 3u);
   }
 }
 
@@ -343,7 +343,7 @@ TEST(Container, ValidatesMemoryDictionaryMutationForInnerDomain) {
                                                    {10, 11, 12, 13},
                                                    {17, 31, 113, 71}};
   // Fill the table with the same entries repeatly.
-  for (int i = 0; i < cmp_tables.GetMutable<0>().kTableSize; ++i) {
+  for (size_t i = 0; i < cmp_tables.GetMutable<0>().kTableSize; ++i) {
     cmp_tables.GetMutable<0>().Insert(cmp_entries[0].data(),
                                       cmp_entries[1].data(), 4);
     cmp_tables.GetMutable<0>().Insert(cmp_entries[2].data(),
@@ -413,7 +413,7 @@ TEST(ContainerTest, SequenceInitWithTraversalCtxUpdatesInitBudget) {
       Value<decltype(domain)>::BuildWithTraversalCtx(domain, prng, state);
 
   ASSERT_OK(val.status());
-  EXPECT_EQ(val->user_value.size(), 3);
+  EXPECT_EQ(val->user_value.size(), 3u);
   // 1 (root) + 3 (elements) = 4 decrements
   EXPECT_EQ(state.init_budget, 6);
 }

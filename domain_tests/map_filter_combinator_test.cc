@@ -416,7 +416,8 @@ TEST(FlatMap, MutationAcceptsChangingDomains) {
     domain.Mutate(mutated, bitgen, {}, false);
   }
   EXPECT_EQ(domain.GetValue(mutated).size(),
-            std::get<FlatMapDomain::kInputCorpusValsOffset>(mutated));
+            static_cast<size_t>(
+                std::get<FlatMapDomain::kInputCorpusValsOffset>(mutated)));
 }
 
 TEST(FlatMap, MutationAcceptsShrinkingOutputDomains) {

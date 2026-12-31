@@ -281,7 +281,8 @@ template <typename Domain>
 Value(Domain&, absl::BitGenRef) -> Value<Domain>;
 
 template <typename Domain>
-auto GenerateValues(Domain domain, int num_seeds = 10, int num_mutations = 100,
+auto GenerateValues(Domain domain, size_t num_seeds = 10,
+                    size_t num_mutations = 100,
                     const domain_implementor::MutationMetadata& metadata = {},
                     bool only_shrink = false) {
   absl::BitGen bitgen;
@@ -315,7 +316,7 @@ auto GenerateValues(Domain domain, int num_seeds = 10, int num_mutations = 100,
 
 template <typename Domain>
 auto GenerateNonUniqueValues(
-    Domain domain, int num_seeds = 10, int num_mutations = 100,
+    Domain domain, size_t num_seeds = 10, size_t num_mutations = 100,
     const domain_implementor::MutationMetadata& metadata = {},
     bool only_shrink = false) {
   absl::BitGen bitgen;

@@ -89,7 +89,7 @@ TEST(ArbitraryByteTest, RepeatedMutationYieldsEveryValue) {
   // Verify every value appears.
   auto values = MutateUntilFoundN(domain, 256);
   VerifyRoundTripThroughConversion(values, domain);
-  EXPECT_EQ(values.size(), 256);
+  EXPECT_EQ(values.size(), 256u);
 }
 
 TEST(ArbitraryByteTest, InitGeneratesSeeds) {
@@ -154,7 +154,7 @@ TYPED_TEST(CompoundTypeTest, Arbitrary) {
   VerifyRoundTripThroughConversion(values, domain);
   // Just make sure we can find 100 different objects.
   // No need to look into their actual values.
-  EXPECT_EQ(values.size(), 100);
+  EXPECT_EQ(values.size(), 100u);
 }
 
 TYPED_TEST(CompoundTypeTest, InitGeneratesSeeds) {
@@ -424,8 +424,8 @@ TEST(ArbitraryDurationTest, ValidatesGetSecondsResults) {
 }
 
 TEST(ArbitraryDurationTest, ValidatesGetTicksResults) {
-  EXPECT_EQ(internal::GetTicks(internal::MakeDuration(100, 200)), 200);
-  EXPECT_EQ(internal::GetTicks(internal::MakeDuration(-100, 200)), 200);
+  EXPECT_EQ(internal::GetTicks(internal::MakeDuration(100, 200)), 200u);
+  EXPECT_EQ(internal::GetTicks(internal::MakeDuration(-100, 200)), 200u);
   EXPECT_EQ(internal::GetTicks(internal::MakeDuration(
                 std::numeric_limits<int64_t>::min(), 3'999'999'999u)),
             3'999'999'999u);

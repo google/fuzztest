@@ -96,6 +96,12 @@ cc_library(
 cc_test(
     name = "fuzztest_macros_test",
     srcs = ["fuzztest_macros_test.cc"],
+    # Catch -Wsign-compare regressions in public macro headers for downstream
+    # builds with the warning enabled (e.g. Chromium, https://crbug.com/527094632).
+    copts = [
+        "-Wsign-compare",
+        "-Werror=sign-compare",
+    ],
     deps = [
         ":fuzztest_macros",
         "@abseil-cpp//absl/status",
