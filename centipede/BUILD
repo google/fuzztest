@@ -1534,6 +1534,7 @@ cc_test(
         ":centipede_callbacks",
         ":environment",
         ":minimize_crash",
+        ":mutation_data",
         ":runner_result",
         ":stop",
         "@abseil-cpp//absl/base:nullability",

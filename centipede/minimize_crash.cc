@@ -89,11 +89,16 @@ void MinimizeCrashInOneThread(const Environment& env,
   auto callbacks = scoped_callback.callbacks();
   BatchResult batch_result;
 
-  size_t num_batches = env.num_runs / env.batch_size;
-  for (size_t i = 0; i < num_batches; ++i) {
+  const size_t max_attempts = std::max<size_t>(1, env.replay_crash_attempts);
+  // The budget of inputs to execute. Mutants that are skipped also count
+  // against the budget, so that the loop ends even when nothing is executed.
+  size_t remaining_runs = env.num_runs;
+  // The inputs of a batch, reused to avoid reallocation.
+  std::vector<ByteSpan> chunk;
+  for (size_t round = 0; remaining_runs > 0; ++round) {
     if (stop_condition.ShouldStop()) break;
     FUZZTEST_LOG_EVERY_POW_2(INFO)
-        << "[" << i << "] Minimizing... Interrupt to stop";
+        << "[" << round << "] Minimizing... Interrupt to stop";
 
     const auto crashers = state.GetCurrentCrashers();
     FUZZTEST_CHECK(!crashers.empty());
@@ -120,29 +125,62 @@ void MinimizeCrashInOneThread(const Environment& env,
     }
 
     if (smaller_mutants.empty()) {
-      continue;
+      FUZZTEST_LOG_EVERY_POW_2(WARNING)
+          << "[" << round << "] No mutant is smaller than the smallest known "
+          << "crasher of size " << min_known_size;
     }
 
     // Try smaller mutants first to minimize the size of the new crasher.
     std::sort(smaller_mutants.begin(), smaller_mutants.end(),
               [](const auto& a, const auto& b) { return a.size() < b.size(); });
 
-    // Execute all mutants. If a new crasher is found, add it to `state`.
-    if (callbacks->Execute(env.binary, smaller_mutants, batch_result)) {
-      continue;
+    // Execute every smaller mutant up to `max_attempts` times, in batches of at
+    // most `env.batch_size` inputs within the remaining budget. If a new
+    // crasher is found, add it to `state`.
+    size_t next_mutant_idx = 0;
+    size_t attempts_left = max_attempts;
+    while (next_mutant_idx < smaller_mutants.size() && remaining_runs > 0) {
+      if (stop_condition.ShouldStop()) break;
+      const size_t max_chunk_size = std::min(env.batch_size, remaining_runs);
+      chunk.clear();
+      while (chunk.size() < max_chunk_size &&
+             next_mutant_idx < smaller_mutants.size()) {
+        const size_t num_attempts =
+            std::min(attempts_left, max_chunk_size - chunk.size());
+        chunk.insert(chunk.end(), num_attempts,
+                     smaller_mutants[next_mutant_idx]);
+        attempts_left -= num_attempts;
+        if (attempts_left == 0) {
+          ++next_mutant_idx;
+          attempts_left = max_attempts;
+        }
+      }
+      // The inputs that are skipped in a failed batch count as well.
+      remaining_runs -= chunk.size();
+      if (callbacks->Execute(env.binary, chunk, batch_result)) {
+        continue;
+      }
+
+      if (batch_result.failure_signature() != crash_signature) {
+        continue;
+      }
+
+      size_t crash_inputs_idx = batch_result.num_outputs_read();
+      FUZZTEST_CHECK_LT(crash_inputs_idx, chunk.size());
+      const auto& new_crasher = chunk[crash_inputs_idx];
+      FUZZTEST_LOG(INFO) << "Crasher: size: " << new_crasher.size() << ": "
+                         << AsPrintableString(new_crasher, /*max_len=*/40);
+      state.AddCrasher({new_crasher.begin(), new_crasher.end()},
+                       std::move(batch_result.failure_description()));
+      break;
     }
 
-    if (batch_result.failure_signature() != crash_signature) {
-      continue;
-    }
-
-    size_t crash_inputs_idx = batch_result.num_outputs_read();
-    FUZZTEST_CHECK_LT(crash_inputs_idx, smaller_mutants.size());
-    const auto& new_crasher = smaller_mutants[crash_inputs_idx];
-    FUZZTEST_LOG(INFO) << "Crasher: size: " << new_crasher.size() << ": "
-                       << AsPrintableString(new_crasher, /*max_len=*/40);
-    state.AddCrasher({new_crasher.begin(), new_crasher.end()},
-                     std::move(batch_result.failure_description()));
+    // Charge the mutants that were not executed after the executed ones, so
+    // that a small budget goes to the executions first. A round without any
+    // mutant takes one from the budget to make progress.
+    remaining_runs -= std::min<size_t>(
+        remaining_runs,
+        mutants.empty() ? 1 : mutants.size() - smaller_mutants.size());
   }
 }
 

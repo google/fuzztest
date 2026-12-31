@@ -78,4 +78,25 @@ fuzztest::internal::ensure_empty_dir "${WD}"
 # but otherwise we risk making this test too flaky.
 fuzztest::internal::assert_regex_in_file "Crasher: size: [0-9]\{1,2\}:" "${LOG}"
 
+# Run minimization in the standalone mode (with @@) and with multiple replay
+# attempts. The batch size is one in this mode, so every attempt of replaying
+# the original crasher needs to be executed separately.
+echo -n '?f???u???z?' > "${CRASHER}"
+fuzztest::internal::ensure_empty_dir "${WD}"
+exit_code=0
+"${CENTIPEDE_BINARY}" --binary="${TARGET_BINARY} @@" --workdir="${WD}" \
+  --minimize_crash="${CRASHER}" --seed=1 --num_runs=10 \
+  --replay_crash_attempts=3 2>&1 | tee "${LOG}" || exit_code=$?
+
+# Centipede exits with 1 when no smaller crasher is found, which is fine here.
+# Any other failure, e.g. an abort, is not.
+if (( exit_code != 0 && exit_code != 1 )); then
+  die "Centipede exited with unexpected code ${exit_code}"
+fi
+
+# Check that the original crasher was replayed and the minimization started,
+# regardless of whether a smaller crasher was found.
+fuzztest::internal::assert_regex_in_file \
+  "Starting the crash minimization loop" "${LOG}"
+
 echo "PASS"

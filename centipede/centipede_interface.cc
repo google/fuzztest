@@ -124,8 +124,20 @@ void MinimizeCrash(const Environment& env,
     ScopedCentipedeCallbacks scoped_callbacks(callbacks_factory, env,
                                               stop_condition);
     CreateLocalDirRemovedAtExit(TemporaryLocalDirPath());
-    if (scoped_callbacks.callbacks()->Execute(env.binary, {crashy_input},
-                                              batch_result)) {
+    // Replay the crashy input up to `env.replay_crash_attempts` times, in
+    // batches of at most `env.batch_size` inputs, which is one when running
+    // with input wildcards.
+    bool crashed = false;
+    for (size_t attempts_left = std::max<size_t>(1, env.replay_crash_attempts);
+         attempts_left > 0 && !crashed;) {
+      if (stop_condition.ShouldStop()) return;
+      const std::vector<ByteSpan> inputs(
+          std::min(attempts_left, env.batch_size), crashy_input);
+      attempts_left -= inputs.size();
+      crashed = !scoped_callbacks.callbacks()->Execute(env.binary, inputs,
+                                                       batch_result);
+    }
+    if (!crashed) {
       FUZZTEST_LOG(ERROR) << "The original crashy input did not crash; exiting";
       stop_condition.RequestStop(EXIT_FAILURE,
                                  "The original crashy input did not crash");
