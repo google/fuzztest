@@ -133,15 +133,14 @@ class CentipedeCallbacks {
   // be linked against :centipede_runner and implement the RunnerCallbacks
   // interface as described in runner_interface.h.
   //
-  // Retrieves the first `seeds.size()` inputs (if exist) from `binary`,
-  // replacing the existing elements of `seeds`, and shrinking `seeds` if
-  // needed. Sets `num_avail_seeds` to the number of available seeds, which may
-  // be more than `seeds.size()`.
+  // Retrieves at most `max_seeds` inputs (if exist) from `binary`,
+  // replacing the existing elements of `seeds`. Sets `num_avail_seeds` to the
+  // number of available seeds, which may be more than `max_seeds`.
   //
   // Returns true on success.
-  bool GetSeedsViaExternalBinary(std::string_view binary,
-                                 size_t &num_avail_seeds,
-                                 std::vector<ByteArray> &seeds);
+  bool GetSeedsViaExternalBinary(std::string_view binary, size_t max_seeds,
+                                 size_t& num_avail_seeds,
+                                 std::vector<ByteArray>& seeds);
 
   // Uses an external binary `binary` to get the serialized test target
   // configuration. The binary should be linked against :centipede_runner and

@@ -21,6 +21,7 @@
 
 #include "gtest/gtest.h"
 #include "absl/time/time.h"
+#include "./centipede/feature.h"
 #include "./fuzztest/internal/configuration.h"
 
 namespace fuzztest::internal {
@@ -243,6 +244,24 @@ TEST(Environment, PreservesReplayAttemptsWhenExplicitlySet) {
   config.replay_crash_attempts = 5;
   env.UpdateWithTargetConfig(config);
   EXPECT_EQ(env.replay_crash_attempts, 10);
+}
+
+TEST(Environment, MakeDomainDiscardMaskRespectsCmpAndDataflowFlags) {
+  Environment env;
+  auto default_mask = env.MakeDomainDiscardMask();
+  for (const auto& domain : feature_domains::kCMPDomains) {
+    EXPECT_FALSE(default_mask.test(domain.domain_id()));
+  }
+  EXPECT_FALSE(default_mask.test(feature_domains::kDataFlow.domain_id()));
+
+  env.use_cmp_features = false;
+  env.use_dataflow_features = false;
+  auto disabled_mask = env.MakeDomainDiscardMask();
+  for (const auto& domain : feature_domains::kCMPDomains) {
+    EXPECT_TRUE(disabled_mask.test(domain.domain_id()));
+  }
+  EXPECT_TRUE(disabled_mask.test(feature_domains::kDataFlow.domain_id()));
+  EXPECT_FALSE(disabled_mask.test(feature_domains::kPCs.domain_id()));
 }
 
 }  // namespace fuzztest::internal

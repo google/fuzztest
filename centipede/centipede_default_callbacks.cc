@@ -57,9 +57,16 @@ bool CentipedeDefaultCallbacks::Execute(std::string_view binary,
 
 size_t CentipedeDefaultCallbacks::GetSeeds(size_t num_seeds,
                                            std::vector<ByteArray> &seeds) {
-  seeds.resize(num_seeds);
-  if (GetSeedsViaExternalBinary(env_.binary, num_seeds, seeds)) {
-    return num_seeds;
+  size_t num_avail_seeds = 0;
+  if (GetSeedsViaExternalBinary(env_.binary, num_seeds, num_avail_seeds,
+                                seeds)) {
+    return num_avail_seeds;
+  }
+  if (env_.fuzztest_only_minimize) {
+    seeds.clear();
+    stop_condition_.RequestStop(
+        EXIT_FAILURE, "Failed to retrieve seed inputs from target binary.");
+    return 0;
   }
   return CentipedeCallbacks::GetSeeds(num_seeds, seeds);
 }

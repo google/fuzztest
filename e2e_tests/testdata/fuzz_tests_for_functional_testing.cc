@@ -1085,4 +1085,43 @@ void LogFatalFailsWithFailureKey(int foo, int bar) {
 }
 FUZZ_TEST(MySuite, LogFatalFailsWithFailureKey).WithSeeds({{2, 1}});
 
+volatile int branch_sink = 0;
+
+void BranchByPrefix(const std::string& s) {
+  if (s.empty()) {
+    branch_sink = branch_sink + 1;
+  } else if (s[0] == 'A') {
+    branch_sink = branch_sink + 2;
+    if (s.size() >= 2 && s[1] == 'X') {
+      branch_sink = branch_sink + 4;
+    }
+  } else if (s[0] == 'B') {
+    branch_sink = branch_sink + 8;
+  }
+}
+FUZZ_TEST(MySuite, BranchByPrefix);
+
+void BranchTwoArgs(int a, const std::string& s) {
+  if (a > 0) {
+    branch_sink = branch_sink + 16;
+  }
+  if (!s.empty() && s[0] == 'Z') {
+    branch_sink = branch_sink + 32;
+  }
+}
+FUZZ_TEST(MySuite, BranchTwoArgs);
+
+void BranchWithSeedCorpus(const std::string& s) {
+  if (s == "SEED_CORPUS_MARKER") {
+    absl::FPrintF(stderr, "Saw WithSeedCorpus marker\n");
+  }
+  BranchByPrefix(s);
+}
+FUZZ_TEST(MySuite, BranchWithSeedCorpus)
+    .WithSeedCorpus([]() -> std::string {
+      const char* dir = std::getenv("FUZZTEST_TEST_SEED_CORPUS_DIR");
+      return dir != nullptr ? dir : "";
+    })
+    .WithDomains(Arbitrary<std::string>());
+
 }  // namespace

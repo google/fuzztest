@@ -110,6 +110,14 @@ std::bitset<feature_domains::kNumDomains> Environment::MakeDomainDiscardMask()
       discard.set(feature_domains::kUserDomains[i].domain_id());
     }
   }
+  if (!use_cmp_features) {
+    for (const auto& domain : feature_domains::kCMPDomains) {
+      discard.set(domain.domain_id());
+    }
+  }
+  if (!use_dataflow_features) {
+    discard.set(feature_domains::kDataFlow.domain_id());
+  }
   return discard;
 }
 

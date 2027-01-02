@@ -191,3 +191,25 @@ FUZZ_TEST(MyApiTestSuite, CallingMyApiNeverCrashes)
         absl::StrCat(std::getenv("TEST_SRCDIR"), kMyCorpusPath)));
 ```
 
+For fuzz tests with multiple parameters or structured domains (such as vectors,
+structs, or tuples), use `.WithSeedCorpus()` to load a checked-in directory of
+serialized FuzzTest corpus files (`FUZZTESTv1` text files, `FUZZTESTv1b` binary
+files, or blob shards), such as those produced by
+`--corpus_dir` and `--minimize_corpus`:
+
+```c++
+void CallingMyApiNeverCrashes(int x, const std::string& s) { ... }
+
+FUZZ_TEST(MyApiTestSuite, CallingMyApiNeverCrashes)
+    .WithDomains(fuzztest::InRange(0, 100), fuzztest::Arbitrary<std::string>())
+    .WithSeedCorpus("path/to/my_seed_corpus");
+```
+
+`.WithSeedCorpus()` reads serialized FuzzTest corpus files (`FUZZTESTv1` text,
+`FUZZTESTv1b` binary, or blob shards), loads files lazily when the test runs,
+and also accepts a callable returning `std::string` if the directory path needs
+to be computed at runtime. Relative paths are resolved against the current
+working directory, falling back to `$TEST_SRCDIR/$TEST_WORKSPACE` and
+`$TEST_SRCDIR` under
+Bazel.
+

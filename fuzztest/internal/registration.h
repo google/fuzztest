@@ -28,6 +28,7 @@
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "./fuzztest/domain_core.h"
 #include "./fuzztest/internal/domains/aggregate_of_impl.h"
@@ -159,7 +160,8 @@ class Registration : private Base {
         "the number of function parameters.");
     using NewBase = RegistrationWithDomainsBase<value_type_t<NewDomains>...>;
     return Registration<Fixture, TargetFunction, NewBase, SeedProvider>(
-        std::move(test_info_), target_function_, NewBase{std::move(domain)});
+        std::move(test_info_), target_function_, NewBase{std::move(domain)},
+        std::move(seed_corpus_dir_providers_));
   }
 
   // Registers a domain for each parameter of the property function. This is the
@@ -199,7 +201,8 @@ class Registration : private Base {
       return Registration<Fixture, TargetFunction,
                           RegistrationWithSeedsBase<Base>, SeedProvider>(
                  std::move(test_info_), target_function_,
-                 RegistrationWithSeedsBase<Base>(std::move(*this)))
+                 RegistrationWithSeedsBase<Base>(std::move(*this)),
+                 std::move(seed_corpus_dir_providers_))
           .WithSeeds(seeds);
     } else {
       const auto& domains = this->GetDomains();
@@ -237,7 +240,8 @@ class Registration : private Base {
         decltype(seed_provider)>(
         std::move(test_info_), target_function_,
         RegistrationWithSeedProviderBase<Base, decltype(seed_provider)>(
-            std::move(*this), std::move(seed_provider)));
+            std::move(*this), std::move(seed_provider)),
+        std::move(seed_corpus_dir_providers_));
   }
 
   // Registers a member function of `Fixture` (or any of its base classes
@@ -264,7 +268,27 @@ class Registration : private Base {
     using NewBase = RegistrationWithSeedProviderBase<Base, NewSeedProvider>;
     return Registration<Fixture, TargetFunction, NewBase, NewSeedProvider>(
         std::move(test_info_), target_function_,
-        NewBase(std::move(*this), std::mem_fn(seed_provider)));
+        NewBase(std::move(*this), std::mem_fn(seed_provider)),
+        std::move(seed_corpus_dir_providers_));
+  }
+
+  // Registers a directory containing serialized FuzzTest corpus files
+  // (`FUZZTESTv1` text files, `FUZZTESTv1b` binary files, or blob shards) as
+  // seeds for this fuzz test. Files are loaded lazily when the test runs. May
+  // be called multiple times and combined with `.WithSeeds()`.
+  auto WithSeedCorpus(absl::string_view dir) && {
+    seed_corpus_dir_providers_.push_back(
+        [dir = std::string(dir)]() { return dir; });
+    return std::move(*this);
+  }
+
+  // Registers a provider function that returns a directory path containing
+  // serialized FuzzTest corpus files to use as seeds. Evaluated lazily when
+  // the test runs. May be called multiple times and combined with
+  // `.WithSeeds()`.
+  auto WithSeedCorpus(absl::AnyInvocable<std::string() const> dir_provider) && {
+    seed_corpus_dir_providers_.push_back(std::move(dir_provider));
+    return std::move(*this);
   }
 
  private:
@@ -284,18 +308,28 @@ class Registration : private Base {
     }
   }
 
+  std::vector<absl::AnyInvocable<std::string() const>>
+  seed_corpus_dir_providers() {
+    return std::move(seed_corpus_dir_providers_);
+  }
+
   template <typename, typename, typename, typename>
   friend class Registration;
   friend struct RegistrationToken;
 
   explicit Registration(BasicTestInfo info, TargetFunction target_function,
-                        Base base)
+                        Base base,
+                        std::vector<absl::AnyInvocable<std::string() const>>
+                            seed_corpus_dir_providers = {})
       : Base(std::move(base)),
         test_info_(std::move(info)),
-        target_function_(target_function) {}
+        target_function_(target_function),
+        seed_corpus_dir_providers_(std::move(seed_corpus_dir_providers)) {}
 
   BasicTestInfo test_info_;
   TargetFunction target_function_;
+  std::vector<absl::AnyInvocable<std::string() const>>
+      seed_corpus_dir_providers_;
 };
 
 }  // namespace internal

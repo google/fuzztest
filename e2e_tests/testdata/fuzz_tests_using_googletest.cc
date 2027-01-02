@@ -321,4 +321,25 @@ void UnconsumedFailureKeyClearsBeforeNextInput(int x) {
 FUZZ_TEST(MySuite, UnconsumedFailureKeyClearsBeforeNextInput)
     .WithSeeds({{0}, {1}});
 
+volatile int crash_skip_branch_sink = 0;
+
+void BranchWithCrashAndSkip(const std::string& s) {
+  if (s == "CRASH") {
+    EXPECT_FALSE(true) << "intentional minimization crash";
+    return;
+  }
+  if (s.size() >= 4 && s.compare(0, 4, "SKIP") == 0) {
+    fuzztest::SkipTestsOrCurrentInput();
+    return;
+  }
+  if (!s.empty() && s[0] == 'A') {
+    crash_skip_branch_sink = crash_skip_branch_sink + 1;
+  } else if (!s.empty() && s[0] == 'B') {
+    crash_skip_branch_sink = crash_skip_branch_sink + 2;
+  } else if (!s.empty() && s[0] == 'C') {
+    crash_skip_branch_sink = crash_skip_branch_sink + 4;
+  }
+}
+FUZZ_TEST(MySuite, BranchWithCrashAndSkip);
+
 }  // namespace

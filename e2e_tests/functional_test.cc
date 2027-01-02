@@ -34,6 +34,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "./common/escaping.h"
+#include "./common/hash.h"
 #include "./common/logging.h"
 #include "./common/temp_dir.h"
 #include "./e2e_tests/test_binary_util.h"
@@ -75,6 +76,7 @@ using ::testing::Not;
 using ::testing::Optional;
 using ::testing::SizeIs;
 using ::testing::StartsWith;
+using ::testing::UnorderedElementsAre;
 
 constexpr absl::string_view kDefaultTargetBinary =
     "testdata/fuzz_tests_for_functional_testing";
@@ -1399,6 +1401,328 @@ TEST_F(FuzzingModeCommandLineInterfaceTest,
   EXPECT_EQ(CountTargetRuns(std_err), 1) << std_err;
 }
 #endif  // FUZZTEST_USE_CENTIPEDE
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       FuzzWithCorpusDirWritesSha1TextFilesAndReplays) {
+#ifdef FUZZTEST_REPLAY
+  GTEST_SKIP() << "Skipping corpus curation test in replay mode.";
+#endif
+  TempDir corpus_dir;
+  auto [fuzz_status, fuzz_out, fuzz_err] = RunWith(
+      {{"fuzz", "MySuite.BranchByPrefix"}, {"corpus_dir", corpus_dir.path()}},
+      {{"FUZZTEST_MAX_FUZZING_RUNS", "50"}});
+  EXPECT_THAT(fuzz_status, Eq(ExitCode(0))) << fuzz_err;
+  auto files = ReadFileOrDirectory(corpus_dir.path().c_str());
+  ASSERT_THAT(files, Not(IsEmpty())) << fuzz_err;
+  for (const FilePathAndData& file : files) {
+    EXPECT_EQ(Basename(file.path), Hash(file.data));
+    EXPECT_THAT(file.data, StartsWith("FUZZTESTv1\n"));
+  }
+
+  auto [replay_status, replay_out, replay_err] =
+      RunWith({{"replay_corpus", "MySuite.BranchByPrefix"},
+               {"corpus_dir", corpus_dir.path()}});
+  EXPECT_THAT(replay_status, Eq(ExitCode(0))) << replay_err;
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       MinimizeCorpusRawFormatAndIncrementalMerge) {
+#ifdef FUZZTEST_REPLAY
+  GTEST_SKIP() << "Skipping corpus minimization test in replay mode.";
+#endif
+  auto read_contents = [](const std::filesystem::path& dir) {
+    std::vector<std::string> contents;
+    for (const FilePathAndData& file : ReadFileOrDirectory(dir.c_str())) {
+      contents.push_back(file.data);
+    }
+    return contents;
+  };
+
+  // Full minimization into a fresh `corpus_dir` scans `seed_corpus_dirs`
+  // recursively, handles empty raw files, and prefers smaller inputs.
+  {
+    TempDir seed_dir;
+    TempDir out_dir;
+    const std::filesystem::path nested_dir = seed_dir.path() / "nested";
+    ASSERT_TRUE(CreateDirectory(nested_dir.string()));
+    ASSERT_TRUE(WriteFile((seed_dir.path() / "empty").string(), ""));
+    ASSERT_TRUE(WriteFile((seed_dir.path() / "a_small").string(), "AA"));
+    ASSERT_TRUE(
+        WriteFile((seed_dir.path() / "a_large").string(), "AA_redundant"));
+    ASSERT_TRUE(WriteFile((seed_dir.path() / "b_small").string(), "BB"));
+    ASSERT_TRUE(
+        WriteFile((seed_dir.path() / "b_large").string(), "BB_redundant"));
+    ASSERT_TRUE(WriteFile((nested_dir / "ax_small").string(), "AX"));
+    ASSERT_TRUE(WriteFile((nested_dir / "ax_large").string(), "AX_redundant"));
+
+    auto [status, std_out, std_err] =
+        RunWith({{"minimize_corpus", "MySuite.BranchByPrefix"},
+                 {"corpus_dir", out_dir.path()},
+                 {"seed_corpus_dirs", seed_dir.path()},
+                 {"corpus_format", "raw"}});
+    EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+    auto out_files = ReadFileOrDirectory(out_dir.path().c_str());
+    for (const FilePathAndData& file : out_files) {
+      EXPECT_EQ(Basename(file.path), Hash(file.data));
+    }
+    EXPECT_THAT(read_contents(out_dir.path()),
+                UnorderedElementsAre("", "AA", "BB", "AX"))
+        << std_err;
+  }
+
+  // Incremental merge preserves existing `corpus_dir` files as the baseline
+  // and adds only candidates with new coverage.
+  {
+    TempDir existing_dir;
+    TempDir new_dir;
+    const std::string existing_a = "AA_existing";
+    ASSERT_TRUE(
+        WriteFile((existing_dir.path() / "existing_a").string(), existing_a));
+    ASSERT_TRUE(WriteFile((new_dir.path() / "small_a").string(), "AA"));
+    ASSERT_TRUE(WriteFile((new_dir.path() / "small_b").string(), "BB"));
+
+    auto [status, std_out, std_err] =
+        RunWith({{"minimize_corpus", "MySuite.BranchByPrefix"},
+                 {"corpus_dir", existing_dir.path()},
+                 {"seed_corpus_dirs", new_dir.path()},
+                 {"corpus_format", "raw"}});
+    EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+    EXPECT_THAT(read_contents(existing_dir.path()),
+                UnorderedElementsAre(existing_a, "BB"))
+        << std_err;
+  }
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       MinimizeCorpusTextAndBinaryFormatsForMultiArgFuzzTest) {
+#ifdef FUZZTEST_REPLAY
+  GTEST_SKIP() << "Skipping corpus minimization test in replay mode.";
+#endif
+  TempDir seed_dir;
+  ASSERT_TRUE(WriteFile(
+      (seed_dir.path() / "small_z").string(),
+      SerializeIRObject(IRObject::FromCorpus(std::tuple{1, std::string("Z")}),
+                        /*binary_format=*/false)));
+  ASSERT_TRUE(WriteFile((seed_dir.path() / "large_z").string(),
+                        SerializeIRObject(IRObject::FromCorpus(std::tuple{
+                                              1, std::string("Z_redundant")}),
+                                          /*binary_format=*/false)));
+  ASSERT_TRUE(WriteFile((seed_dir.path() / "invalid").string(), "not-ir"));
+
+  for (const auto& [format, prefix] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"text", "FUZZTESTv1\n"}, {"binary", "FUZZTESTv1b"}}) {
+    TempDir out_dir;
+    auto [status, std_out, std_err] =
+        RunWith({{"minimize_corpus", "MySuite.BranchTwoArgs"},
+                 {"corpus_dir", out_dir.path()},
+                 {"seed_corpus_dirs", seed_dir.path()},
+                 {"corpus_format", format}});
+    EXPECT_THAT(status, Eq(ExitCode(0))) << format << "\n" << std_err;
+    auto out_files = ReadFileOrDirectory(out_dir.path().c_str());
+    ASSERT_THAT(out_files, SizeIs(1)) << format << "\n" << std_err;
+    EXPECT_EQ(Basename(out_files[0].path), Hash(out_files[0].data));
+    EXPECT_THAT(out_files[0].data, StartsWith(prefix));
+    EXPECT_THAT(out_files[0].data, Not(HasSubstr("redundant")));
+  }
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       MinimizeCorpusExcludesCrashingAndSkippedInputs) {
+#ifdef FUZZTEST_REPLAY
+  GTEST_SKIP() << "Skipping corpus minimization test in replay mode.";
+#endif
+  TempDir seed_dir;
+  ASSERT_TRUE(WriteFile((seed_dir.path() / "crash").string(), "CRASH"));
+  ASSERT_TRUE(WriteFile((seed_dir.path() / "skip").string(), "SKIP"));
+  ASSERT_TRUE(WriteFile((seed_dir.path() / "a_small").string(), "AA"));
+  ASSERT_TRUE(WriteFile((seed_dir.path() / "b_small").string(), "BB"));
+
+  // By default (`continue_after_crash=false`), a crashing seed fails the run
+  // and leaves `corpus_dir` unchanged.
+  {
+    TempDir out_dir;
+    auto [status, std_out, std_err] =
+        RunWith({{"minimize_corpus", "MySuite.BranchWithCrashAndSkip"},
+                 {"corpus_dir", out_dir.path()},
+                 {"seed_corpus_dirs", seed_dir.path()},
+                 {"corpus_format", "raw"}});
+    EXPECT_THAT(status, Ne(ExitCode(0))) << std_err;
+    EXPECT_THAT(ReadFileOrDirectory(out_dir.path().c_str()), IsEmpty())
+        << std_err;
+  }
+
+  // With `--continue_after_crash=true`, crashing and skipped inputs are
+  // excluded while covered inputs are written.
+  {
+    TempDir out_dir;
+    auto [status, std_out, std_err] =
+        RunWith({{"minimize_corpus", "MySuite.BranchWithCrashAndSkip"},
+                 {"corpus_dir", out_dir.path()},
+                 {"seed_corpus_dirs", seed_dir.path()},
+                 {"corpus_format", "raw"},
+                 {"continue_after_crash", "true"}});
+#ifdef FUZZTEST_USE_CENTIPEDE
+    EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+#else
+    (void)status;
+#endif
+    EXPECT_THAT_LOG(std_out, Not(HasSubstr("[  SKIPPED ]")));
+    std::vector<std::string> contents;
+    for (const FilePathAndData& file :
+         ReadFileOrDirectory(out_dir.path().c_str())) {
+      contents.push_back(file.data);
+    }
+    EXPECT_THAT(contents, UnorderedElementsAre("AA", "BB")) << std_err;
+  }
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       WithSeedCorpusLoadsSeedsInUnitTestAndMinimizeModes) {
+  TempDir seed_dir;
+  for (const auto& [name, value] :
+       std::vector<std::pair<std::string, std::string>>{
+           {"marker", "SEED_CORPUS_MARKER"},
+           {"a_small", "AA"},
+           {"a_large", "AA_redundant"},
+           {"b_small", "BB"}}) {
+    ASSERT_TRUE(
+        WriteFile((seed_dir.path() / name).string(),
+                  SerializeIRObject(IRObject::FromCorpus(std::tuple{value}),
+                                    /*binary_format=*/false)));
+  }
+
+  {
+    auto [status, std_out, std_err] = RunWith(
+        {}, {{"FUZZTEST_TEST_SEED_CORPUS_DIR", seed_dir.path().string()}},
+        /*timeout=*/absl::Minutes(1), kDefaultTargetBinary,
+        {{GTEST_FLAG_PREFIX_ "filter", "MySuite.BranchWithSeedCorpus"}});
+    EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+    EXPECT_THAT_LOG(std_err, HasSubstr("Saw WithSeedCorpus marker"));
+  }
+
+#ifndef FUZZTEST_REPLAY
+  {
+    TempDir out_dir;
+    auto [status, std_out, std_err] =
+        RunWith({{"minimize_corpus", "MySuite.BranchWithSeedCorpus"},
+                 {"corpus_dir", out_dir.path()},
+                 {"corpus_format", "raw"}},
+                {{"FUZZTEST_TEST_SEED_CORPUS_DIR", seed_dir.path().string()}});
+    EXPECT_THAT(status, Eq(ExitCode(0))) << std_err;
+    std::vector<std::string> contents;
+    for (const FilePathAndData& file :
+         ReadFileOrDirectory(out_dir.path().c_str())) {
+      contents.push_back(file.data);
+    }
+    EXPECT_THAT(contents,
+                UnorderedElementsAre("SEED_CORPUS_MARKER", "AA", "BB"))
+        << std_err;
+  }
+#endif
+}
+
+TEST_F(FuzzingModeCommandLineInterfaceTest,
+       RejectsInvalidCorpusDirAndRawFormatAtRuntime) {
+  TempDir dir;
+  const std::string missing_dir = (dir.path() / "does_not_exist").string();
+  for (const auto& [flags, expected_error] :
+       std::vector<std::pair<absl::flat_hash_map<std::string, std::string>,
+                             std::string>>{
+           {{{"minimize_corpus", "MySuite.BranchTwoArgs"},
+             {"corpus_dir", dir.path()},
+             {"corpus_format", "raw"}},
+            "corpus_format=raw is only supported"},
+           {{{"minimize_corpus", "MySuite.BranchByPrefix"},
+             {"corpus_dir", dir.path()},
+             {"seed_corpus_dirs", missing_dir}},
+            "Seed corpus directory does not exist"},
+           {{{"replay_corpus", "MySuite.BranchByPrefix"},
+             {"corpus_dir", missing_dir}},
+            "Corpus directory does not exist"},
+       }) {
+    auto [status, std_out, std_err] = RunWith(flags);
+    EXPECT_THAT(status, Ne(ExitCode(0))) << std_err;
+    EXPECT_THAT_LOG(std_err, HasSubstr(expected_error));
+  }
+  EXPECT_FALSE(IsDirectory(missing_dir));
+}
+
+TEST_F(GenericCommandLineInterfaceTest,
+       RejectsInvalidCorpusDirAndMinimizeCorpusFlags) {
+  TempDir dir;
+  for (const auto& [flags, expected_error] :
+       std::vector<std::pair<absl::flat_hash_map<std::string, std::string>,
+                             std::string>>{
+           {{{"fuzz", "MySuite.BranchByPrefix"},
+             {"corpus_dir", dir.path()},
+             {"corpus_database", dir.path()}},
+            "corpus_dir cannot be combined with"},
+           {{{"minimize_corpus", "MySuite.BranchByPrefix"},
+             {"corpus_database", ""}},
+            "minimize_corpus requires"},
+           {{{"fuzz", "MySuite.BranchByPrefix"},
+             {"seed_corpus_dirs", dir.path()}},
+            "seed_corpus_dirs requires"},
+           {{{"fuzz", "MySuite.BranchByPrefix"}, {"corpus_format", "raw"}},
+            "corpus_format requires"},
+           {{{"corpus_dir", dir.path()}}, "corpus_dir requires one of"},
+           {{{"fuzz", "MySuite.BranchByPrefix"},
+             {"corpus_dir", dir.path()},
+             {"unguided", "true"}},
+            "cannot be combined with"},
+           {{{"fuzz", "MySuite.BranchByPrefix"},
+             {"corpus_dir", dir.path()},
+             {"reproduce_findings_as_separate_tests", "true"}},
+            "cannot be combined with"},
+           {{{"fuzz", "MySuite.BranchByPrefix"},
+             {"corpus_dir", dir.path()},
+             {"update_corpus_database", "true"}},
+            "cannot be combined with"},
+           {{{"fuzz", "MySuite.BranchByPrefix"},
+             {"corpus_dir", dir.path()},
+             {"execution_id", "exec_1"}},
+            "cannot be combined with"},
+           {{{"minimize_corpus", "MySuite.BranchByPrefix"},
+             {"fuzz", "MySuite.BranchByPrefix"},
+             {"corpus_dir", dir.path()}},
+            "At most one of"},
+           {{{"minimize_corpus", "MySuite.BranchByPrefix"},
+             {"corpus_dir", dir.path()},
+             {"duration", "0s"}},
+            "duration must be positive"},
+       }) {
+    auto [status, std_out, std_err] = RunWith(flags);
+    EXPECT_THAT(status, Ne(ExitCode(0))) << std_err;
+    EXPECT_THAT_LOG(std_err, HasSubstr(expected_error));
+  }
+  {
+    auto [status, std_out, std_err] =
+        RunWith({{"minimize_corpus", "*"}, {"corpus_dir", dir.path()}},
+                /*env=*/{}, /*timeout=*/absl::Seconds(10),
+                /*binary=*/"testdata/unit_test_and_fuzz_tests");
+    EXPECT_THAT(status, Ne(ExitCode(0)));
+    EXPECT_THAT_LOG(std_err, HasSubstr("corpus_dir can only be used with a "
+                                       "single FUZZ_TEST"));
+  }
+}
+
+#if defined(FUZZTEST_USE_CENTIPEDE) && defined(FUZZTEST_REPLAY)
+TEST_F(GenericCommandLineInterfaceTest, MinimizeCorpusFailsLoudlyInReplayMode) {
+  TempDir seed_dir;
+  TempDir out_dir;
+  ASSERT_TRUE(WriteFile((seed_dir.path() / "a").string(), "AA"));
+  auto [status, std_out, std_err] =
+      RunWith({{"minimize_corpus", "MySuite.BranchByPrefix"},
+               {"corpus_dir", out_dir.path()},
+               {"seed_corpus_dirs", seed_dir.path()},
+               {"corpus_format", "raw"}});
+  EXPECT_THAT(status, Ne(ExitCode(0)));
+  EXPECT_THAT_LOG(
+      std_err, HasSubstr("minimize_corpus requires coverage instrumentation"));
+  EXPECT_THAT(ReadFileOrDirectory(out_dir.path().c_str()), IsEmpty());
+}
+#endif  // defined(FUZZTEST_USE_CENTIPEDE) && defined(FUZZTEST_REPLAY)
 
 TEST_F(FuzzingModeCommandLineInterfaceTest,
        ReproducerIsDumpedWhenReproducersOutDirEnvVarIsSet) {

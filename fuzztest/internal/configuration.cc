@@ -65,6 +65,37 @@ std::string AbslUnparseFlag(TimeBudgetType mode) {
   }
 }
 
+bool AbslParseFlag(absl::string_view text, CorpusFormat* format,
+                   std::string* error) {
+  if (text == "text") {
+    *format = CorpusFormat::kText;
+    return true;
+  }
+  if (text == "binary") {
+    *format = CorpusFormat::kBinary;
+    return true;
+  }
+  if (text == "raw") {
+    *format = CorpusFormat::kRaw;
+    return true;
+  }
+  *error = "expected one of: text, binary, raw";
+  return false;
+}
+
+std::string AbslUnparseFlag(CorpusFormat format) {
+  switch (format) {
+    case CorpusFormat::kText:
+      return "text";
+    case CorpusFormat::kBinary:
+      return "binary";
+    case CorpusFormat::kRaw:
+      return "raw";
+    default:
+      return absl::StrCat(static_cast<int>(format));
+  }
+}
+
 namespace {
 
 template <typename T>

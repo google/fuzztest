@@ -563,28 +563,51 @@ bool Centipede::RunBatch(absl::Span<const MutantRef> mutants,
     return false;
   }
   bool batch_gained_new_coverage = false;
+  const bool save_unpruned_features =
+      env_.fuzztest_only_minimize || env_.fuzztest_save_unpruned_features;
   for (size_t i = 0; i < processed; i++) {
     if (stop_condition_.ShouldStop()) break;
     FeatureVec &fv = batch_result.results()[i].mutable_features();
     bool function_filter_passed = function_filter_.filter(fv);
-    bool input_gained_new_coverage = fs_.PruneFeaturesAndCountUnseen(fv) != 0;
-    if (env_.use_pcpair_features && AddPcPairFeatures(fv) != 0)
-      input_gained_new_coverage = true;
-    bool canonicalized = false;
-    if (outputs.unconditional_features != nullptr) {
-      fs_.CanonicalizeFeatures(fv);
-      canonicalized = true;
-      FUZZTEST_CHECK_OK(outputs.unconditional_features->Write(
-          PackFeaturesAndHash(inputs[i], fv)));
-    }
-
     const auto& result = batch_result.results()[i];
     const bool may_reduce =
         mutants[i].origin != Mutant::kOriginNone && env_.reduce_inputs &&
         // Consider mutator-provided signals for smaller-ness.
         inputs[i].size() < corpus_.Records()[mutants[i].origin].data.size();
 
-    if (!input_gained_new_coverage && !may_reduce) continue;
+    FeatureVec unpruned_fv;
+    if (save_unpruned_features && i < batch_result.num_outputs_read()) {
+      fs_.PruneDiscardedDomains(fv);
+      const bool need_unpruned = outputs.unconditional_features != nullptr ||
+                                 env_.fuzztest_only_minimize || may_reduce ||
+                                 env_.use_pcpair_features ||
+                                 fs_.HasUnseenFeatures(fv);
+      if (!need_unpruned) continue;
+      unpruned_fv = fv;
+      if (env_.use_pcpair_features) AddPcPairFeatures(unpruned_fv);
+      if (outputs.unconditional_features != nullptr && !unpruned_fv.empty()) {
+        fs_.CanonicalizeFeatures(unpruned_fv);
+        FUZZTEST_CHECK_OK(outputs.unconditional_features->Write(
+            PackFeaturesAndHash(inputs[i], unpruned_fv)));
+      }
+    }
+    bool input_gained_new_coverage = fs_.PruneFeaturesAndCountUnseen(fv) != 0;
+    if (env_.use_pcpair_features && AddPcPairFeatures(fv) != 0)
+      input_gained_new_coverage = true;
+    bool canonicalized = false;
+    if (!save_unpruned_features && outputs.unconditional_features != nullptr) {
+      fs_.CanonicalizeFeatures(fv);
+      canonicalized = true;
+      FUZZTEST_CHECK_OK(outputs.unconditional_features->Write(
+          PackFeaturesAndHash(inputs[i], fv)));
+    }
+
+    const bool write_minimized_input =
+        env_.fuzztest_only_minimize && !unpruned_fv.empty() &&
+        (outputs.corpus != nullptr || outputs.features != nullptr);
+
+    if (!input_gained_new_coverage && !may_reduce && !write_minimized_input)
+      continue;
     // TODO: [impl] add stats for filtered-out inputs.
     if (!InputPassesFilter(inputs[i])) continue;
 
@@ -617,13 +640,21 @@ bool Centipede::RunBatch(absl::Span<const MutantRef> mutants,
                                       result.metadata(), result.stats())) {
       write_to_files = true;
     }
-    if (write_to_files) {
+    if (write_to_files || write_minimized_input) {
       if (outputs.corpus != nullptr) {
         FUZZTEST_CHECK_OK(outputs.corpus->Write(inputs[i]));
       }
       if (outputs.features != nullptr) {
-        FUZZTEST_CHECK_OK(
-            outputs.features->Write(PackFeaturesAndHash(inputs[i], fv)));
+        if (save_unpruned_features) {
+          if (!unpruned_fv.empty()) {
+            fs_.CanonicalizeFeatures(unpruned_fv);
+            FUZZTEST_CHECK_OK(outputs.features->Write(
+                PackFeaturesAndHash(inputs[i], unpruned_fv)));
+          }
+        } else {
+          FUZZTEST_CHECK_OK(
+              outputs.features->Write(PackFeaturesAndHash(inputs[i], fv)));
+        }
       }
       if (outputs.metadata != nullptr && !result.metadata().empty()) {
         FUZZTEST_CHECK_OK(outputs.metadata->Write(
@@ -1042,6 +1073,7 @@ void Centipede::LoadSeedInputs(BlobFileWriter* absl_nonnull corpus_file,
                           << env_.max_seed_inputs;
   }
   if (seed_inputs.empty()) {
+    if (env_.fuzztest_only_minimize) return;
     FUZZTEST_QCHECK(!env_.require_seeds)
         << "No seeds returned and --require_seeds=true, exiting early.";
     FUZZTEST_LOG(WARNING)
@@ -1054,13 +1086,16 @@ void Centipede::LoadSeedInputs(BlobFileWriter* absl_nonnull corpus_file,
   output_files.corpus = corpus_file;
   output_files.features = features_file;
   output_files.metadata = metadata_file;
-  for (size_t i = 0; i < seed_inputs.size(); i += env_.batch_size) {
+  for (size_t i = 0; i < seed_inputs.size();) {
     if (stop_condition_.ShouldStop()) break;
     const size_t batch_size = std::min(seed_inputs.size() - i, env_.batch_size);
+    size_t processed = batch_size;
     RunBatch(
         InputsToMutantRefs(std::vector<ByteSpan>(
             seed_inputs.begin() + i, seed_inputs.begin() + i + batch_size)),
-        output_files);
+        output_files, &processed);
+    FUZZTEST_CHECK_GT(processed, 0UL);
+    i += processed;
   }
   FUZZTEST_LOG(INFO) << "Number of input seeds available: "
                      << num_seeds_available
@@ -1099,6 +1134,27 @@ void Centipede::FuzzingLoop() {
   }
 
   if (env_.load_shards_only) {
+    if (env_.fuzztest_only_minimize) {
+      if (env_.my_shard_index == 0 && !stop_condition_.ShouldStop()) {
+        auto corpus_path = wd_.CorpusFilePaths().Shard(env_.my_shard_index);
+        auto corpus_file = DefaultBlobFileWriterFactory(env_.riegeli);
+        FUZZTEST_CHECK_OK(corpus_file->Open(corpus_path, "a"));
+        auto features_path = wd_.FeaturesFilePaths().Shard(env_.my_shard_index);
+        auto features_file = DefaultBlobFileWriterFactory(env_.riegeli);
+        FUZZTEST_CHECK_OK(features_file->Open(features_path, "a"));
+        LoadSeedInputs(corpus_file.get(), features_file.get(),
+                       /*metadata_file=*/nullptr);
+      }
+      if (stop_condition_.ShouldStop() && !stop_condition_.StopRequested()) {
+        FUZZTEST_LOG(ERROR)
+            << "Corpus minimization reached the time limit before evaluating "
+               "all inputs.";
+        stop_condition_.RequestStop(
+            EXIT_FAILURE,
+            "Corpus minimization reached the time limit before evaluating "
+            "all inputs.");
+      }
+    }
     if (env_.persistent_mode) {
       user_callbacks_.CleanUpPersistentMode();
     }

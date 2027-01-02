@@ -1361,6 +1361,7 @@ cc_test(
     srcs = ["environment_test.cc"],
     deps = [
         ":environment",
+        ":feature",
         "@abseil-cpp//absl/time",
         "@com_google_fuzztest//fuzztest/internal:configuration",
         "@googletest//:gtest_main",

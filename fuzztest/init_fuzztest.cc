@@ -59,6 +59,8 @@ namespace {
 // registration, so a flag was explicitly updated iff its count exceeds 1.
 std::atomic<int> fuzz_for_update_count{0};
 std::atomic<int> replay_corpus_for_update_count{0};
+std::atomic<int> corpus_database_update_count{0};
+std::atomic<int> corpus_format_update_count{0};
 }  // namespace
 
 FUZZTEST_DEFINE_FLAG(
@@ -115,7 +117,74 @@ FUZZTEST_DEFINE_FLAG(
     "Files in `crashing` directory will be used when "
     "--reproduce_findings_as_separate_tests flag is true. And finally, all "
     "files in `coverage` directory will be used when --replay_corpus flag is "
-    "specified.");
+    "specified.")
+    .OnUpdate([] {
+      corpus_database_update_count.fetch_add(1, std::memory_order_relaxed);
+    });
+
+FUZZTEST_DEFINE_FLAG(
+    std::string, corpus_dir, "",
+    "Flat directory of individual SHA1-named corpus files for a single "
+    "FUZZ_TEST (similar to libFuzzer's working corpus directory). Requires one "
+    "of `--" FUZZTEST_FLAG_PREFIX "fuzz` / `--" FUZZTEST_FLAG_PREFIX
+    "fuzz_for`, `--" FUZZTEST_FLAG_PREFIX
+    "replay_corpus` / `--" FUZZTEST_FLAG_PREFIX
+    "replay_corpus_for`, or `--" FUZZTEST_FLAG_PREFIX
+    "minimize_corpus`. In `--" FUZZTEST_FLAG_PREFIX
+    "fuzz` mode, loads existing files as initial inputs and writes newly "
+    "discovered coverage-increasing inputs to this directory. In "
+    "`--" FUZZTEST_FLAG_PREFIX
+    "minimize_corpus` mode, preserves existing files in this directory as the "
+    "coverage baseline and writes only the smallest inputs from "
+    "`--" FUZZTEST_FLAG_PREFIX
+    "seed_corpus_dirs` and `.WithSeeds()` / `.WithSeedCorpus()` that add new "
+    "coverage (start with an empty directory for full re-minimization). In "
+    "`--" FUZZTEST_FLAG_PREFIX
+    "replay_corpus` mode, replays inputs from this directory. Cannot be "
+    "combined with an explicit `--" FUZZTEST_FLAG_PREFIX
+    "corpus_database`; overrides the default corpus database when set.");
+
+FUZZTEST_DEFINE_FLAG(
+    std::vector<std::string>, seed_corpus_dirs, {},
+    "A comma-separated list of read-only directories (scanned recursively) "
+    "containing additional seed inputs. Requires `--" FUZZTEST_FLAG_PREFIX
+    "corpus_dir` and works with `--" FUZZTEST_FLAG_PREFIX
+    "fuzz`, `--" FUZZTEST_FLAG_PREFIX
+    "minimize_corpus`, and `--" FUZZTEST_FLAG_PREFIX
+    "replay_corpus`. These directories are never modified.");
+
+FUZZTEST_DEFINE_FLAG(
+    fuzztest::internal::CorpusFormat, corpus_format,
+    fuzztest::internal::CorpusFormat::kText,
+    "Serialization format for individual files used with "
+    "`--" FUZZTEST_FLAG_PREFIX "corpus_dir` and `--" FUZZTEST_FLAG_PREFIX
+    "seed_corpus_dirs`. Valid values: `text` (writes human-readable "
+    "`FUZZTESTv1`, auto-detects `FUZZTESTv1`/`FUZZTESTv1b` on read; default), "
+    "`binary` (writes compact `FUZZTESTv1b`, auto-detects "
+    "`FUZZTESTv1`/`FUZZTESTv1b` on read), or `raw` (reads and writes raw file "
+    "bytes; only valid for FUZZ_TESTs with a single string, string_view, or "
+    "byte-vector parameter).")
+    .OnUpdate([] {
+      corpus_format_update_count.fetch_add(1, std::memory_order_relaxed);
+    });
+
+FUZZTEST_DEFINE_FLAG(
+    std::string, minimize_corpus, std::string(kUnspecified),
+    "Runs a single FUZZ_TEST in corpus minimization mode (similar to "
+    "libFuzzer `-merge=1`). Evaluates inputs under coverage instrumentation "
+    "without fuzzing new mutations, preserving existing files in "
+    "`--" FUZZTEST_FLAG_PREFIX
+    "corpus_dir` as the baseline and writing a minimal set-cover of new "
+    "inputs preferring smaller inputs. Target selection follows "
+    "`--" FUZZTEST_FLAG_PREFIX
+    "fuzz` (full `Suite.Test`, unique substring, empty string when there is a "
+    "single FUZZ_TEST, or `*` when filtered to a single test). Requires "
+    "`--" FUZZTEST_FLAG_PREFIX
+    "corpus_dir`. Can be combined with `--" FUZZTEST_FLAG_PREFIX
+    "seed_corpus_dirs`, `--" FUZZTEST_FLAG_PREFIX
+    "corpus_format`, `--" FUZZTEST_FLAG_PREFIX
+    "duration`, `--" FUZZTEST_FLAG_PREFIX "jobs`, and `--" FUZZTEST_FLAG_PREFIX
+    "continue_after_crash`.");
 
 FUZZTEST_DEFINE_FLAG(bool, reproduce_findings_as_separate_tests, false,
                      "When true, the selected tests replay all crashing inputs "
@@ -166,6 +235,7 @@ FUZZTEST_DEFINE_FLAG(
     std::optional<absl::Duration>, duration, std::nullopt,
     "The maximum duration for `--" FUZZTEST_FLAG_PREFIX
     "fuzz`, `--" FUZZTEST_FLAG_PREFIX "replay_corpus`, `--" FUZZTEST_FLAG_PREFIX
+    "minimize_corpus`, `--" FUZZTEST_FLAG_PREFIX
     "record`, or `--" FUZZTEST_FLAG_PREFIX
     "diff`. Defaults to `inf` (infinite time budget) when omitted. Whether the "
     "time budget applies per FUZZ_TEST or across all running FUZZ_TESTs is "
@@ -403,6 +473,8 @@ void ValidateModeAndDurationFlags() {
       absl::GetFlag(FUZZTEST_FLAG(fuzz)) != kUnspecified;
   const bool has_replay_target =
       absl::GetFlag(FUZZTEST_FLAG(replay_corpus)) != kUnspecified;
+  const bool has_minimize_target =
+      absl::GetFlag(FUZZTEST_FLAG(minimize_corpus)) != kUnspecified;
   const bool has_record_target =
       absl::GetFlag(FUZZTEST_FLAG(record)) != kUnspecified;
   const bool has_diff_target =
@@ -411,16 +483,65 @@ void ValidateModeAndDurationFlags() {
       fuzz_for_update_count.load(std::memory_order_relaxed) > 1;
   const bool legacy_replay_for_specified =
       replay_corpus_for_update_count.load(std::memory_order_relaxed) > 1;
+  const bool has_corpus_dir = !absl::GetFlag(FUZZTEST_FLAG(corpus_dir)).empty();
+  const bool has_seed_corpus_dirs =
+      !absl::GetFlag(FUZZTEST_FLAG(seed_corpus_dirs)).empty();
+  const bool explicit_corpus_format =
+      corpus_format_update_count.load(std::memory_order_relaxed) > 1;
+  const bool explicit_corpus_database =
+      corpus_database_update_count.load(std::memory_order_relaxed) > 1 &&
+      !absl::GetFlag(FUZZTEST_FLAG(corpus_database)).empty();
+
+  FUZZTEST_CHECK(!(has_corpus_dir && explicit_corpus_database))
+      << "--" FUZZTEST_FLAG_PREFIX "corpus_dir cannot be combined with --"
+      << FUZZTEST_FLAG_PREFIX "corpus_database.";
+
+  FUZZTEST_CHECK(!has_minimize_target || has_corpus_dir)
+      << "--" FUZZTEST_FLAG_PREFIX "minimize_corpus requires --"
+      << FUZZTEST_FLAG_PREFIX "corpus_dir.";
+
+  FUZZTEST_CHECK(!has_seed_corpus_dirs || has_corpus_dir)
+      << "--" FUZZTEST_FLAG_PREFIX "seed_corpus_dirs requires --"
+      << FUZZTEST_FLAG_PREFIX "corpus_dir.";
+
+  FUZZTEST_CHECK(!explicit_corpus_format || has_corpus_dir)
+      << "--" FUZZTEST_FLAG_PREFIX "corpus_format requires --"
+      << FUZZTEST_FLAG_PREFIX "corpus_dir.";
+
+  if (has_corpus_dir) {
+    FUZZTEST_CHECK(GetFuzzingTime().has_value() ||
+                   GetReplayCorpusTime().has_value() || has_minimize_target)
+        << "--" FUZZTEST_FLAG_PREFIX "corpus_dir requires one of --"
+        << FUZZTEST_FLAG_PREFIX "fuzz / --" FUZZTEST_FLAG_PREFIX "fuzz_for, --"
+        << FUZZTEST_FLAG_PREFIX "replay_corpus / --" FUZZTEST_FLAG_PREFIX
+        << "replay_corpus_for, or --" FUZZTEST_FLAG_PREFIX "minimize_corpus.";
+    FUZZTEST_CHECK(!absl::GetFlag(FUZZTEST_FLAG(unguided)))
+        << "--" FUZZTEST_FLAG_PREFIX "corpus_dir cannot be combined with --"
+        << FUZZTEST_FLAG_PREFIX "unguided.";
+    FUZZTEST_CHECK(!has_record_target && !has_diff_target)
+        << "--" FUZZTEST_FLAG_PREFIX "corpus_dir cannot be combined with --"
+        << FUZZTEST_FLAG_PREFIX "record or --" FUZZTEST_FLAG_PREFIX "diff.";
+    FUZZTEST_CHECK(
+        !absl::GetFlag(FUZZTEST_FLAG(reproduce_findings_as_separate_tests)))
+        << "--" FUZZTEST_FLAG_PREFIX "corpus_dir cannot be combined with --"
+        << FUZZTEST_FLAG_PREFIX "reproduce_findings_as_separate_tests.";
+    FUZZTEST_CHECK(absl::GetFlag(FUZZTEST_FLAG(update_corpus_database)) != true)
+        << "--" FUZZTEST_FLAG_PREFIX "corpus_dir cannot be combined with --"
+        << FUZZTEST_FLAG_PREFIX "update_corpus_database=true.";
+    FUZZTEST_CHECK(!absl::GetFlag(FUZZTEST_FLAG(execution_id)).has_value())
+        << "--" FUZZTEST_FLAG_PREFIX "corpus_dir cannot be combined with --"
+        << FUZZTEST_FLAG_PREFIX "execution_id.";
+  }
 
   if (const std::optional<absl::Duration> duration =
           absl::GetFlag(FUZZTEST_FLAG(duration));
       duration.has_value()) {
-    FUZZTEST_CHECK(has_fuzz_target || has_replay_target || has_record_target ||
-                   has_diff_target)
+    FUZZTEST_CHECK(has_fuzz_target || has_replay_target ||
+                   has_minimize_target || has_record_target || has_diff_target)
         << "--" FUZZTEST_FLAG_PREFIX "duration requires one of --"
         << FUZZTEST_FLAG_PREFIX "fuzz, --" FUZZTEST_FLAG_PREFIX
-        << "replay_corpus, --" FUZZTEST_FLAG_PREFIX "record, or --"
-        << FUZZTEST_FLAG_PREFIX "diff.";
+        << "replay_corpus, --" FUZZTEST_FLAG_PREFIX "minimize_corpus, --"
+        << FUZZTEST_FLAG_PREFIX "record, or --" FUZZTEST_FLAG_PREFIX "diff.";
     FUZZTEST_CHECK(*duration > absl::ZeroDuration())
         << "--" FUZZTEST_FLAG_PREFIX "duration must be positive (got "
         << absl::FormatDuration(*duration) << ").";
@@ -433,17 +554,21 @@ void ValidateModeAndDurationFlags() {
   const int active_mode_families =
       static_cast<int>(GetFuzzingTime().has_value()) +
       static_cast<int>(GetReplayCorpusTime().has_value()) +
+      static_cast<int>(has_minimize_target) +
       static_cast<int>(has_record_target) + static_cast<int>(has_diff_target);
   FUZZTEST_CHECK(active_mode_families <= 1)
       << "At most one of --" FUZZTEST_FLAG_PREFIX "fuzz / --"
       << FUZZTEST_FLAG_PREFIX "fuzz_for, --" FUZZTEST_FLAG_PREFIX
       << "replay_corpus / --" FUZZTEST_FLAG_PREFIX "replay_corpus_for, --"
-      << FUZZTEST_FLAG_PREFIX "record, and --" FUZZTEST_FLAG_PREFIX
+      << FUZZTEST_FLAG_PREFIX "minimize_corpus, --" FUZZTEST_FLAG_PREFIX
+      << "record, and --" FUZZTEST_FLAG_PREFIX
       << "diff may be specified at the same time.";
 
-  FUZZTEST_CHECK(!(has_record_target || has_diff_target) ||
-                 (!legacy_fuzz_for_specified && !legacy_replay_for_specified))
-      << "--" FUZZTEST_FLAG_PREFIX "record and --" FUZZTEST_FLAG_PREFIX
+  FUZZTEST_CHECK(
+      !(has_minimize_target || has_record_target || has_diff_target) ||
+      (!legacy_fuzz_for_specified && !legacy_replay_for_specified))
+      << "--" FUZZTEST_FLAG_PREFIX "minimize_corpus, --" FUZZTEST_FLAG_PREFIX
+      << "record, and --" FUZZTEST_FLAG_PREFIX
       << "diff cannot be combined with --" FUZZTEST_FLAG_PREFIX
       << "fuzz_for or --" FUZZTEST_FLAG_PREFIX "replay_corpus_for; use --"
       << FUZZTEST_FLAG_PREFIX "duration instead.";
@@ -471,6 +596,13 @@ internal::Configuration CreateConfigurationsFromFlags(
   const std::optional<absl::Duration> fuzzing_time_limit = GetFuzzingTime();
   const std::optional<absl::Duration> replay_corpus_time_limit =
       GetReplayCorpusTime();
+  const bool is_minimize =
+      absl::GetFlag(FUZZTEST_FLAG(minimize_corpus)) != kUnspecified;
+  std::optional<absl::Duration> minimize_time_limit;
+  if (is_minimize) {
+    minimize_time_limit = absl::GetFlag(FUZZTEST_FLAG(duration))
+                              .value_or(absl::InfiniteDuration());
+  }
   const bool is_record = absl::GetFlag(FUZZTEST_FLAG(record)) != kUnspecified;
   const bool is_diff = absl::GetFlag(FUZZTEST_FLAG(diff)) != kUnspecified;
   std::optional<absl::Duration> diff_or_record_time_limit;
@@ -494,6 +626,7 @@ internal::Configuration CreateConfigurationsFromFlags(
       override_fuzz_test.has_value()
           ? absl::GetFlag(FUZZTEST_FLAG(internal_override_total_time_limit))
       : fuzzing_time_limit.has_value()     ? *fuzzing_time_limit
+      : minimize_time_limit.has_value()    ? *minimize_time_limit
       : replay_like_time_limit.has_value() ? *replay_like_time_limit
                                            : absl::ZeroDuration();
   const internal::TimeBudgetType time_budget_type =
@@ -517,7 +650,20 @@ internal::Configuration CreateConfigurationsFromFlags(
                     "integer - will not limit jobs.\n");
     }
   }
+  std::string corpus_dir =
+      internal::ResolveDirectoryPath(absl::GetFlag(FUZZTEST_FLAG(corpus_dir)));
+  std::vector<std::string> seed_corpus_dirs =
+      absl::GetFlag(FUZZTEST_FLAG(seed_corpus_dirs));
+  for (std::string& seed_corpus_dir : seed_corpus_dirs) {
+    seed_corpus_dir = internal::ResolveDirectoryPath(seed_corpus_dir);
+  }
   std::string corpus_database = absl::GetFlag(FUZZTEST_FLAG(corpus_database));
+  if (!corpus_dir.empty()) {
+    // `--corpus_dir` overrides the default `--corpus_database` (e.g.
+    // `~/.cache/fuzztest` in OSS builds). Explicit conflict is rejected in
+    // `ValidateModeAndDurationFlags()`.
+    corpus_database.clear();
+  }
   corpus_database = NormalizeCorpusDatabasePath(std::move(corpus_database));
   internal::Configuration configuration{
       corpus_database,
@@ -557,6 +703,10 @@ internal::Configuration CreateConfigurationsFromFlags(
   // and loading reads them back strictly read-only.
   configuration.save_input_metadata = is_record;
   configuration.load_input_metadata = is_diff;
+  configuration.corpus_dir = std::move(corpus_dir);
+  configuration.seed_corpus_dirs = std::move(seed_corpus_dirs);
+  configuration.corpus_format = absl::GetFlag(FUZZTEST_FLAG(corpus_format));
+  configuration.minimize_corpus = is_minimize;
   if (is_record && !configuration.continue_after_crash) {
     // Keep recording after a crashing input so that every other input gets a
     // baseline. As with `--continue_after_crash` in a plain replay, the crashes
@@ -620,6 +770,8 @@ void InitFuzzTest(int* argc, char*** argv, std::string_view binary_id) {
   std::optional<absl::Duration> fuzzing_time_limit = GetFuzzingTime();
   std::optional<absl::Duration> replay_corpus_time_limit =
       GetReplayCorpusTime();
+  const bool is_minimize =
+      absl::GetFlag(FUZZTEST_FLAG(minimize_corpus)) != kUnspecified;
   const bool is_record = absl::GetFlag(FUZZTEST_FLAG(record)) != kUnspecified;
   const bool is_diff = absl::GetFlag(FUZZTEST_FLAG(diff)) != kUnspecified;
   std::optional<std::string> specified_test =
@@ -628,6 +780,7 @@ void InitFuzzTest(int* argc, char*** argv, std::string_view binary_id) {
     for (const std::string& target : {
              absl::GetFlag(FUZZTEST_FLAG(fuzz)),
              absl::GetFlag(FUZZTEST_FLAG(replay_corpus)),
+             absl::GetFlag(FUZZTEST_FLAG(minimize_corpus)),
              absl::GetFlag(FUZZTEST_FLAG(record)),
              absl::GetFlag(FUZZTEST_FLAG(diff)),
          }) {
@@ -653,13 +806,26 @@ void InitFuzzTest(int* argc, char*** argv, std::string_view binary_id) {
   internal::Configuration configuration =
       CreateConfigurationsFromFlags(derived_binary_id);
   ValidateDiffModeConfiguration(configuration);
+  if (!configuration.corpus_dir.empty() && !specified_test.has_value() &&
+      configuration.fuzz_tests.size() > 1) {
+    int total_shards = 1;
+    if (const char* shards_env = std::getenv("TEST_TOTAL_SHARDS")) {
+      (void)absl::SimpleAtoi(shards_env, &total_shards);
+    }
+    FUZZTEST_CHECK(total_shards <= 1 && GTEST_FLAG_GET(filter) != "*")
+        << "--" FUZZTEST_FLAG_PREFIX
+        << "corpus_dir can only be used with a single FUZZ_TEST (found "
+        << configuration.fuzz_tests.size()
+        << " registered FUZZ_TESTs). Select a single test explicitly.";
+  }
   configuration.reproduction_command_template = reproduction_command_template;
   runtime.SetInitConfiguration(configuration);
   internal::RegisterSeparateRegressionTestsForEachCrashingInput(configuration);
   internal::RegisterGoogleTestEventListener();
 
-  const bool is_guided_fuzzing =
-      !absl::GetFlag(FUZZTEST_FLAG(unguided)) && fuzzing_time_limit.has_value();
+  const bool is_guided_fuzzing = (!absl::GetFlag(FUZZTEST_FLAG(unguided)) &&
+                                  fuzzing_time_limit.has_value()) ||
+                                 is_minimize;
   const bool is_guided_fuzzing_or_replaying =
       is_guided_fuzzing || replay_corpus_time_limit.has_value() || is_record ||
       is_diff;

@@ -68,6 +68,7 @@ fuzztest_cc_library(
     "compatibility_mode.cc"
   DEPS
     fuzztest::fixture_driver
+    fuzztest::flag_name
     fuzztest::common_logging
     fuzztest::runtime
     absl::random_distributions
@@ -160,13 +161,18 @@ fuzztest_cc_library(
   DEPS
     fuzztest::any
     fuzztest::common_logging
+    fuzztest::io
+    fuzztest::logging
     fuzztest::meta
     fuzztest::printer
     fuzztest::registration
+    fuzztest::serialization
     fuzztest::type_support
     absl::any_invocable
     absl::status
+    absl::statusor
     absl::str_format
+    absl::string_view
     absl::span
     fuzztest::core_domains_impl
 )
@@ -179,9 +185,13 @@ fuzztest_cc_test(
   DEPS
     fuzztest::any
     fuzztest::fixture_driver
+    fuzztest::io
     fuzztest::common_logging
     fuzztest::registration
+    fuzztest::serialization
+    fuzztest::temp_dir
     absl::any_invocable
+    absl::statusor
     absl::span
     fuzztest::logging
     fuzztest::domain_core
@@ -242,6 +252,7 @@ fuzztest_cc_library(
     absl::function_ref
     absl::hash
     absl::status
+    absl::strings
     absl::str_format
     absl::string_view
     absl::time
@@ -353,6 +364,7 @@ fuzztest_cc_library(
     absl::any_invocable
     absl::status
     absl::str_format
+    absl::string_view
     absl::span
     fuzztest::domain_core
     fuzztest::core_domains_impl
@@ -398,6 +410,7 @@ fuzztest_cc_library(
     absl::core_headers
     absl::log_severity
     absl::no_destructor
+    absl::flat_hash_set
     absl::any_invocable
     absl::bind_front
     absl::function_ref
@@ -416,6 +429,7 @@ fuzztest_cc_library(
     fuzztest::bazel
     fuzztest::common_logging
     fuzztest::crashing_input_filename
+    fuzztest::hash
     fuzztest::core_domains_impl
 )
 

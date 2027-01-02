@@ -193,6 +193,81 @@ TEST(IOTest, ListDirectoryReturnsEmptyVectorWhenDirectoryDoesNotExist) {
   EXPECT_THAT(ListDirectory("/doesnt_exist/"), IsEmpty());
 }
 
+TEST(IOTest, CreateDirectoryHandlesExistingDirectoryAndRegularFile) {
+  TempDir tmp_dir;
+  const std::string nested_dir = (tmp_dir.path() / "a" / "b").string();
+  EXPECT_TRUE(CreateDirectory(nested_dir));
+  EXPECT_TRUE(IsDirectory(nested_dir));
+  // Calling CreateDirectory on an existing directory succeeds.
+  EXPECT_TRUE(CreateDirectory(nested_dir));
+
+  const std::string regular_file = (tmp_dir.path() / "file").string();
+  TestWrite(regular_file, "contents");
+  EXPECT_FALSE(CreateDirectory(regular_file));
+}
+
+TEST(IOTest, WriteAndReadFilePreserveBinaryNulBytes) {
+  TempDir tmp_dir;
+  const std::string path = (tmp_dir.path() / "bin").string();
+  const std::string payload("ab\0cd\r\n\xff", 8);
+  ASSERT_TRUE(WriteFile(path, payload));
+  EXPECT_EQ(ReadFile(path), payload);
+}
+
+TEST(IOTest, ListFilesRecursivelySortedFiltersDirectoriesAndSorts) {
+  TempDir tmp_dir;
+  const std::string sub = (tmp_dir.path() / "sub").string();
+  ASSERT_TRUE(CreateDirectory(sub));
+  const std::string f_b = (tmp_dir.path() / "b").string();
+  const std::string f_a = (tmp_dir.path() / "a").string();
+  const std::string f_sub = (tmp_dir.path() / "sub" / "c").string();
+  TestWrite(f_b, "b");
+  TestWrite(f_a, "a");
+  TestWrite(f_sub, "c");
+  EXPECT_THAT(ListFilesRecursivelySorted(tmp_dir.path().string()),
+              ::testing::ElementsAre(f_a, f_b, f_sub));
+  EXPECT_THAT(ListFilesRecursivelySorted(""), IsEmpty());
+  EXPECT_THAT(ListFilesRecursivelySorted("/doesnt_exist_dir"), IsEmpty());
+}
+
+TEST(IOTest, ResolveDirectoryPathExpandsTildeAndTestSrcDir) {
+#ifdef _WIN32
+  GTEST_SKIP() << "setenv/unsetenv are POSIX-only.";
+#else
+  TempDir tmp_dir;
+  const std::string sub =
+      (tmp_dir.path() / "ws" / "fuzztest_resolve_dir_test_corpus").string();
+  ASSERT_TRUE(CreateDirectory(sub));
+
+  struct EnvGuard {
+    std::string name;
+    std::optional<std::string> prev;
+    EnvGuard(std::string n, const std::string& val) : name(std::move(n)) {
+      if (const char* p = std::getenv(name.c_str())) prev = p;
+      setenv(name.c_str(), val.c_str(), 1);
+    }
+    ~EnvGuard() {
+      if (prev.has_value()) {
+        setenv(name.c_str(), prev->c_str(), 1);
+      } else {
+        unsetenv(name.c_str());
+      }
+    }
+  };
+  {
+    EnvGuard home("HOME", tmp_dir.path().string());
+    EXPECT_EQ(ResolveDirectoryPath("~/ws/fuzztest_resolve_dir_test_corpus"),
+              sub);
+  }
+  {
+    EnvGuard srcdir("TEST_SRCDIR", tmp_dir.path().string());
+    EnvGuard workspace("TEST_WORKSPACE", "ws");
+    EXPECT_EQ(ResolveDirectoryPath("fuzztest_resolve_dir_test_corpus"), sub);
+    EXPECT_EQ(ResolveDirectoryPath("ws/fuzztest_resolve_dir_test_corpus"), sub);
+  }
+#endif
+}
+
 TEST(ForEachSerializedInputTest, ReadsInputsFromSerializedFilesAndBlobFiles) {
   TempDir tmp_dir;
   const std::string serialized_file = tmp_dir.path() / "serialized_file";

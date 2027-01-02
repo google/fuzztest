@@ -14,15 +14,19 @@
 
 #include "./fuzztest/internal/io.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>  // NOLINT
 #include <fstream>
+#include <ios>
 #include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>  // NOLINT
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -30,6 +34,8 @@
 #include "absl/functional/function_ref.h"
 #include "absl/hash/hash.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
@@ -81,7 +87,7 @@ bool WriteFile(absl::string_view path, absl::string_view contents) {
   // If it does, this is a noop.
   CreateDirectory(fs_path.parent_path().string());
 
-  std::ofstream file(fs_path);
+  std::ofstream file(fs_path, std::ios::binary);
   file << contents;
   file.close();
   if (!file.good()) {
@@ -95,7 +101,7 @@ std::optional<std::string> ReadFile(absl::string_view path) {
   const std::filesystem::path fs_path{
       std::string_view{path.data(), path.size()}};
 
-  std::ifstream stream(fs_path);
+  std::ifstream stream(fs_path, std::ios::binary);
   if (!stream.good()) {
     // Using stderr instead of GetStderr() to avoid initialization-order-fiasco
     // when reading files at static init time with
@@ -113,14 +119,18 @@ bool IsDirectory(absl::string_view path) {
   const std::filesystem::path fs_path{
       std::string_view{path.data(), path.size()}};
 
-  return std::filesystem::is_directory(fs_path);
+  std::error_code ec;
+  return std::filesystem::is_directory(fs_path, ec);
 }
 
 bool CreateDirectory(absl::string_view path) {
   const std::filesystem::path fs_path{
       std::string_view{path.data(), path.size()}};
 
-  return std::filesystem::create_directories(fs_path);
+  std::error_code ec;
+  if (std::filesystem::is_directory(fs_path, ec)) return true;
+  std::filesystem::create_directories(fs_path, ec);
+  return !ec && std::filesystem::is_directory(fs_path, ec);
 }
 
 std::vector<std::string> ListDirectory(absl::string_view path) {
@@ -149,6 +159,49 @@ std::vector<std::string> ListDirectoryRecursively(absl::string_view path) {
 }
 
 #endif  // FUZZTEST_STUB_STD_FILESYSTEM
+
+std::string ResolveDirectoryPath(absl::string_view path) {
+  std::string resolved(path);
+  if (absl::StartsWith(resolved, "~/")) {
+    if (const char* home = std::getenv("HOME");
+        home != nullptr && home[0] != '\0') {
+      resolved.replace(0, 1, home);
+    }
+  }
+  const bool is_relative = !resolved.empty() && resolved[0] != '/' &&
+                           resolved[0] != '\\' &&
+                           !(resolved.size() >= 2 && resolved[1] == ':');
+  if (is_relative && !IsDirectory(resolved)) {
+    if (const char* test_srcdir = std::getenv("TEST_SRCDIR");
+        test_srcdir != nullptr && test_srcdir[0] != '\0') {
+      if (const char* test_workspace = std::getenv("TEST_WORKSPACE");
+          test_workspace != nullptr && test_workspace[0] != '\0') {
+        std::string workspace_candidate =
+            absl::StrCat(test_srcdir, "/", test_workspace, "/", resolved);
+        if (IsDirectory(workspace_candidate)) {
+          return workspace_candidate;
+        }
+      }
+      std::string candidate = absl::StrCat(test_srcdir, "/", resolved);
+      if (IsDirectory(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return resolved;
+}
+
+std::vector<std::string> ListFilesRecursivelySorted(absl::string_view path) {
+  if (path.empty() || !IsDirectory(path)) return {};
+  std::vector<std::string> files;
+  for (std::string& entry : ListDirectoryRecursively(path)) {
+    if (!IsDirectory(entry)) {
+      files.push_back(std::move(entry));
+    }
+  }
+  std::sort(files.begin(), files.end());
+  return files;
+}
 
 std::string WriteDataToDir(absl::string_view data, absl::string_view outdir) {
   std::string filename(outdir);

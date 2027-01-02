@@ -726,6 +726,25 @@ class FuzzTestFuzzerImpl : public FuzzTestFuzzer {
 
   absl::StatusOr<corpus_type> TryParse(absl::string_view data);
 
+  bool SupportsRawCorpusFormat() const {
+    return fixture_driver_->SupportsRawCorpusFormat();
+  }
+
+  absl::StatusOr<std::string> FormatCorpusInput(const corpus_type& args,
+                                                CorpusFormat format) const;
+
+  void ValidateCorpusFormatAndSeedDirs(
+      const Configuration& configuration) const;
+
+  void ForEachInputInDir(
+      absl::string_view dir, CorpusFormat format,
+      absl::FunctionRef<void(absl::string_view file_path,
+                             std::optional<int> blob_idx, Input input)>
+          consume,
+      absl::Duration timeout = absl::InfiniteDuration());
+
+  bool MinimizeCorpusForConfig(const Configuration& configuration);
+
   void MutateValue(Input& input, absl::BitGenRef prng,
                    const domain_implementor::MutationMetadata& metadata);
 
@@ -790,7 +809,10 @@ class FuzzTestFuzzerImpl : public FuzzTestFuzzer {
   // Corpus distribution is only used in Fuzzing mode.
   absl::discrete_distribution<> corpus_distribution_;
 
-  absl::string_view corpus_out_dir_;
+  std::string corpus_out_dir_;
+  CorpusFormat corpus_out_format_ = CorpusFormat::kBinary;
+  bool use_sha1_corpus_filenames_ = false;
+  bool ignore_cmp_and_stack_coverage_ = false;
   RuntimeStats stats_{};
   std::optional<size_t> runs_limit_;
   absl::Time time_limit_ = absl::InfiniteFuture();
